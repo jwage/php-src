@@ -81,8 +81,7 @@ static struct {
 	HashTable *boot_shutdown_functions;
 	bool shutdown_functions_swapped;
 	/* the directives changed before the request, with their values */
-	HashTable ini_before;
-	bool has_ini_before;
+	zend_ini_snapshot *ini_before;
 } fpm_worker;
 
 static void fpm_worker_ini_value_dtor(zval *value)
@@ -95,93 +94,24 @@ static void fpm_worker_ini_value_dtor(zval *value)
 /* Remembers what is changed before the request starts. */
 static void fpm_worker_snapshot_ini(void)
 {
-	zend_string *name;
-	zend_ini_entry *entry;
-
-	zend_hash_init(&fpm_worker.ini_before, 0, NULL, fpm_worker_ini_value_dtor, 0);
-	fpm_worker.has_ini_before = true;
-
-	if (!EG(modified_ini_directives)) {
-		return;
-	}
-
-	ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(EG(modified_ini_directives), name, entry) {
-		zval value;
-
-		if (entry->value) {
-			ZVAL_STR_COPY(&value, entry->value);
-		} else {
-			ZVAL_NULL(&value);
-		}
-		zend_hash_add_new(&fpm_worker.ini_before, name, &value);
-	} ZEND_HASH_FOREACH_END();
+	fpm_worker.ini_before = zend_ini_snapshot_create();
 }
 
 static void fpm_worker_forget_ini(void)
 {
-	if (fpm_worker.has_ini_before) {
-		zend_hash_destroy(&fpm_worker.ini_before);
-		fpm_worker.has_ini_before = false;
+	if (fpm_worker.ini_before) {
+		zend_ini_snapshot_free(fpm_worker.ini_before);
+		fpm_worker.ini_before = NULL;
 	}
 }
 
-static bool fpm_worker_ini_is_unchanged(zval *before, zend_ini_entry *entry)
-{
-	if (Z_TYPE_P(before) != IS_STRING) {
-		return !entry->value;
-	}
-
-	return entry->value && zend_string_equals(Z_STR_P(before), entry->value);
-}
-
-/* Undoes every change of the request, whether it was made by ini_set(),
- * ini_restore(), .user.ini or a [HOST=] or [PATH=] section. Changes made while
- * booting stay. */
+/* Undoes every change of the request, see zend_ini_snapshot_restore(). Changes
+ * made while booting stay. */
 static void fpm_worker_restore_ini_values(void)
 {
-	HashTable changed;
-	zend_string *name;
-	zend_ini_entry *entry;
-	zval *before;
-
-	if (!fpm_worker.has_ini_before) {
-		return;
+	if (fpm_worker.ini_before) {
+		zend_ini_snapshot_restore(fpm_worker.ini_before);
 	}
-
-	/* restoring changes the table of modified directives, so collect first */
-	zend_hash_init(&changed, 0, NULL, NULL, 0);
-
-	if (EG(modified_ini_directives)) {
-		ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(EG(modified_ini_directives), name, entry) {
-			if (!zend_hash_exists(&fpm_worker.ini_before, name)) {
-				zend_hash_add_empty_element(&changed, name);
-			}
-		} ZEND_HASH_FOREACH_END();
-	}
-
-	/* what the script set while booting, which ini_restore() may have undone */
-	ZEND_HASH_MAP_FOREACH_STR_KEY_VAL(&fpm_worker.ini_before, name, before) {
-		entry = zend_hash_find_ptr(EG(ini_directives), name);
-		if (entry && !fpm_worker_ini_is_unchanged(before, entry)) {
-			zend_hash_add_empty_element(&changed, name);
-		}
-	} ZEND_HASH_FOREACH_END();
-
-	ZEND_HASH_MAP_FOREACH_STR_KEY(&changed, name) {
-		before = zend_hash_find(&fpm_worker.ini_before, name);
-
-		/* the deactivate stage allows to loosen open_basedir again */
-		zend_try {
-			if (before && Z_TYPE_P(before) == IS_STRING) {
-				zend_alter_ini_entry_ex(name, Z_STR_P(before), PHP_INI_SYSTEM,
-					PHP_INI_STAGE_DEACTIVATE, /* force_change */ true);
-			} else {
-				zend_restore_ini_entry(name, PHP_INI_STAGE_DEACTIVATE);
-			}
-		} zend_end_try();
-	} ZEND_HASH_FOREACH_END();
-
-	zend_hash_destroy(&changed);
 }
 
 static void fpm_worker_restore_ini(void)
@@ -780,8 +710,7 @@ typedef struct {
 	bool has_ini_current;
 	zval http_globals[NUM_TRACK_VARS];
 	HashTable *shutdown_functions;
-	HashTable ini_before;
-	bool has_ini_before;
+	zend_ini_snapshot *ini_before;
 	int connection_status;
 	int header_is_being_sent;
 	int exit_status;
@@ -912,10 +841,10 @@ static void fpm_async_park_ini(fpm_async_slot *slot)
 
 	if (EG(modified_ini_directives)) {
 		ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(EG(modified_ini_directives), name, entry) {
-			zval *before = fpm_worker.has_ini_before ? zend_hash_find(&fpm_worker.ini_before, name) : NULL;
 			zval value;
 
-			if (!entry->value || (before && fpm_worker_ini_is_unchanged(before, entry))) {
+			if (!entry->value || (fpm_worker.ini_before
+					&& zend_ini_snapshot_is_unchanged(fpm_worker.ini_before, name, entry))) {
 				continue;
 			}
 			ZVAL_STR_COPY(&value, entry->value);
@@ -978,8 +907,7 @@ static void fpm_async_park(fpm_async_slot *slot)
 	fpm_worker.shutdown_functions_swapped = false;
 
 	slot->ini_before = fpm_worker.ini_before;
-	slot->has_ini_before = fpm_worker.has_ini_before;
-	fpm_worker.has_ini_before = false;
+	fpm_worker.ini_before = NULL;
 
 	slot->connection_status = PG(connection_status);
 	slot->header_is_being_sent = PG(header_is_being_sent);
@@ -1025,7 +953,6 @@ static void fpm_async_unpark(fpm_async_slot *slot)
 	fpm_worker.shutdown_functions_swapped = true;
 
 	fpm_worker.ini_before = slot->ini_before;
-	fpm_worker.has_ini_before = slot->has_ini_before;
 
 	PG(connection_status) = slot->connection_status;
 	PG(header_is_being_sent) = slot->header_is_being_sent;

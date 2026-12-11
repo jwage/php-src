@@ -16,6 +16,7 @@
 #include "php.h"
 #include "php_network.h"
 #include "php_assert.h"
+#include "php_dir.h"
 #include "php_crypt.h"
 #include "php_streams.h"
 #include "php_main.h"
@@ -281,6 +282,13 @@ PHPAPI double php_get_inf(void) /* {{{ */
  * the locale is NULL outside of a request */
 ZEND_TLS char *basic_boot_locale = NULL;
 ZEND_TLS int basic_boot_umask;
+ZEND_TLS size_t basic_boot_tick_count;
+ZEND_TLS char *basic_boot_cwd = NULL;
+ZEND_TLS zend_string *basic_boot_ctype_string = NULL;
+ZEND_TLS bool basic_boot_locale_changed;
+ZEND_TLS HashTable *basic_boot_user_filter_map = NULL;
+
+static void run_user_tick_functions(int tick_count, void *arg);
 #ifdef HAVE_PUTENV
 ZEND_TLS HashTable basic_boot_putenv_ht;
 #endif
@@ -290,12 +298,76 @@ ZEND_TLS HashTable basic_boot_putenv_ht;
 static void php_basic_request_reset(bool startup)
 {
 	if (!startup && BG(user_tick_functions)) {
-		zend_llist_destroy(BG(user_tick_functions));
-		efree(BG(user_tick_functions));
-		BG(user_tick_functions) = NULL;
+		/* the ones registered while booting stay */
+		while (zend_llist_count(BG(user_tick_functions)) > basic_boot_tick_count) {
+			zend_llist_remove_tail(BG(user_tick_functions));
+		}
+		if (basic_boot_tick_count == 0) {
+			php_remove_tick_function(run_user_tick_functions, NULL);
+			zend_llist_destroy(BG(user_tick_functions));
+			efree(BG(user_tick_functions));
+			BG(user_tick_functions) = NULL;
+		}
+	}
+
+	php_streams_request_reset(startup);
+	php_dir_request_reset();
+
+	if (!startup) {
+		/* stream_context_set_default() and friends */
+		if (FG(default_context)) {
+			zend_list_delete(FG(default_context)->res);
+			FG(default_context) = NULL;
+		}
+
+		/* stream_filter_register() */
+		if (BG(user_filter_map)) {
+			zend_hash_destroy(BG(user_filter_map));
+			efree(BG(user_filter_map));
+		}
+		BG(user_filter_map) = basic_boot_user_filter_map;
+		basic_boot_user_filter_map = NULL;
+
+		/* what getmyuid(), getlastmod() and friends cache about the script */
+		BG(page_uid) = -1;
+		BG(page_gid) = -1;
+		BG(page_inode) = -1;
+		BG(page_mtime) = -1;
+
+		/* the system temporary directory is looked up again, see putenv() */
+		if (PG(php_sys_temp_dir)) {
+			efree(PG(php_sys_temp_dir));
+			PG(php_sys_temp_dir) = NULL;
+		}
+
+		if (BG(ctype_string)) {
+			zend_string_release(BG(ctype_string));
+		}
+		BG(ctype_string) = basic_boot_ctype_string;
+		BG(locale_changed) = basic_boot_locale_changed;
+		basic_boot_ctype_string = NULL;
+
+		if (basic_boot_cwd) {
+			if (VCWD_CHDIR(basic_boot_cwd) != 0) {
+				/* the directory is gone: keep going from where we are */
+			}
+			efree(basic_boot_cwd);
+			basic_boot_cwd = NULL;
+		}
 	}
 
 	if (startup) {
+		char cwd[MAXPATHLEN];
+
+		basic_boot_tick_count = BG(user_tick_functions) ? zend_llist_count(BG(user_tick_functions)) : 0;
+		if (VCWD_GETCWD(cwd, MAXPATHLEN)) {
+			basic_boot_cwd = estrdup(cwd);
+		}
+		basic_boot_ctype_string = BG(ctype_string) ? zend_string_copy(BG(ctype_string)) : NULL;
+		basic_boot_locale_changed = BG(locale_changed);
+		if (BG(user_filter_map)) {
+			basic_boot_user_filter_map = zend_array_dup(BG(user_filter_map));
+		}
 		basic_boot_locale = estrdup(setlocale(LC_ALL, NULL));
 		basic_boot_umask = umask(077);
 		umask(basic_boot_umask);

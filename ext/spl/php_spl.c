@@ -541,9 +541,12 @@ PHP_MINFO_FUNCTION(spl)
 }
 /* }}} */
 
+static void spl_request_reset(bool startup);
+
 /* {{{ PHP_MINIT_FUNCTION(spl) */
 PHP_MINIT_FUNCTION(spl)
 {
+	php_request_reset_register(spl_request_reset);
 	PHP_MINIT(spl_exceptions)(INIT_FUNC_ARGS_PASSTHRU);
 	PHP_MINIT(spl_iterators)(INIT_FUNC_ARGS_PASSTHRU);
 	PHP_MINIT(spl_array)(INIT_FUNC_ARGS_PASSTHRU);
@@ -557,6 +560,32 @@ PHP_MINIT_FUNCTION(spl)
 	return SUCCESS;
 }
 /* }}} */
+
+static HashTable *spl_boot_autoloaders = NULL;
+static zend_string *spl_boot_autoload_extensions = NULL;
+
+/* See php_request_reset() */
+static void spl_request_reset(bool startup)
+{
+	if (startup) {
+		zend_autoload_snapshot_free(spl_boot_autoloaders);
+		spl_boot_autoloaders = zend_autoload_snapshot_create();
+		if (spl_boot_autoload_extensions) {
+			zend_string_release(spl_boot_autoload_extensions);
+		}
+		spl_boot_autoload_extensions = spl_autoload_extensions ? zend_string_copy(spl_autoload_extensions) : NULL;
+		return;
+	}
+	/* loaders a request registered or removed */
+	zend_autoload_snapshot_restore(spl_boot_autoloaders);
+	spl_boot_autoloaders = NULL;
+	if (spl_autoload_extensions) {
+		zend_string_release_ex(spl_autoload_extensions, 0);
+	}
+	spl_autoload_extensions = spl_boot_autoload_extensions;
+	spl_boot_autoload_extensions = NULL;
+	spl_object_storage_reset_get_hash_depth();
+}
 
 PHP_RINIT_FUNCTION(spl) /* {{{ */
 {

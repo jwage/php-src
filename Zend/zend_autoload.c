@@ -155,6 +155,59 @@ ZEND_API void zend_autoload_clean_class_loaders(void)
 	}
 }
 
+/* Class loaders as they were at one point in time, to put back later. */
+ZEND_API HashTable *zend_autoload_snapshot_create(void)
+{
+	HashTable *copy = NULL;
+	zend_fcall_info_cache *fcc;
+
+	if (!zend_class_autoload_functions) {
+		return NULL;
+	}
+	ALLOC_HASHTABLE(copy);
+	zend_hash_init(copy, zend_hash_num_elements(zend_class_autoload_functions), NULL, zend_autoload_callback_zval_destroy, false);
+	zend_hash_real_init_mixed(copy);
+	ZEND_HASH_MAP_FOREACH_PTR(zend_class_autoload_functions, fcc) {
+		zend_fcall_info_cache *dup = emalloc(sizeof(zend_fcall_info_cache));
+		zend_fcc_dup(dup, fcc);
+		zend_hash_next_index_insert_ptr(copy, dup);
+	} ZEND_HASH_FOREACH_END();
+	return copy;
+}
+
+/* Replaces the registered loaders with the snapshot's and frees the snapshot. */
+ZEND_API void zend_autoload_snapshot_restore(HashTable *snapshot)
+{
+	if (zend_class_autoload_functions) {
+		/* Don't destroy the hash table, as we might be iterating over it right now. */
+		zend_hash_clean(zend_class_autoload_functions);
+	}
+	if (!snapshot) {
+		return;
+	}
+	if (!zend_class_autoload_functions) {
+		ALLOC_HASHTABLE(zend_class_autoload_functions);
+		zend_hash_init(zend_class_autoload_functions, 1, NULL, zend_autoload_callback_zval_destroy, false);
+		zend_hash_real_init_mixed(zend_class_autoload_functions);
+	}
+	zend_fcall_info_cache *fcc;
+	ZEND_HASH_MAP_FOREACH_PTR(snapshot, fcc) {
+		zend_fcall_info_cache *dup = emalloc(sizeof(zend_fcall_info_cache));
+		zend_fcc_dup(dup, fcc);
+		zend_hash_next_index_insert_ptr(zend_class_autoload_functions, dup);
+	} ZEND_HASH_FOREACH_END();
+	zend_hash_destroy(snapshot);
+	FREE_HASHTABLE(snapshot);
+}
+
+ZEND_API void zend_autoload_snapshot_free(HashTable *snapshot)
+{
+	if (snapshot) {
+		zend_hash_destroy(snapshot);
+		FREE_HASHTABLE(snapshot);
+	}
+}
+
 void zend_autoload_shutdown(void)
 {
 	if (zend_class_autoload_functions) {

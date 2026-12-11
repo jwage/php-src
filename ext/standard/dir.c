@@ -70,6 +70,14 @@ static void php_set_default_dir(zend_resource *res)
 	DIRG(default_dir) = res;
 }
 
+/* See php_request_reset(): the handle opendir() left as the default one is closed */
+PHPAPI void php_dir_request_reset(void)
+{
+	if (DIRG(default_dir)) {
+		php_set_default_dir(NULL);
+	}
+}
+
 PHP_RINIT_FUNCTION(dir)
 {
 	DIRG(default_dir) = NULL;

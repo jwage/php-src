@@ -1804,6 +1804,47 @@ static void stream_resource_persistent_dtor(zend_resource *rsrc)
 	FG(pclose_ret) = php_stream_free(stream, PHP_STREAM_FREE_CLOSE | PHP_STREAM_FREE_RSRC_DTOR);
 }
 
+/* what the worker script registered before its first request, see
+ * php_request_reset() */
+static HashTable *boot_stream_wrappers = NULL;
+static HashTable *boot_stream_filters = NULL;
+
+static void php_streams_free_boot_hashes(void)
+{
+	if (boot_stream_wrappers) {
+		zend_array_destroy(boot_stream_wrappers);
+		boot_stream_wrappers = NULL;
+	}
+	if (boot_stream_filters) {
+		zend_array_destroy(boot_stream_filters);
+		boot_stream_filters = NULL;
+	}
+}
+
+/* Wrappers and filters registered by a request, and the errors it stored, are
+ * dropped; the ones the script registered while booting stay. */
+PHPAPI void php_streams_request_reset(bool startup)
+{
+	if (startup) {
+		php_streams_free_boot_hashes();
+		if (PG(stream_wrappers)) {
+			boot_stream_wrappers = zend_array_dup(PG(stream_wrappers));
+		}
+		if (PG(stream_filters)) {
+			boot_stream_filters = zend_array_dup(PG(stream_filters));
+		}
+		return;
+	}
+
+	php_shutdown_stream_hashes();
+
+	/* the saved copies become the request-scoped tables again */
+	PG(stream_wrappers) = boot_stream_wrappers;
+	PG(stream_filters) = boot_stream_filters;
+	boot_stream_wrappers = NULL;
+	boot_stream_filters = NULL;
+}
+
 void php_shutdown_stream_hashes(void)
 {
 	PG(user_stream_current_filename) = NULL;

@@ -29,6 +29,9 @@ ZEND_API bool zend_autoload_unregister_class_loader(const zend_fcall_info_cache 
 ZEND_API void zend_autoload_fcc_map_to_callable_zval_map(zval *return_value);
 /* Only for deprecated strange behaviour of spl_autoload_unregister() */
 ZEND_API void zend_autoload_clean_class_loaders(void);
+ZEND_API HashTable *zend_autoload_snapshot_create(void);
+ZEND_API void zend_autoload_snapshot_restore(HashTable *snapshot);
+ZEND_API void zend_autoload_snapshot_free(HashTable *snapshot);
 void zend_autoload_shutdown(void);
 
 #endif
