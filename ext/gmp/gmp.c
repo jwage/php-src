@@ -589,9 +589,20 @@ static ZEND_GSHUTDOWN_FUNCTION(gmp)
 	mpz_clear(gmp_globals->zpp_arg[2]);
 }
 
+/* See php_request_reset(): the random state must not carry over, its
+ * sequence would be predictable by the previous request */
+static void php_gmp_request_reset(bool startup)
+{
+	if (!startup && GMPG(rand_initialized)) {
+		gmp_randclear(GMPG(rand_state));
+		GMPG(rand_initialized) = 0;
+	}
+}
+
 /* {{{ ZEND_MINIT_FUNCTION */
 ZEND_MINIT_FUNCTION(gmp)
 {
+	php_request_reset_register(php_gmp_request_reset);
 	gmp_ce = register_class_GMP();
 	gmp_ce->create_object = gmp_create_object;
 	gmp_ce->default_object_handlers = &gmp_object_handlers;

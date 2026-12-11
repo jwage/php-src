@@ -37,6 +37,26 @@ PHP_MINIT_FUNCTION(syslog)
 }
 /* }}} */
 
+static bool syslog_boot_called_openlog;
+
+/* See php_request_reset(): openlog() of a request does not outlive it */
+void php_syslog_request_reset(bool startup)
+{
+	if (startup) {
+		syslog_boot_called_openlog = PG(have_called_openlog);
+		return;
+	}
+	if (!syslog_boot_called_openlog) {
+		if (PG(have_called_openlog)) {
+			php_closelog();
+		}
+		if (BG(syslog_device)) {
+			free(BG(syslog_device));
+			BG(syslog_device) = NULL;
+		}
+	}
+}
+
 PHP_RSHUTDOWN_FUNCTION(syslog)
 {
 	if (PG(have_called_openlog)) {

@@ -31,4 +31,6 @@ enum {
 
 extern PHPAPI zend_class_entry *assertion_error_ce;
 
+void php_assert_request_reset(bool startup);
+
 #endif /* PHP_ASSERT_H */

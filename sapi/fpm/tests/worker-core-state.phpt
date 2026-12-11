@@ -28,6 +28,8 @@ while (fpm_handle_request(function () {
         stream_wrapper_register('dirtywrap', 'DirtyWrapper');
         stream_wrapper_unregister('data');
         stream_filter_register('dirty.*', 'DirtyFilter');
+        @assert_options(ASSERT_CALLBACK, 'strlen');
+        if (function_exists('textdomain')) { textdomain('dirty'); }
         opendir('/');
         chdir('/');
         putenv('TMPDIR=/request-tmp');
@@ -52,6 +54,8 @@ while (fpm_handle_request(function () {
         'dir' => $dir,
         'cwd' => getcwd(),
         'tmp' => sys_get_temp_dir(),
+        'assert' => @assert_options(ASSERT_CALLBACK),
+        'textdomain' => function_exists('textdomain') ? textdomain(null) : null,
     ]);
 })) {
 }
@@ -100,6 +104,8 @@ filter: ok
 dir: ok
 cwd: ok
 tmp: ok
+assert: ok
+textdomain: ok
 Done
 --CLEAN--
 <?php

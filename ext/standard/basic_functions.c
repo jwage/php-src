@@ -312,6 +312,8 @@ static void php_basic_request_reset(bool startup)
 
 	php_streams_request_reset(startup);
 	php_dir_request_reset();
+	php_assert_request_reset(startup);
+	php_syslog_request_reset(startup);
 
 	if (!startup) {
 		/* stream_context_set_default() and friends */

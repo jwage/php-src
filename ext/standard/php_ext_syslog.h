@@ -21,6 +21,7 @@
 
 PHP_MINIT_FUNCTION(syslog);
 PHP_RSHUTDOWN_FUNCTION(syslog);
+void php_syslog_request_reset(bool startup);
 
 #endif
 
