@@ -14,6 +14,7 @@
  */
 
 #include "php.h"
+#include "php_network.h"
 #include "php_assert.h"
 #include "php_crypt.h"
 #include "php_streams.h"
@@ -1144,6 +1145,11 @@ PHP_FUNCTION(sleep)
 		RETURN_THROWS();
 	}
 
+#ifndef PHP_WIN32
+		RETURN_LONG(0);
+	}
+#endif
+
 	RETURN_LONG(php_sleep((unsigned int)num));
 }
 /* }}} */
@@ -1163,6 +1169,10 @@ PHP_FUNCTION(usleep)
 	}
 
 #ifdef HAVE_USLEEP
+#ifndef PHP_WIN32
+		return;
+	}
+#endif
 	usleep((unsigned int)num);
 #endif
 }
