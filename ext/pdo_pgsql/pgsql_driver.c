@@ -1303,7 +1303,7 @@ void pgsqlGetNotify_internal(INTERNAL_FUNCTION_PARAMETERS)
 	pgsql_notify = PQnotifies(H->server);
 
 	if (ms_timeout && !pgsql_notify) {
-		php_pollfd_for_ms(PQsocket(H->server), PHP_POLLREADABLE, (int)ms_timeout);
+		php_io_wait(PQsocket(H->server), PHP_POLLREADABLE, (int)ms_timeout);
 
 		if (!PQconsumeInput(H->server)) {
 			pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
