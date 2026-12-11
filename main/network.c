@@ -55,6 +55,32 @@
 
 #include "php_network.h"
 
+#ifndef PHP_WIN32
+PHPAPI php_io_wait_func php_io_wait_handler = NULL;
+#endif
+
+PHPAPI bool php_io_wait_yields(void)
+{
+#ifndef PHP_WIN32
+	return php_io_wait_handler != NULL;
+#else
+	return false;
+#endif
+}
+
+PHPAPI int php_io_wait(php_socket_t fd, int events, int timeout_ms)
+{
+#ifndef PHP_WIN32
+	if (php_io_wait_handler) {
+		struct pollfd p = {.fd = fd, .events = (short) events};
+		int n = php_io_wait_handler(&p, 1, timeout_ms);
+
+		return n > 0 ? p.revents : n;
+	}
+#endif
+	return php_pollfd_for_ms(fd, events, timeout_ms);
+}
+
 #if defined(PHP_WIN32) || defined(__riscos__)
 #undef AF_UNIX
 #endif
@@ -390,7 +416,7 @@ PHPAPI int php_network_connect_socket(php_socket_t sockfd,
 	}
 
 	while (true) {
-		n = php_pollfd_for(sockfd, events, timeout ? &working_timeout : NULL);
+		n = php_pollfd_for_yielding(sockfd, events, timeout ? &working_timeout : NULL);
 		if (n < 0) {
 			if (errno == EINTR) {
 #ifdef HAVE_GETTIMEOFDAY

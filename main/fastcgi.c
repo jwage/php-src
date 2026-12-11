@@ -198,6 +198,7 @@ struct _fcgi_request {
 	int            fd;
 	int            id;
 	int            keep;
+	int            read_timeout_ms;
 #ifdef TCP_NODELAY
 	int            nodelay;
 #endif
@@ -213,6 +214,10 @@ struct _fcgi_request {
 
 	fcgi_req_hook  hook;
 
+	bool           (*idle)(void);
+	/* the idle hook gave up while waiting for a connection */
+	bool           idle_accepting;
+
 	int            has_env;
 	fcgi_hash      env;
 };
@@ -220,6 +225,14 @@ struct _fcgi_request {
 /* maybe it's better to use weak name instead */
 #ifndef HAVE_ATTRIBUTE_WEAK
 static fcgi_logger fcgi_log;
+#endif
+
+#define FCGI_IDLE_INTERVAL 500
+
+#if EAGAIN == EWOULDBLOCK
+# define FCGI_ACCEPT_TIMED_OUT(error) ((error) == EAGAIN)
+#else
+# define FCGI_ACCEPT_TIMED_OUT(error) ((error) == EAGAIN || (error) == EWOULDBLOCK)
 #endif
 
 typedef union _sa_t {
@@ -933,12 +946,35 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 	return n;
 }
 
+/* Several requests are served by this process: no wait for a client may block
+ * the others for long. */
+static int fcgi_concurrent = 0;
+
+#define FCGI_CONCURRENT_READ_TIMEOUT 5000
+#define FCGI_CONCURRENT_BODY_TIMEOUT 60000
+
 static inline ssize_t safe_read(fcgi_request *req, void *buf, size_t count)
 {
 	int    ret;
 	size_t n = 0;
 
 	do {
+#ifndef _WIN32
+		if (fcgi_concurrent) {
+			/* yields to the other requests when called from one, else waits a bounded time */
+			int events;
+
+			do {
+				errno = 0;
+				events = php_io_wait(req->fd, POLLIN, req->read_timeout_ms);
+			} while (events < 0 && errno == EINTR);
+
+			if (events <= 0) {
+				req->keep = 0;
+				return -1;
+			}
+		}
+#endif
 #ifdef _WIN32
 		size_t tmp;
 #endif
@@ -1032,6 +1068,7 @@ static int fcgi_read_request(fcgi_request *req)
 		return 0;
 	}
 
+	req->read_timeout_ms = FCGI_CONCURRENT_READ_TIMEOUT;
 	req->keep = 0;
 	req->ended = 0;
 	req->in_len = 0;
@@ -1202,6 +1239,8 @@ int fcgi_read(fcgi_request *req, char *str, int len)
 
 	n = 0;
 	rest = len;
+	/* the script is running: the wait gives way to the other requests */
+	req->read_timeout_ms = FCGI_CONCURRENT_BODY_TIMEOUT;
 	while (rest > 0) {
 		if (req->in_len == 0) {
 			if (safe_read(req, &hdr, sizeof(fcgi_header)) != sizeof(fcgi_header) ||
@@ -1247,6 +1286,11 @@ int fcgi_read(fcgi_request *req, char *str, int len)
 	return n;
 }
 
+void fcgi_set_concurrent(int enable)
+{
+	fcgi_concurrent = enable;
+}
+
 void fcgi_close(fcgi_request *req, int force, int destroy)
 {
 	if (destroy && req->has_env) {
@@ -1284,8 +1328,9 @@ void fcgi_close(fcgi_request *req, int force, int destroy)
 			char buf[8];
 
 			shutdown(req->fd, SHUT_WR);
-			/* read any remaining data, it may be omitted */
-			while (recv(req->fd, buf, sizeof(buf), 0) > 0) {}
+			/* read any remaining data, it may be omitted; with other requests in
+			 * flight a client that keeps its end open must not hold them up */
+			while (recv(req->fd, buf, sizeof(buf), fcgi_concurrent ? MSG_DONTWAIT : 0) > 0) {}
 		}
 		close(req->fd);
 #endif
@@ -1343,6 +1388,43 @@ static int fcgi_is_allowed(void) {
 	return 0;
 }
 
+
+void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void))
+{
+	req->idle = idle;
+#ifndef _WIN32
+	if (idle) {
+		/* Linux applies this to accept(). Elsewhere accept() keeps blocking and
+		 * the hook is only called on kept connections. */
+		struct timeval timeout = {0, FCGI_IDLE_INTERVAL * 1000};
+
+		setsockopt(req->listen_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	}
+#endif
+}
+
+int fcgi_request_get_fd(fcgi_request *req)
+{
+	return req->fd;
+}
+
+int fcgi_request_get_listen_fd(fcgi_request *req)
+{
+	return req->listen_socket;
+}
+
+bool fcgi_request_wait(fcgi_request *req, int timeout)
+{
+#ifdef _WIN32
+	return true;
+#else
+	int ret = php_pollfd_for_ms(req->fd >= 0 ? req->fd : req->listen_socket, POLLIN, timeout);
+
+	/* errors are left to accept() and read() to report */
+	return ret != 0 && !(ret < 0 && errno == EINTR);
+#endif
+}
+
 int fcgi_accept_request(fcgi_request *req)
 {
 #ifdef _WIN32
@@ -1357,7 +1439,12 @@ int fcgi_accept_request(fcgi_request *req)
 					return -1;
 				}
 
-				req->hook.on_accept();
+				if (req->idle_accepting) {
+					/* the process is already accounted as accepting */
+					req->idle_accepting = false;
+				} else {
+					req->hook.on_accept();
+				}
 #ifdef _WIN32
 				if (!req->tcp) {
 					pipe = (HANDLE)_get_osfhandle(req->listen_socket);
@@ -1388,9 +1475,24 @@ int fcgi_accept_request(fcgi_request *req)
 					sa_t sa;
 					socklen_t len = sizeof(sa);
 
-					FCGI_LOCK(req->listen_socket);
-					req->fd = accept(listen_socket, (struct sockaddr *)&sa, &len);
-					FCGI_UNLOCK(req->listen_socket);
+					while (1) {
+						FCGI_LOCK(req->listen_socket);
+						req->fd = accept(listen_socket, (struct sockaddr *)&sa, &len);
+						FCGI_UNLOCK(req->listen_socket);
+
+						/* only happens once fcgi_request_set_idle_hook() put a
+						 * timeout on the socket, which a reload passes on */
+						if (req->fd >= 0 || in_shutdown || !FCGI_ACCEPT_TIMED_OUT(errno)) {
+							break;
+						}
+						if (req->idle && !req->idle()) {
+							req->idle_accepting = true;
+							return -1;
+						}
+						if (!req->idle) {
+							php_pollfd_for_ms(req->listen_socket, POLLIN, 1000);
+						}
+					}
 
 					client_sa = sa;
 					if (req->fd >= 0 && !fcgi_is_allowed()) {
@@ -1424,6 +1526,17 @@ int fcgi_accept_request(fcgi_request *req)
 #else
 				if (req->fd >= 0) {
 					int ret;
+					/* An accepted socket inherits the receive timeout the idle
+					 * hook puts on the listening socket, which a reload passes
+					 * on. A slow request body must not run into it. */
+					struct timeval no_timeout = {0, 0};
+
+					setsockopt(req->fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+
+					if (fcgi_concurrent) {
+						/* the caller polls the connection and comes back to read it */
+						return -2;
+					}
 
 					do {
 						errno = 0;
@@ -1436,9 +1549,17 @@ int fcgi_accept_request(fcgi_request *req)
 				}
 #endif
 			}
-		} else if (in_shutdown) {
+		} else if (in_shutdown && !fcgi_concurrent) {
 			return -1;
 		}
+#ifndef _WIN32
+		/* a kept connection can stay silent for a long time */
+		while (req->idle && !fcgi_request_wait(req, FCGI_IDLE_INTERVAL)) {
+			if (in_shutdown || !req->idle()) {
+				return -1;
+			}
+		}
+#endif
 		req->hook.on_read();
 		int read_result = fcgi_read_request(req);
 		if (read_result == 1) {

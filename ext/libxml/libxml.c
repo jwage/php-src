@@ -18,6 +18,7 @@
 #endif
 
 #include "php.h"
+#include "php_main.h"
 #include "SAPI.h"
 
 #include "zend_variables.h"
@@ -1027,6 +1028,23 @@ PHP_LIBXML_API php_stream_context *php_libxml_switch_context(php_stream_context 
 	return old_context;
 }
 
+/* See php_request_reset(). libxml_use_internal_errors() stays as set. */
+static void php_libxml_request_reset(bool startup)
+{
+	if (!startup) {
+		if (ZEND_FCC_INITIALIZED(LIBXML(entity_loader_callback))) {
+			zend_fcc_dtor(&LIBXML(entity_loader_callback));
+		}
+		LIBXML(entity_loader_disabled) = false;
+		LIBXML(stream_context) = NULL;
+	}
+
+	xmlResetLastError();
+	if (LIBXML(error_list)) {
+		zend_llist_clean(LIBXML(error_list));
+	}
+}
+
 static PHP_MINIT_FUNCTION(libxml)
 {
 	php_libxml_initialize();
@@ -1059,6 +1077,8 @@ static PHP_MINIT_FUNCTION(libxml)
 	}
 
 	php_libxml_register_image_svg_handler();
+
+	php_request_reset_register(php_libxml_request_reset);
 
 	return SUCCESS;
 }

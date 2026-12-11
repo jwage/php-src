@@ -21,6 +21,7 @@
 #include <signal.h>
 
 #include "php.h"
+#include "php_main.h"
 #include "php_ini.h"
 #include "ext/standard/info.h"
 #include "php_mysqli.h"
@@ -449,9 +450,12 @@ static PHP_GINIT_FUNCTION(mysqli)
 /* }}} */
 
 /* {{{ PHP_MINIT_FUNCTION */
+static void php_mysqli_request_reset(bool startup);
+
 PHP_MINIT_FUNCTION(mysqli)
 {
 	REGISTER_INI_ENTRIES();
+	php_request_reset_register(php_mysqli_request_reset);
 
 	memcpy(&mysqli_object_handlers, &std_object_handlers, sizeof(zend_object_handlers));
 	mysqli_object_handlers.offset = offsetof(mysqli_object, zo);
@@ -531,6 +535,20 @@ PHP_MSHUTDOWN_FUNCTION(mysqli)
 	return SUCCESS;
 }
 /* }}} */
+
+/* Worker mode: what RINIT and RSHUTDOWN do for a request. */
+static void php_mysqli_request_reset(bool startup)
+{
+	if (startup) {
+		return;
+	}
+	if (MyG(error_msg)) {
+		efree(MyG(error_msg));
+		MyG(error_msg) = NULL;
+	}
+	MyG(error_no) = 0;
+	MyG(report_mode) = MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT;
+}
 
 /* {{{ PHP_RINIT_FUNCTION */
 PHP_RINIT_FUNCTION(mysqli)

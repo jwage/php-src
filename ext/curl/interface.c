@@ -19,6 +19,7 @@
 #endif
 
 #include "php.h"
+#include "php_network.h"
 #include "Zend/zend_exceptions.h"
 
 #include <stdio.h>
@@ -2448,6 +2449,64 @@ void _php_curl_cleanup_handle(php_curl *ch)
 }
 /* }}} */
 
+#ifndef PHP_WIN32
+/* curl_easy_perform() waits inside libcurl, so run the transfer on a multi
+ * handle and do the waiting here. */
+static CURLcode php_curl_perform_yielding(CURL *cp)
+{
+	CURLM *multi = curl_multi_init();
+	CURLcode result = CURLE_FAILED_INIT;
+	CURLMsg *message;
+	int running = 1, left;
+
+	if (!multi) {
+		return CURLE_OUT_OF_MEMORY;
+	}
+	if (curl_multi_add_handle(multi, cp) != CURLM_OK) {
+		curl_multi_cleanup(multi);
+		return result;
+	}
+
+	while (curl_multi_perform(multi, &running) == CURLM_OK && running) {
+		fd_set readable, writable, failed;
+		struct pollfd fds[16];
+		unsigned int nfds = 0;
+		int max_fd = -1;
+		long timeout = -1;
+
+		FD_ZERO(&readable);
+		FD_ZERO(&writable);
+		FD_ZERO(&failed);
+		curl_multi_fdset(multi, &readable, &writable, &failed, &max_fd);
+		curl_multi_timeout(multi, &timeout);
+
+		for (int fd = 0; fd <= max_fd && nfds < sizeof(fds) / sizeof(fds[0]); fd++) {
+			short events = (FD_ISSET(fd, &readable) ? POLLIN : 0) | (FD_ISSET(fd, &writable) ? POLLOUT : 0);
+
+			if (events) {
+				fds[nfds++] = (struct pollfd) {.fd = fd, .events = events};
+			}
+		}
+
+		/* without a descriptor, e.g. while resolving, look again shortly */
+		if (timeout < 0 || (!nfds && timeout > 10)) {
+			timeout = nfds ? 1000 : 10;
+		}
+		php_io_wait_handler(fds, nfds, (int) timeout);
+	}
+
+	while ((message = curl_multi_info_read(multi, &left))) {
+		if (message->msg == CURLMSG_DONE && message->easy_handle == cp) {
+			result = message->data.result;
+		}
+	}
+
+	curl_multi_remove_handle(multi, cp);
+	curl_multi_cleanup(multi);
+	return result;
+}
+#endif
+
 /* {{{ Perform a cURL session */
 PHP_FUNCTION(curl_exec)
 {
@@ -2465,7 +2524,11 @@ PHP_FUNCTION(curl_exec)
 
 	_php_curl_cleanup_handle(ch);
 
+#ifndef PHP_WIN32
+	error = php_io_wait_handler ? php_curl_perform_yielding(ch->cp) : curl_easy_perform(ch->cp);
+#else
 	error = curl_easy_perform(ch->cp);
+#endif
 	SAVE_CURL_ERROR(ch, error);
 
 	if (error != CURLE_OK) {

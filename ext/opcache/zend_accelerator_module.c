@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include "php.h"
+#include "php_main.h"
 #include "ZendAccelerator.h"
 #include "zend_API.h"
 #include "zend_closures.h"
@@ -483,6 +484,7 @@ static ZEND_NAMED_FUNCTION(accel_is_readable)
 static ZEND_MINIT_FUNCTION(zend_accelerator)
 {
 	start_accel_extension();
+	php_request_reset_register(zend_accel_request_reset);
 
 	return SUCCESS;
 }

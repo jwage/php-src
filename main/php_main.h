@@ -64,6 +64,33 @@ PHPAPI zend_result php_lint_script(zend_file_handle *file);
 PHPAPI void php_handle_aborted_connection(void);
 PHPAPI int php_handle_auth_data(const char *auth);
 
+/* Set by ext/session. Begins or ends the session part of one request, for SAPIs
+ * which serve several requests with one running script. */
+typedef void (*php_request_reset_func)(bool startup);
+
+/* Request scoped module state, for a SAPI that sets a request aside while it
+ * runs another one in the same process (php_io_wait()). A module that keeps
+ * something of the request in its globals, such as the last error of a
+ * function, describes how to move it. */
+typedef struct _php_request_state_ops {
+	/* bytes the module needs to keep a request's state */
+	size_t size;
+	/* moves the state of the running request to state and leaves the module
+	 * in the state of a request that has not done anything yet */
+	void (*save)(void *state);
+	/* drops what the module holds and takes over a request's state */
+	void (*restore)(const void *state);
+} php_request_state_ops;
+
+PHPAPI void php_request_state_register(const php_request_state_ops *ops);
+PHPAPI size_t php_request_state_size(void);
+PHPAPI void php_request_state_save(char *to);
+PHPAPI void php_request_state_restore(const char *from);
+
+PHPAPI void php_request_reset_register(php_request_reset_func func);
+PHPAPI void php_request_reset(bool startup);
+extern PHPAPI bool php_request_reset_others_in_flight;
+
 PHPAPI void php_html_puts(const char *str, size_t siz);
 PHPAPI zend_result php_stream_open_for_zend_ex(zend_file_handle *handle, int mode);
 

@@ -137,6 +137,8 @@ static ZEND_INI_MH((*orig_include_path_on_modify)) = NULL;
 static zend_result (*orig_post_startup_cb)(void);
 
 static zend_result accel_post_startup(void);
+static bool accel_restart_is_pending(void);
+static bool accel_request_is_uncached(void);
 static zend_result accel_finish_startup(void);
 
 #ifndef ZEND_WIN32
@@ -3068,6 +3070,24 @@ static void accel_reset_pcre_cache(void)
 	} ZEND_HASH_FOREACH_END();
 }
 
+/* Worker mode: RINIT does not run for the requests after the first. Revalidation
+ * and the lookup caches go by the time of the request and its directories. */
+void zend_accel_request_reset(bool startup)
+{
+	if (!startup || !ZCG(accelerator_enabled)) {
+		return;
+	}
+
+	ZCG(request_time) = (time_t)sapi_get_request_time();
+	ZCG(cache_opline) = NULL;
+	ZCG(cache_persistent_script) = NULL;
+	ZCG(include_path_key_len) = 0;
+	ZCG(include_path_check) = true;
+	ZCG(cwd) = NULL;
+	ZCG(cwd_key_len) = 0;
+	ZCG(cwd_check) = true;
+}
+
 ZEND_RINIT_FUNCTION(zend_accelerator)
 {
 	if (!ZCG(enabled) || !accel_startup_ok) {
@@ -3685,6 +3705,8 @@ static int accel_startup(zend_extension *extension)
 
 	orig_post_startup_cb = zend_post_startup_cb;
 	zend_post_startup_cb = accel_post_startup;
+	zend_accel_restart_is_pending_cb = accel_restart_is_pending;
+	zend_accel_request_is_uncached_cb = accel_request_is_uncached;
 
 	/* Prevent unloading */
 	extension->handle = 0;
@@ -4010,6 +4032,17 @@ void accel_shutdown(void)
 	}
 
 	accel_startup_ok = false;
+}
+
+static bool accel_request_is_uncached(void)
+{
+	return ZCG(enabled) && accel_startup_ok && !file_cache_only
+		&& !ZCG(accelerator_enabled) && ZCSG(accelerator_enabled);
+}
+
+static bool accel_restart_is_pending(void)
+{
+	return ZCG(enabled) && accel_startup_ok && !file_cache_only && ZCSG(restart_pending);
 }
 
 void zend_accel_schedule_restart(zend_accel_restart_reason reason)

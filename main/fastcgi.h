@@ -97,6 +97,18 @@ int fcgi_finish_request(fcgi_request *req, int force_close);
 const char *fcgi_get_last_client_ip(void);
 void fcgi_set_in_shutdown(int new_value);
 void fcgi_request_set_keep(fcgi_request *req, int new_value);
+/* While set, fcgi_accept_request() calls "idle" now and then while it waits and
+ * returns -1 once that returns false. */
+void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void));
+/* Waits up to "timeout" milliseconds for the next request to arrive */
+bool fcgi_request_wait(fcgi_request *req, int timeout);
+/* The descriptor the next request arrives on */
+int fcgi_request_get_fd(fcgi_request *req);
+int fcgi_request_get_listen_fd(fcgi_request *req);
+/* Several requests share the process: waits for a client are bounded, a new
+ * connection is returned as -2 from fcgi_accept_request() before it is read,
+ * and closing does not wait for the client. */
+void fcgi_set_concurrent(int enable);
 
 #ifndef HAVE_ATTRIBUTE_WEAK
 typedef void (*fcgi_logger)(int type, const char *fmt, ...) ZEND_ATTRIBUTE_FORMAT(printf, 2, 3);

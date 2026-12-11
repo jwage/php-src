@@ -24,6 +24,7 @@
 #include <math.h>
 
 #include "php.h"
+#include "php_main.h"
 
 #include "Zend/zend_exceptions.h"
 
@@ -716,6 +717,16 @@ static PHP_GINIT_FUNCTION(random)
 }
 /* }}} */
 
+/* See php_request_reset(). Without this one request could seed, or learn, the
+ * numbers of the next one. */
+static void php_random_request_reset(bool startup)
+{
+	if (startup) {
+		RANDOM_G(combined_lcg_seeded) = false;
+		RANDOM_G(mt19937_seeded) = false;
+	}
+}
+
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(random)
 {
@@ -783,6 +794,8 @@ PHP_MINIT_FUNCTION(random)
 	random_ce_Random_IntervalBoundary = register_class_Random_IntervalBoundary();
 
 	register_random_symbols(module_number);
+
+	php_request_reset_register(php_random_request_reset);
 
 	return SUCCESS;
 }

@@ -20,6 +20,7 @@
 
 #include "libmbfl/config.h"
 #include "php.h"
+#include "php_main.h"
 #include "php_ini.h"
 #include "php_variables.h"
 #include "mbstring.h"
@@ -1045,6 +1046,31 @@ static PHP_GSHUTDOWN_FUNCTION(mbstring)
 static void init_check_utf8(void);
 #endif
 
+/* See php_request_reset(). What the script configured before its first request
+ * is kept, what a request changes is undone. */
+static void php_mb_request_reset(bool startup)
+{
+	ZEND_TLS const mbfl_encoding *internal_encoding, *http_output_encoding;
+	ZEND_TLS int illegal_mode;
+	ZEND_TLS uint32_t illegal_substchar;
+	ZEND_TLS bool saved = false;
+
+	if (startup) {
+		internal_encoding = MBSTRG(current_internal_encoding);
+		http_output_encoding = MBSTRG(current_http_output_encoding);
+		illegal_mode = MBSTRG(current_filter_illegal_mode);
+		illegal_substchar = MBSTRG(current_filter_illegal_substchar);
+		saved = true;
+	} else if (saved) {
+		saved = false;
+		MBSTRG(current_internal_encoding) = internal_encoding;
+		MBSTRG(current_http_output_encoding) = http_output_encoding;
+		MBSTRG(current_filter_illegal_mode) = illegal_mode;
+		MBSTRG(current_filter_illegal_substchar) = illegal_substchar;
+	}
+	MBSTRG(illegalchars) = 0;
+}
+
 /* {{{ PHP_MINIT_FUNCTION(mbstring) */
 PHP_MINIT_FUNCTION(mbstring)
 {
@@ -1089,6 +1115,8 @@ ZEND_TSRMLS_CACHE_UPDATE();
 	init_check_utf8();
 	init_convert_utf16();
 #endif
+
+	php_request_reset_register(php_mb_request_reset);
 
 	return SUCCESS;
 }

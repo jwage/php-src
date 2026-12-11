@@ -15,6 +15,7 @@
 #include "php.h"
 #include "php_ini.h"
 #include "php_pcre.h"
+#include "php_main.h"
 #include "ext/standard/info.h"
 #include "ext/standard/basic_functions.h"
 #include "zend_smart_str.h"
@@ -411,6 +412,24 @@ static PHP_MINFO_FUNCTION(pcre)
 }
 /* }}} */
 
+#ifndef ZTS
+/* what preg_last_error() reports */
+static void php_pcre_state_save(void *state)
+{
+	*(php_pcre_error_code *) state = PCRE_G(error_code);
+	PCRE_G(error_code) = PHP_PCRE_NO_ERROR;
+}
+
+static void php_pcre_state_restore(const void *state)
+{
+	PCRE_G(error_code) = *(const php_pcre_error_code *) state;
+}
+
+static const php_request_state_ops php_pcre_state_ops = {
+	sizeof(php_pcre_error_code), php_pcre_state_save, php_pcre_state_restore
+};
+#endif
+
 /* {{{ PHP_MINIT_FUNCTION(pcre) */
 static PHP_MINIT_FUNCTION(pcre)
 {
@@ -435,6 +454,10 @@ static PHP_MINIT_FUNCTION(pcre)
 	php_pcre_version = _pcre2_config_str(PCRE2_CONFIG_VERSION);
 
 	register_php_pcre_symbols(module_number);
+
+#ifndef ZTS
+	php_request_state_register(&php_pcre_state_ops);
+#endif
 
 	return SUCCESS;
 }

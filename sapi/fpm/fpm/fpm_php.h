@@ -31,6 +31,11 @@
 struct fpm_worker_pool_s;
 
 int fpm_php_init_child(struct fpm_worker_pool_s *wp);
+const char *fpm_php_worker_script(void);
+int fpm_php_worker_concurrency(void);
+/* request_terminate_timeout of a pool whose child serves requests concurrently, which
+ * enforces it per request itself; 0 otherwise */
+int fpm_php_worker_terminate_timeout(void);
 char *fpm_php_script_filename(void);
 char *fpm_php_request_uri(void);
 char *fpm_php_request_method(void);

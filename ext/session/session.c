@@ -32,6 +32,7 @@
 #include "php_ini.h"
 #include "rfc1867.h"
 #include "php_variables.h"
+#include "php_main.h"
 #include "php_session.h"
 #include "session_arginfo.h"
 #include "ext/standard/php_var.h"
@@ -3081,8 +3082,61 @@ static void session_handler_interface_gets_implemented(zend_class_entry *self, z
 	}
 }
 
+/* Forgets everything about the current session. User save handlers stay
+ * registered. */
+static void php_session_forget(void)
+{
+	bool uses_object_handlers = PS(mod_user_uses_object_methods_as_handlers);
+
+	php_rshutdown_session_globals();
+	php_rinit_session_globals();
+	PS(mod_user_uses_object_methods_as_handlers) = uses_object_handlers;
+}
+
+/* See php_request_reset(). */
+static void php_session_request(bool startup)
+{
+	ZEND_TLS const ps_module *boot_mod;
+
+	if (startup) {
+		boot_mod = PS(mod);
+
+		/* session.auto_start started one while the script booted */
+		if (PS(session_status) == php_session_active) {
+			php_session_abort();
+		}
+		php_session_forget();
+
+		if (PS(auto_start)) {
+			php_session_start();
+		}
+		return;
+	}
+
+	if (PS(session_status) == php_session_active) {
+		php_session_flush(true);
+	}
+	php_session_forget();
+
+	/* ini_set() cannot select the "user" handler, so restoring the one the
+	 * script registered has to happen here */
+	if (boot_mod == &ps_mod_user && PS(mod) != boot_mod) {
+		zend_string *name = ZSTR_INIT_LITERAL("session.save_handler", false);
+		zend_string *value = ZSTR_INIT_LITERAL("user", false);
+
+		PS(set_handler) = true;
+		zend_alter_ini_entry_ex(name, value, PHP_INI_SYSTEM, PHP_INI_STAGE_DEACTIVATE, true);
+		PS(set_handler) = false;
+
+		zend_string_release(value);
+		zend_string_release(name);
+	}
+	boot_mod = NULL;
+}
+
 static PHP_MINIT_FUNCTION(session)
 {
+	php_request_reset_register(php_session_request);
 	zend_register_auto_global(zend_string_init_interned(ZEND_STRL("_SESSION"), true), false, NULL);
 
 	my_module_number = module_number;

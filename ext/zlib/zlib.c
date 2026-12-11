@@ -21,6 +21,7 @@
 #endif
 
 #include "php.h"
+#include "php_main.h"
 #include "SAPI.h"
 #include "php_ini.h"
 #include "ext/standard/info.h"
@@ -1405,6 +1406,19 @@ PHP_INI_END()
 
 /* }}} */
 
+/* See php_request_reset(). The client's Accept-Encoding is remembered per
+ * request. */
+static void php_zlib_request_reset(bool startup)
+{
+	zend_module_entry *module = &php_zlib_module_entry;
+
+	if (startup) {
+		module->request_startup_func(module->type, module->module_number);
+	} else if (module->request_shutdown_func) {
+		module->request_shutdown_func(module->type, module->module_number);
+	}
+}
+
 /* {{{ PHP_MINIT_FUNCTION */
 static PHP_MINIT_FUNCTION(zlib)
 {
@@ -1440,6 +1454,8 @@ static PHP_MINIT_FUNCTION(zlib)
 	register_zlib_symbols(module_number);
 
 	REGISTER_INI_ENTRIES();
+	php_request_reset_register(php_zlib_request_reset);
+
 	return SUCCESS;
 }
 /* }}} */

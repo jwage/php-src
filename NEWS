@@ -41,6 +41,9 @@ PHP                                                                        NEWS
 - FPM:
   . Use recommended TYPE, HELP order for OpenMetrics metadata.
     (Marcel Hernandez)
+  . Added worker mode: with the "worker.script" pool directive each child boots
+    an application once and serves requests with it through
+    fpm_handle_request(). (jwage)
 
 - GD:
   . Fixed imagecolormatch() and imagejpeg() ValueError messages. (lacatoire)

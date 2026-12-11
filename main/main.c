@@ -91,6 +91,74 @@
 /* }}} */
 
 PHPAPI int (*php_register_internal_extensions_func)(void) = php_register_internal_extensions;
+static php_request_reset_func php_request_reset_funcs[32];
+static size_t php_request_reset_count = 0;
+
+static const php_request_state_ops *php_request_states[16];
+static unsigned int php_request_state_count = 0;
+
+/* Set while a request ends and others still run: what they share is not theirs to reset. */
+PHPAPI bool php_request_reset_others_in_flight = false;
+
+PHPAPI void php_request_state_register(const php_request_state_ops *ops)
+{
+	ZEND_ASSERT(php_request_state_count < sizeof(php_request_states) / sizeof(php_request_states[0]));
+	php_request_states[php_request_state_count++] = ops;
+}
+
+PHPAPI size_t php_request_state_size(void)
+{
+	size_t size = 0;
+
+	for (unsigned int i = 0; i < php_request_state_count; i++) {
+		size += php_request_states[i]->size;
+	}
+	return size;
+}
+
+PHPAPI void php_request_state_save(char *to)
+{
+	for (unsigned int i = 0; i < php_request_state_count; i++) {
+		php_request_states[i]->save(to);
+		to += php_request_states[i]->size;
+	}
+}
+
+PHPAPI void php_request_state_restore(const char *from)
+{
+	for (unsigned int i = 0; i < php_request_state_count; i++) {
+		php_request_states[i]->restore(from);
+		from += php_request_states[i]->size;
+	}
+}
+
+PHPAPI void php_request_reset_register(php_request_reset_func func)
+{
+	for (size_t i = 0; i < php_request_reset_count; i++) {
+		if (php_request_reset_funcs[i] == func) {
+			return;
+		}
+	}
+	ZEND_ASSERT(php_request_reset_count < sizeof(php_request_reset_funcs) / sizeof(php_request_reset_funcs[0]));
+	php_request_reset_funcs[php_request_reset_count++] = func;
+}
+
+/* Starts (true) or ends (false) one of several requests served by one script.
+ * Ending runs in reverse order, as a request shutdown does. A fatal error while
+ * starting unwinds to the caller. Ending may be called without a start, so a
+ * function must only restore what its start saved. */
+PHPAPI void php_request_reset(bool startup)
+{
+	for (size_t i = 0; i < php_request_reset_count; i++) {
+		if (startup) {
+			php_request_reset_funcs[i](true);
+			continue;
+		}
+		zend_try {
+			php_request_reset_funcs[php_request_reset_count - 1 - i](false);
+		} zend_end_try();
+	}
+}
 
 #ifndef ZTS
 php_core_globals core_globals;
@@ -2522,6 +2590,8 @@ int php_module_shutdown_wrapper(sapi_module_struct *sapi_globals)
 /* {{{ php_module_shutdown */
 void php_module_shutdown(void)
 {
+	php_request_reset_count = 0;
+	php_request_state_count = 0;
 	int module_number=0;
 
 	module_shutdown = true;

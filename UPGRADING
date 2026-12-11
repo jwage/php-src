@@ -144,6 +144,13 @@ PHP 8.7 UPGRADE NOTES
   . The so_linger, so_rcvbuf and so_sndbuf stream socket context options are
     now also applied to unix and unix datagram sockets.
 
+- FPM:
+  . A pool with the new "worker.script" directive runs in worker mode. Each
+    child runs the script once, and the script serves one request after another
+    by calling fpm_handle_request(), so an application only boots once per child.
+    Request scoped state such as superglobals, headers, output buffers,
+    sessions, shutdown functions and INI changes is reset between requests.
+
 ========================================
 3. Changes in SAPI modules
 ========================================
@@ -200,6 +207,11 @@ PHP 8.7 UPGRADE NOTES
   . Added grapheme_str_pad() to pad a string to a length counted in grapheme
     clusters, the grapheme counterpart of str_pad() and mb_str_pad().
     RFC: https://wiki.php.net/rfc/grapheme_str_pad
+
+- FPM:
+  . fpm_handle_request()
+    Waits for a request and passes control to the given callback. Only available
+    to the script of a pool configured with "worker.script".
 
 ========================================
 7. New Classes and Interfaces

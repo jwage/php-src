@@ -325,6 +325,7 @@ BEGIN_EXTERN_C()
 
 void start_accel_extension(void);
 void accel_shutdown(void);
+void zend_accel_request_reset(bool startup);
 ZEND_RINIT_FUNCTION(zend_accelerator);
 zend_result accel_post_deactivate(void);
 void zend_accel_schedule_restart(zend_accel_restart_reason reason);

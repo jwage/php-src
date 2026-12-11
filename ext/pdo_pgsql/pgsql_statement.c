@@ -19,6 +19,7 @@
 #endif
 
 #include "php.h"
+#include "php_pdo_pgsql_async.h"
 #include "php_ini.h"
 #include "ext/standard/info.h"
 #include "ext/pdo/php_pdo.h"
@@ -89,15 +90,15 @@ static bool pdo_pgsql_try_cmd(const char *cmd, const char *ok_sqlstate, pdo_pgsq
 		case PQTRANS_INTRANS: /* failure must not abort the caller's transaction */
 			/* PQexec does not run the statements following a failed one */
 			spprintf(&q, 0, "SAVEPOINT pdo_pgsql_savepoint; %s; RELEASE SAVEPOINT pdo_pgsql_savepoint;", cmd);
-			res = PQexec(H->server, q);
+			res = pdo_pgsql_exec(H->server, q);
 
 			if (PQresultStatus(res) != PGRES_COMMAND_OK) {
-				PQclear(PQexec(H->server, "ROLLBACK TO SAVEPOINT pdo_pgsql_savepoint; RELEASE SAVEPOINT pdo_pgsql_savepoint"));
+				PQclear(pdo_pgsql_exec(H->server, "ROLLBACK TO SAVEPOINT pdo_pgsql_savepoint; RELEASE SAVEPOINT pdo_pgsql_savepoint"));
 			}
 
 			break;
 		default:
-			res = PQexec(H->server, cmd);
+			res = pdo_pgsql_exec(H->server, cmd);
 	}
 
 	if (PQresultStatus(res) == PGRES_COMMAND_OK) {
@@ -143,13 +144,13 @@ static void pgsql_stmt_finish(pdo_pgsql_stmt *S, int fin_mode)
 		// @todo Implement !(fin_mode & FIN_DISCARD)
 		//       instead of discarding results we could store them to their statement
 		//       so that their fetch() will get them (albeit not in lazy mode anymore).
-		while ((S->result = PQgetResult(H->server))) {
+		while ((S->result = pdo_pgsql_next_result(H->server))) {
 			ExecStatusType status = PQresultStatus(S->result);
 
 			PQclear(S->result);
 			S->result = NULL;
 
-			/* PQgetResult() keeps handing out the same result while the
+			/* pdo_pgsql_next_result() keeps handing out the same result while the
 			 * connection is copying: only these calls can end it */
 			if (status == PGRES_COPY_IN || status == PGRES_COPY_BOTH) {
 				/* fail a copy in, so that abandoning a statement cannot
@@ -184,7 +185,7 @@ static void pgsql_stmt_finish(pdo_pgsql_stmt *S, int fin_mode)
 		// check if we can circumvent this.
 		char *q = NULL;
 		spprintf(&q, 0, "DEALLOCATE %s", S->stmt_name);
-		res = PQexec(H->server, q);
+		res = pdo_pgsql_exec(H->server, q);
 		efree(q);
 #else
 		res = PQclosePrepared(H->server, S->stmt_name);
@@ -315,7 +316,7 @@ static int pgsql_stmt_execute(pdo_stmt_t *stmt)
 		}
 
 		spprintf(&q, 0, "DECLARE %s SCROLL CURSOR WITH HOLD FOR %s", S->cursor_name, ZSTR_VAL(stmt->active_query_string));
-		S->result = PQexec(H->server, q);
+		S->result = pdo_pgsql_exec(H->server, q);
 		efree(q);
 
 		/* check if declare failed */
@@ -331,7 +332,7 @@ static int pgsql_stmt_execute(pdo_stmt_t *stmt)
 
 		/* fetch to be able to get the number of tuples later, but don't advance the cursor pointer */
 		spprintf(&q, 0, "FETCH FORWARD 0 FROM %s", S->cursor_name);
-		S->result = PQexec(H->server, q);
+		S->result = pdo_pgsql_exec(H->server, q);
 		efree(q);
 	} else if (S->stmt_name) {
 		/* using a prepared statement */
@@ -340,7 +341,7 @@ static int pgsql_stmt_execute(pdo_stmt_t *stmt)
 stmt_retry:
 			/* we deferred the prepare until now, because we didn't
 			 * know anything about the parameter types; now we do */
-			S->result = PQprepare(H->server, S->stmt_name, ZSTR_VAL(S->query),
+			S->result = pdo_pgsql_prepare(H->server, S->stmt_name, ZSTR_VAL(S->query),
 						stmt->bound_params ? zend_hash_num_elements(stmt->bound_params) : 0,
 						S->param_types);
 			status = PQresultStatus(S->result);
@@ -368,7 +369,7 @@ stmt_retry:
 #ifndef HAVE_PQCLOSEPREPARED
 						char buf[100]; /* stmt_name == "pdo_crsr_%08x" */
 						snprintf(buf, sizeof(buf), "DEALLOCATE %s", S->stmt_name);
-						res = PQexec(H->server, buf);
+						res = pdo_pgsql_exec(H->server, buf);
 #else
 						res = PQclosePrepared(H->server, S->stmt_name);
 #endif
@@ -393,7 +394,7 @@ stmt_retry:
 					S->param_formats,
 					0);
 		} else {
-			S->result = PQexecPrepared(H->server, S->stmt_name,
+			S->result = pdo_pgsql_exec_prepared(H->server, S->stmt_name,
 				stmt->bound_params ?
 					zend_hash_num_elements(stmt->bound_params) :
 					0,
@@ -413,7 +414,7 @@ stmt_retry:
 					S->param_formats,
 					0);
 		} else {
-			S->result = PQexecParams(H->server, ZSTR_VAL(S->query),
+			S->result = pdo_pgsql_exec_params(H->server, ZSTR_VAL(S->query),
 				stmt->bound_params ? zend_hash_num_elements(stmt->bound_params) : 0,
 				S->param_types,
 				(const char**)S->param_values,
@@ -426,7 +427,7 @@ stmt_retry:
 		if (S->is_unbuffered) {
 			dispatch_result = PQsendQuery(H->server, ZSTR_VAL(stmt->active_query_string));
 		} else {
-			S->result = PQexec(H->server, ZSTR_VAL(stmt->active_query_string));
+			S->result = pdo_pgsql_exec(H->server, ZSTR_VAL(stmt->active_query_string));
 		}
 	}
 
@@ -451,7 +452,7 @@ stmt_retry:
 #endif
 
 		/* try a first fetch to at least have column names and so on */
-		S->result = PQgetResult(S->H->server);
+		S->result = pdo_pgsql_next_result(S->H->server);
 	}
 
 	status = PQresultStatus(S->result);
@@ -664,7 +665,7 @@ static int pgsql_stmt_fetch(pdo_stmt_t *stmt,
 		if (ori == PDO_FETCH_ORI_ABS || ori == PDO_FETCH_ORI_REL) {
 			efree(ori_str);
 		}
-		S->result = PQexec(S->H->server, q);
+		S->result = pdo_pgsql_exec(S->H->server, q);
 		efree(q);
 		status = PQresultStatus(S->result);
 
@@ -691,7 +692,7 @@ static int pgsql_stmt_fetch(pdo_stmt_t *stmt,
 				S->result = NULL;
 			}
 
-			S->result = PQgetResult(S->H->server);
+			S->result = pdo_pgsql_next_result(S->H->server);
 			if (!S->result) {
 				S->is_running_unbuffered = false;
 				stmt->row_count = 0;
@@ -844,7 +845,7 @@ static zend_always_inline char * pdo_pgsql_translate_oid_to_table(Oid oid, PGcon
 
 	spprintf(&querystr, 0, "SELECT RELNAME FROM PG_CLASS WHERE OID=%d", oid);
 
-	if ((tmp_res = PQexec(conn, querystr)) == NULL || PQresultStatus(tmp_res) != PGRES_TUPLES_OK) {
+	if ((tmp_res = pdo_pgsql_exec(conn, querystr)) == NULL || PQresultStatus(tmp_res) != PGRES_TUPLES_OK) {
 		if (tmp_res) {
 			PQclear(tmp_res);
 		}
@@ -929,7 +930,7 @@ static int pgsql_stmt_get_column_meta(pdo_stmt_t *stmt, zend_long colno, zval *r
 		default:
 			/* Fetch metadata from Postgres system catalogue */
 			spprintf(&q, 0, "SELECT TYPNAME FROM PG_TYPE WHERE OID=%u", S->cols[colno].pgsql_type);
-			res = PQexec(S->H->server, q);
+			res = pdo_pgsql_exec(S->H->server, q);
 			efree(q);
 			status = PQresultStatus(res);
 			if (status == PGRES_TUPLES_OK && 1 == PQntuples(res)) {

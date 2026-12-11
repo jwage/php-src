@@ -18,6 +18,7 @@
 #endif
 
 #include "php.h"
+#include "php_main.h"
 #include "ext/standard/info.h"
 #include "zend_smart_str.h"
 #include "php_json.h"
@@ -38,6 +39,29 @@ static void php_json_implement_json_serializable(zend_class_entry *interface, ze
 	class_type->ce_flags |= ZEND_ACC_USE_GUARDS;
 }
 
+/* See php_request_reset(). */
+#ifndef ZTS
+static void php_json_state_save(void *state)
+{
+	memcpy(state, &JSON_G(error_details), sizeof(php_json_error_details));
+	php_json_error_details_clear(&JSON_G(error_details));
+}
+
+static void php_json_state_restore(const void *state)
+{
+	memcpy(&JSON_G(error_details), state, sizeof(php_json_error_details));
+}
+
+static const php_request_state_ops php_json_state_ops = {
+	sizeof(php_json_error_details), php_json_state_save, php_json_state_restore
+};
+#endif
+
+static void php_json_request_reset(bool startup)
+{
+	php_json_error_details_clear(&JSON_G(error_details));
+}
+
 /* {{{ MINIT */
 static PHP_MINIT_FUNCTION(json)
 {
@@ -47,6 +71,11 @@ static PHP_MINIT_FUNCTION(json)
 	php_json_exception_ce = register_class_JsonException(zend_ce_exception);
 
 	register_json_symbols(module_number);
+
+	php_request_reset_register(php_json_request_reset);
+#ifndef ZTS
+	php_request_state_register(&php_json_state_ops);
+#endif
 
 	return SUCCESS;
 }

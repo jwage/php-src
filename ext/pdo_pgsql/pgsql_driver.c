@@ -19,6 +19,7 @@
 #endif
 
 #include "php.h"
+#include "php_pdo_pgsql_async.h"
 #include "php_ini.h"
 #include "ext/standard/php_string.h" /* For php_addcslashes_str() in _pdo_pgsql_escape_credentials() */
 #include "main/php_network.h"
@@ -410,7 +411,7 @@ static zend_long pgsql_handle_doer(pdo_dbh_t *dbh, const zend_string *sql)
 
 	bool in_trans = pgsql_handle_in_transaction(dbh);
 
-	if (!(res = PQexec(H->server, ZSTR_VAL(sql)))) {
+	if (!(res = pdo_pgsql_exec(H->server, ZSTR_VAL(sql)))) {
 		/* fatal error */
 		pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
 		return -1;
@@ -485,12 +486,12 @@ static zend_string *pdo_pgsql_last_insert_id(pdo_dbh_t *dbh, const zend_string *
 	ExecStatusType status;
 
 	if (name == NULL) {
-		res = PQexec(H->server, "SELECT LASTVAL()");
+		res = pdo_pgsql_exec(H->server, "SELECT LASTVAL()");
 	} else {
 		const char *q[1];
 		q[0] = ZSTR_VAL(name);
 
-		res = PQexecParams(H->server, "SELECT CURRVAL($1)", 1, NULL, q, NULL, NULL, 0);
+		res = pdo_pgsql_exec_params(H->server, "SELECT CURRVAL($1)", 1, NULL, q, NULL, NULL, 0);
 	}
 	status = PQresultStatus(res);
 
@@ -649,7 +650,7 @@ static bool pdo_pgsql_transaction_cmd(const char *cmd, pdo_dbh_t *dbh)
 	PGresult *res;
 	bool ret = true;
 
-	res = PQexec(H->server, cmd);
+	res = pdo_pgsql_exec(H->server, cmd);
 
 	if (PQresultStatus(res) != PGRES_COMMAND_OK) {
 		pdo_pgsql_error(dbh, PQresultStatus(res), pdo_pgsql_sqlstate(res));
@@ -756,10 +757,10 @@ void pgsqlCopyFromArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 	/* Obtain db Handle */
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	while ((pgsql_result = PQgetResult(H->server))) {
+	while ((pgsql_result = pdo_pgsql_next_result(H->server))) {
 		PQclear(pgsql_result);
 	}
-	pgsql_result = PQexec(H->server, query);
+	pgsql_result = pdo_pgsql_exec(H->server, query);
 
 	efree(query);
 	query = NULL;
@@ -822,7 +823,7 @@ void pgsqlCopyFromArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 			RETURN_FALSE;
 		}
 
-		while ((pgsql_result = PQgetResult(H->server))) {
+		while ((pgsql_result = pdo_pgsql_next_result(H->server))) {
 			if (PGRES_COMMAND_OK != PQresultStatus(pgsql_result)) {
 				pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, pdo_pgsql_sqlstate(pgsql_result));
 				command_failed = 1;
@@ -886,10 +887,10 @@ void pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	while ((pgsql_result = PQgetResult(H->server))) {
+	while ((pgsql_result = pdo_pgsql_next_result(H->server))) {
 		PQclear(pgsql_result);
 	}
-	pgsql_result = PQexec(H->server, query);
+	pgsql_result = pdo_pgsql_exec(H->server, query);
 
 	efree(query);
 
@@ -923,7 +924,7 @@ void pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 			RETURN_FALSE;
 		}
 
-		while ((pgsql_result = PQgetResult(H->server))) {
+		while ((pgsql_result = pdo_pgsql_next_result(H->server))) {
 			if (PGRES_COMMAND_OK != PQresultStatus(pgsql_result)) {
 				pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, pdo_pgsql_sqlstate(pgsql_result));
 				command_failed = 1;
@@ -982,7 +983,7 @@ void pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 		RETURN_FALSE;
 	}
 
-	while ((pgsql_result = PQgetResult(H->server))) {
+	while ((pgsql_result = pdo_pgsql_next_result(H->server))) {
 		PQclear(pgsql_result);
 	}
 
@@ -992,7 +993,7 @@ void pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 	} else {
 		spprintf(&query, 0, "COPY %s TO STDIN WITH DELIMITER E'%c' NULL AS E'%s'", table_name, (pg_delim_len ? *pg_delim : '\t'), (pg_null_as_len ? pg_null_as : "\\\\N"));
 	}
-	pgsql_result = PQexec(H->server, query);
+	pgsql_result = pdo_pgsql_exec(H->server, query);
 	efree(query);
 
 	if (pgsql_result) {
@@ -1028,7 +1029,7 @@ void pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 		}
 		php_stream_close(stream);
 
-		while ((pgsql_result = PQgetResult(H->server))) {
+		while ((pgsql_result = pdo_pgsql_next_result(H->server))) {
 			PQclear(pgsql_result);
 		}
 		RETURN_TRUE;
@@ -1073,7 +1074,7 @@ void pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	while ((pgsql_result = PQgetResult(H->server))) {
+	while ((pgsql_result = pdo_pgsql_next_result(H->server))) {
 		PQclear(pgsql_result);
 	}
 
@@ -1083,7 +1084,7 @@ void pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 	} else {
 		spprintf(&query, 0, "COPY %s TO STDIN WITH DELIMITER E'%c' NULL AS E'%s'", table_name, (pg_delim_len ? *pg_delim : '\t'), (pg_null_as_len ? pg_null_as : "\\\\N"));
 	}
-	pgsql_result = PQexec(H->server, query);
+	pgsql_result = pdo_pgsql_exec(H->server, query);
 	efree(query);
 
 	if (pgsql_result) {
@@ -1111,7 +1112,7 @@ void pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 			}
 		}
 
-		while ((pgsql_result = PQgetResult(H->server))) {
+		while ((pgsql_result = pdo_pgsql_next_result(H->server))) {
 			PQclear(pgsql_result);
 		}
 	} else {
@@ -1303,7 +1304,7 @@ void pgsqlGetNotify_internal(INTERNAL_FUNCTION_PARAMETERS)
 	pgsql_notify = PQnotifies(H->server);
 
 	if (ms_timeout && !pgsql_notify) {
-		php_pollfd_for_ms(PQsocket(H->server), PHP_POLLREADABLE, (int)ms_timeout);
+		php_io_wait(PQsocket(H->server), PHP_POLLREADABLE, (int)ms_timeout);
 
 		if (!PQconsumeInput(H->server)) {
 			pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
@@ -1420,7 +1421,7 @@ static void pdo_pgsql_request_shutdown(pdo_dbh_t *dbh)
 #ifndef HAVE_PQCLOSEPREPARED
 			char *q;
 			spprintf(&q, 0, "DEALLOCATE %s", ZSTR_VAL(name));
-			res = PQexec(H->server, q);
+			res = pdo_pgsql_exec(H->server, q);
 			efree(q);
 #else
 			res = PQclosePrepared(H->server, ZSTR_VAL(name));
@@ -1429,7 +1430,7 @@ static void pdo_pgsql_request_shutdown(pdo_dbh_t *dbh)
 		} ZEND_HASH_FOREACH_END();
 		zend_hash_clean(H->prepared_stmts);
 
-		res = PQexec(H->server, "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; "
+		res = pdo_pgsql_exec(H->server, "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; "
 			"SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES");
 
 		if (PQresultStatus(res) != PGRES_COMMAND_OK && PQstatus(H->server) == CONNECTION_OK) {
@@ -1564,7 +1565,7 @@ static int pdo_pgsql_handle_factory(pdo_dbh_t *dbh, zval *driver_options) /* {{{
 	}
 	smart_str_0(&conn_str);
 
-	H->server = PQconnectdb(ZSTR_VAL(conn_str.s));
+	H->server = pdo_pgsql_connect(ZSTR_VAL(conn_str.s));
 	H->lob_streams = (HashTable *) pemalloc(sizeof(HashTable), dbh->is_persistent);
 	zend_hash_init(H->lob_streams, 0, NULL, NULL, 1);
 	if (dbh->is_persistent) {

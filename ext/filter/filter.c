@@ -20,6 +20,7 @@
 #endif
 
 #include "php_filter.h"
+#include "php_main.h"
 #include "main/php_variables.h"
 #include "ext/standard/info.h"
 
@@ -150,6 +151,34 @@ ZEND_TSRMLS_CACHE_UPDATE();
 }
 /* }}} */
 
+/* See php_request_reset(). The raw input of a request is kept for
+ * filter_input(). */
+#ifndef ZTS
+/* the five copies of the request's input, which follow each other */
+static void php_filter_state_save(void *state)
+{
+	memcpy(state, &filter_globals.post_array, 5 * sizeof(zval));
+	memset(&filter_globals.post_array, 0, 5 * sizeof(zval));
+}
+
+static void php_filter_state_restore(const void *state)
+{
+	PHP_RSHUTDOWN(filter)(MODULE_PERSISTENT, 0);
+	memcpy(&filter_globals.post_array, state, 5 * sizeof(zval));
+}
+
+static const php_request_state_ops php_filter_state_ops = {
+	5 * sizeof(zval), php_filter_state_save, php_filter_state_restore
+};
+#endif
+
+static void php_filter_request_reset(bool startup)
+{
+	if (!startup) {
+		PHP_RSHUTDOWN(filter)(MODULE_PERSISTENT, 0);
+	}
+}
+
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(filter)
 {
@@ -163,6 +192,11 @@ PHP_MINIT_FUNCTION(filter)
 
 	php_filter_exception_ce = register_class_Filter_FilterException(zend_ce_exception);
 	php_filter_failed_exception_ce = register_class_Filter_FilterFailedException(php_filter_exception_ce);
+
+	php_request_reset_register(php_filter_request_reset);
+#ifndef ZTS
+	php_request_state_register(&php_filter_state_ops);
+#endif
 
 	return SUCCESS;
 }

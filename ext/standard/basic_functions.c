@@ -14,6 +14,7 @@
  */
 
 #include "php.h"
+#include "php_network.h"
 #include "php_assert.h"
 #include "php_crypt.h"
 #include "php_streams.h"
@@ -276,6 +277,68 @@ PHPAPI double php_get_inf(void) /* {{{ */
 #define BASIC_MSHUTDOWN_SUBMODULE(module) \
 	PHP_MSHUTDOWN(module)(SHUTDOWN_FUNC_ARGS_PASSTHRU);
 
+/* what the script configured before its first request, see php_request_reset();
+ * the locale is NULL outside of a request */
+ZEND_TLS char *basic_boot_locale = NULL;
+ZEND_TLS int basic_boot_umask;
+#ifdef HAVE_PUTENV
+ZEND_TLS HashTable basic_boot_putenv_ht;
+#endif
+
+/* See php_request_reset(). What a script set up before its first request is
+ * kept, what a request leaves behind is dropped. */
+static void php_basic_request_reset(bool startup)
+{
+	if (!startup && BG(user_tick_functions)) {
+		zend_llist_destroy(BG(user_tick_functions));
+		efree(BG(user_tick_functions));
+		BG(user_tick_functions) = NULL;
+	}
+
+	if (startup) {
+		basic_boot_locale = estrdup(setlocale(LC_ALL, NULL));
+		basic_boot_umask = umask(077);
+		umask(basic_boot_umask);
+#ifdef HAVE_PUTENV
+		/* destroying the request's table restores the values from before */
+		basic_boot_putenv_ht = BG(putenv_ht);
+		zend_hash_init(&BG(putenv_ht), 1, NULL, php_putenv_destructor, 0);
+#endif
+	} else if (basic_boot_locale) {
+#ifdef HAVE_PUTENV
+		tsrm_env_lock();
+		zend_hash_destroy(&BG(putenv_ht));
+		tsrm_env_unlock();
+		BG(putenv_ht) = basic_boot_putenv_ht;
+#endif
+		umask(basic_boot_umask);
+		if (strcmp(setlocale(LC_ALL, NULL), basic_boot_locale) != 0) {
+			setlocale(LC_ALL, basic_boot_locale);
+			zend_update_current_locale();
+		}
+		efree(basic_boot_locale);
+		basic_boot_locale = NULL;
+	}
+
+	if (BG(strtok_string)) {
+		zend_string_release(BG(strtok_string));
+		BG(strtok_string) = NULL;
+	}
+	BG(strtok_last) = NULL;
+	memset(BG(strtok_table), 0, 256);
+
+	zval_ptr_dtor(&BG(last_http_headers));
+	ZVAL_UNDEF(&BG(last_http_headers));
+
+	php_clear_stat_cache(false, NULL, 0);
+
+	if (!startup) {
+		/* output_add_rewrite_var() and session.use_trans_sid */
+		PHP_RSHUTDOWN(url_scanner_ex)(MODULE_PERSISTENT, 0);
+		PHP_RINIT(url_scanner_ex)(MODULE_PERSISTENT, 0);
+	}
+}
+
 PHP_MINIT_FUNCTION(basic) /* {{{ */
 {
 #ifdef ZTS
@@ -348,6 +411,8 @@ PHP_MINIT_FUNCTION(basic) /* {{{ */
 	php_register_url_stream_wrapper("data", &php_stream_rfc2397_wrapper);
 	php_register_url_stream_wrapper("http", &php_stream_http_wrapper);
 	php_register_url_stream_wrapper("ftp", &php_stream_ftp_wrapper);
+
+	php_request_reset_register(php_basic_request_reset);
 
 	return SUCCESS;
 }
@@ -433,8 +498,16 @@ PHP_RSHUTDOWN_FUNCTION(basic) /* {{{ */
 #ifdef HAVE_PUTENV
 	tsrm_env_lock();
 	zend_hash_destroy(&BG(putenv_ht));
+	/* the script ended in the middle of a request */
+	if (basic_boot_locale) {
+		zend_hash_destroy(&basic_boot_putenv_ht);
+	}
 	tsrm_env_unlock();
 #endif
+	if (basic_boot_locale) {
+		efree(basic_boot_locale);
+		basic_boot_locale = NULL;
+	}
 
 	if (BG(umask) != -1) {
 		umask(BG(umask));
@@ -1144,6 +1217,13 @@ PHP_FUNCTION(sleep)
 		RETURN_THROWS();
 	}
 
+#ifndef PHP_WIN32
+	if (php_io_wait_handler) {
+		php_io_wait_handler(NULL, 0, num > INT_MAX / 1000 ? INT_MAX : (int) num * 1000);
+		RETURN_LONG(0);
+	}
+#endif
+
 	RETURN_LONG(php_sleep((unsigned int)num));
 }
 /* }}} */
@@ -1163,6 +1243,12 @@ PHP_FUNCTION(usleep)
 	}
 
 #ifdef HAVE_USLEEP
+#ifndef PHP_WIN32
+	if (php_io_wait_handler) {
+		php_io_wait_handler(NULL, 0, (int) ((num + 999) / 1000));
+		return;
+	}
+#endif
 	usleep((unsigned int)num);
 #endif
 }

@@ -269,7 +269,9 @@ void fpm_request_check_timed_out(struct fpm_child_s *child, struct timeval *now,
 		}
 		else
 #endif
-		if (terminate_timeout && tv.tv_sec >= terminate_timeout) {
+		/* a child that runs requests side by side keeps no per-request scoreboard entry
+		 * and ends an overdue request itself */
+		if (terminate_timeout && child->wp->config->worker_concurrency <= 1 && tv.tv_sec >= terminate_timeout) {
 			str_purify_filename(purified_script_filename, proc.script_filename, sizeof(proc.script_filename));
 			fpm_pctl_kill(child->pid, FPM_PCTL_TERM);
 
