@@ -199,6 +199,8 @@ struct _fcgi_request {
 	int            id;
 	int            keep;
 	int            read_timeout_ms;
+	/* when reading the request must be over, in ms of the monotonic clock; 0 for no limit */
+	uint64_t       read_deadline_ms;
 #ifdef TCP_NODELAY
 	int            nodelay;
 #endif
@@ -951,7 +953,19 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 static int fcgi_concurrent = 0;
 
 #define FCGI_CONCURRENT_READ_TIMEOUT 5000
+/* all of a request's headers: a client sending a byte at a time must not hold the process */
+#define FCGI_CONCURRENT_HEADER_TOTAL 10000
 #define FCGI_CONCURRENT_BODY_TIMEOUT 60000
+
+#ifndef _WIN32
+static uint64_t fcgi_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+#endif
 
 static inline ssize_t safe_read(fcgi_request *req, void *buf, size_t count)
 {
@@ -963,10 +977,23 @@ static inline ssize_t safe_read(fcgi_request *req, void *buf, size_t count)
 		if (fcgi_concurrent) {
 			/* yields to the other requests when called from one, else waits a bounded time */
 			int events;
+			int timeout = req->read_timeout_ms;
+
+			if (req->read_deadline_ms) {
+				uint64_t now = fcgi_now_ms();
+
+				if (now >= req->read_deadline_ms) {
+					req->keep = 0;
+					return -1;
+				}
+				if (req->read_deadline_ms - now < (uint64_t) timeout) {
+					timeout = (int) (req->read_deadline_ms - now);
+				}
+			}
 
 			do {
 				errno = 0;
-				events = php_io_wait(req->fd, POLLIN, req->read_timeout_ms);
+				events = php_io_wait(req->fd, POLLIN, timeout);
 			} while (events < 0 && errno == EINTR);
 
 			if (events <= 0) {
@@ -1069,6 +1096,9 @@ static int fcgi_read_request(fcgi_request *req)
 	}
 
 	req->read_timeout_ms = FCGI_CONCURRENT_READ_TIMEOUT;
+#ifndef _WIN32
+	req->read_deadline_ms = fcgi_concurrent ? fcgi_now_ms() + FCGI_CONCURRENT_HEADER_TOTAL : 0;
+#endif
 	req->keep = 0;
 	req->ended = 0;
 	req->in_len = 0;
@@ -1241,6 +1271,7 @@ int fcgi_read(fcgi_request *req, char *str, int len)
 	rest = len;
 	/* the script is running: the wait gives way to the other requests */
 	req->read_timeout_ms = FCGI_CONCURRENT_BODY_TIMEOUT;
+	req->read_deadline_ms = 0;
 	while (rest > 0) {
 		if (req->in_len == 0) {
 			if (safe_read(req, &hdr, sizeof(fcgi_header)) != sizeof(fcgi_header) ||

@@ -1076,7 +1076,25 @@ static void fpm_async_start(fpm_async_slot *slot, zend_fcall_info_cache *fcc)
 	}
 
 	if (!fpm_worker.baseline) {
-		php_request_reset(true);
+		bool started = false;
+
+		/* a fatal error while the modules start (a session handler, say) must
+		 * not end the script under the requests that are in flight */
+		zend_try {
+			php_request_reset(true);
+			started = true;
+		} zend_end_try();
+
+		if (!started) {
+			zend_unset_timeout();
+			SG(sapi_headers).http_response_code = 500;
+			fpm_worker.restart = true;
+			fpm_worker.others_in_flight = fpm_async.active > 0;
+			fpm_worker_end_request();
+			fpm_worker.others_in_flight = false;
+			fpm_worker_unbind();
+			return;
+		}
 		fpm_worker_capture_handlers();
 		fpm_worker.baseline = true;
 	}
