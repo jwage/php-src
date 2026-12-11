@@ -55,6 +55,30 @@
 
 #include "php_network.h"
 
+#ifndef PHP_WIN32
+PHPAPI php_io_wait_func php_io_wait_handler = NULL;
+#endif
+
+{
+#ifndef PHP_WIN32
+#else
+	return false;
+#endif
+}
+
+PHPAPI int php_io_wait(php_socket_t fd, int events, int timeout_ms)
+{
+#ifndef PHP_WIN32
+	if (php_io_wait_handler) {
+		struct pollfd p = {.fd = fd, .events = (short) events};
+		int n = php_io_wait_handler(&p, 1, timeout_ms);
+
+		return n > 0 ? p.revents : n;
+	}
+#endif
+	return php_pollfd_for_ms(fd, events, timeout_ms);
+}
+
 #if defined(PHP_WIN32) || defined(__riscos__)
 #undef AF_UNIX
 #endif

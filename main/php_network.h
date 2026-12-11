@@ -568,4 +568,35 @@ END_EXTERN_C()
 #define MAXFQDNLEN 255
 #endif
 
+#ifndef PHP_WIN32
+/* Experimental. A SAPI that can run something else while PHP waits installs a
+ * handler with the semantics of poll(). With nfds 0 it is a sleep. */
+typedef int (*php_io_wait_func)(struct pollfd *fds, unsigned int nfds, int timeout_ms);
+extern PHPAPI php_io_wait_func php_io_wait_handler;
+#endif
+
+/* Waits for fd, like php_pollfd_for_ms(), but a SAPI running several requests
+ * in one process may run another request meanwhile. Extensions that talk to a
+ * server through their own client library (libpq, ...) use it for their waits,
+ * with the library's non-blocking calls, instead of letting the library block.
+ *
+ * Returns the ready events, 0 on timeout and -1 on error; timeout_ms < 0 waits
+ * forever. */
+PHPAPI int php_io_wait(php_socket_t fd, int events, int timeout_ms);
+
+
+/* php_pollfd_for(), for waits during which a request may be set aside */
+static inline int php_pollfd_for_yielding(php_socket_t fd, int events, struct timeval *timeouttv)
+{
+#ifndef PHP_WIN32
+	if (php_io_wait_handler) {
+		struct pollfd p = {.fd = fd, .events = (short) events};
+		int n = php_io_wait_handler(&p, 1, timeouttv ? (int) php_tvtoto(timeouttv) : -1);
+
+		return n > 0 ? p.revents : n;
+	}
+#endif
+	return php_pollfd_for(fd, events, timeouttv);
+}
+
 #endif /* _PHP_NETWORK_H */
