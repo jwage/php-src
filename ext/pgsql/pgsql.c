@@ -754,7 +754,9 @@ static void php_pgsql_do_connect(INTERNAL_FUNCTION_PARAMETERS, int persistent)
 	smart_str_append_long(&str, connect_type & ~PGSQL_CONNECT_FORCE_NEW);
 	smart_str_0(&str);
 
-	if (persistent && PGG(allow_persistent)) {
+	/* requests that run side by side must not share a connection: one would run
+	 * inside the other's transaction, role and settings */
+	if (persistent && PGG(allow_persistent) && !php_io_wait_yields()) {
 		zend_resource *le;
 
 		/* try to find if we already have this link in our persistent list */

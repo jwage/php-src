@@ -1325,7 +1325,11 @@ static bool fpm_async_handle_request(zend_fcall_info *fci, zend_fcall_info_cache
 			if (!slot) {
 				continue;
 			}
+			errno = 0;
 			int accepted = fcgi_accept_request(slot->request);
+			/* lost the race for a connection to another child, or the peer went
+			 * away before sending anything: nothing is wrong */
+			bool benign = accepted < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == 0);
 			if (accepted == -2) {
 				/* connected, nothing read yet: it comes back when the socket is readable */
 				slot->pending_since = fpm_async_now();
@@ -1334,7 +1338,7 @@ static bool fpm_async_handle_request(zend_fcall_info *fci, zend_fcall_info_cache
 			slot->pending_since = 0;
 			if (accepted < 0) {
 				/* e.g. out of descriptors: the socket stays readable, do not spin on it */
-				if (!fcgi_in_shutdown() && ++failed_accepts >= 100) {
+				if (!benign && !fcgi_in_shutdown() && ++failed_accepts >= 100) {
 					zlog(ZLOG_ERROR, "child %d, accepting connections keeps failing, stopping", (int) getpid());
 					fpm_worker.stop = true;
 				}
