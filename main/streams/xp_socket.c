@@ -90,7 +90,7 @@ retry:
 				sock->timeout_event = false;
 
 				do {
-					retval = php_pollfd_for(sock->socket, POLLOUT, ptimeout);
+					retval = php_pollfd_for_yielding(sock->socket, POLLOUT, ptimeout);
 
 					if (retval == 0) {
 						sock->timeout_event = true;
@@ -149,7 +149,7 @@ static void php_sock_stream_wait_for_data(php_stream *stream, php_netstream_data
 	}
 
 	while(1) {
-		retval = php_pollfd_for(sock->socket, PHP_POLLREADABLE, ptimeout);
+		retval = php_pollfd_for_yielding(sock->socket, PHP_POLLREADABLE, ptimeout);
 
 		if (retval == 0)
 			sock->timeout_event = true;

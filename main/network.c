@@ -459,7 +459,7 @@ PHPAPI int php_network_connect_socket(php_socket_t sockfd,
 	}
 
 	while (true) {
-		n = php_pollfd_for(sockfd, events, timeout ? &working_timeout : NULL);
+		n = php_pollfd_for_yielding(sockfd, events, timeout ? &working_timeout : NULL);
 		if (n < 0) {
 			if (errno == EINTR) {
 #ifdef HAVE_GETTIMEOFDAY
