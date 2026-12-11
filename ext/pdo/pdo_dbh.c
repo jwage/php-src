@@ -31,6 +31,7 @@
 #include "zend_hash.h"
 #include "pdo_dbh_arginfo.h"
 #include "zend_observer.h"
+#include "php_network.h"
 #include "zend_extensions.h"
 
 static bool pdo_dbh_attribute_set(pdo_dbh_t *dbh, zend_long attr, zval *value, uint32_t value_arg_num);
@@ -401,6 +402,11 @@ PDO_API void php_pdo_internal_construct_driver(INTERNAL_FUNCTION_PARAMETERS, zen
 						username ? username : "",
 						password ? password : "");
 			}
+		}
+
+		/* requests that run side by side must not share a connection: one
+		 * would run inside the other's transaction, role and settings */
+			is_persistent = 0;
 		}
 
 		if (is_persistent) {
