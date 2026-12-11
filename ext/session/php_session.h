@@ -244,6 +244,7 @@ PHPAPI zend_result php_session_register_serializer(const char *name,
 PHPAPI zend_result php_session_start(void);
 PHPAPI bool php_session_flush(bool write);
 PHPAPI php_session_status php_get_session_status(void);
+PHPAPI bool php_session_has_state(void);
 
 PHPAPI const ps_module *_php_find_ps_module(const char *name);
 PHPAPI const ps_serializer *_php_find_ps_serializer(const char *name);

@@ -18,6 +18,10 @@ while (fpm_handle_request(function () {
         case 'spins':
             while (true) {
             }
+        case 'yields':
+            usleep(100000);
+            while (true) {
+            }
         case 'peer':
             usleep(400000);
             break;
@@ -53,6 +57,8 @@ echo 'ended early: ', (hrtime(true) - $start) / 1e9 < 10 ? 'yes' : 'no', "\n";
 
 $spins = $tester->request(query: 'who=spins');
 echo 'request that spins: ', str_contains((string) $spins->getBody(), 'Maximum execution time') ? 'maximum execution time' : 'other', "\n";
+$yields = $tester->request(query: 'who=yields');
+echo 'request that waits, then spins: ', str_contains((string) $yields->getBody(), 'Maximum execution time') ? 'maximum execution time' : 'other', "\n";
 echo $tester->request(query: 'who=after')->getBody(), "\n";
 
 $tester->terminate();
@@ -65,6 +71,7 @@ peer: done peer
 request that waits too long: ended
 ended early: yes
 request that spins: maximum execution time
+request that waits, then spins: maximum execution time
 done after
 Done
 --CLEAN--

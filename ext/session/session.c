@@ -1880,6 +1880,14 @@ PHPAPI bool php_session_flush(bool write)
 	return false;
 }
 
+/* True from session_start() until the request ends, also after
+ * session_write_close(): the id and $_SESSION stay in place until then, so
+ * another request must not run in between. */
+PHPAPI bool php_session_has_state(void)
+{
+	return PS(session_status) == php_session_active || PS(id) != NULL;
+}
+
 PHPAPI php_session_status php_get_session_status(void)
 {
 	return PS(session_status);
@@ -3107,7 +3115,9 @@ static void php_session_request(bool startup)
 		}
 		php_session_forget();
 
-		if (PS(auto_start)) {
+		/* this is the end of a request with others still running: the cookie
+		 * bound now is that request's, not the next one's */
+		if (PS(auto_start) && !php_request_reset_others_in_flight) {
 			php_session_start();
 		}
 		return;

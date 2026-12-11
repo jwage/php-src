@@ -567,6 +567,10 @@ static zend_string *spl_boot_autoload_extensions = NULL;
 /* See php_request_reset() */
 static void spl_request_reset(bool startup)
 {
+	if (php_request_reset_others_in_flight) {
+		return;
+	}
+
 	if (startup) {
 		zend_autoload_snapshot_free(spl_boot_autoloaders);
 		spl_boot_autoloaders = zend_autoload_snapshot_create();

@@ -1,5 +1,5 @@
 --TEST--
-FPM: worker mode - a request with a started session does not give way, one that only mentions $_SESSION does
+FPM: worker mode - a request with a started session, open or closed, does not give way, one that only mentions $_SESSION does
 --SKIPIF--
 <?php include "skipif.inc"; if (PHP_OS_FAMILY !== 'Linux' || !extension_loaded('session')) die("skip Linux with session"); ?>
 --FILE--
@@ -16,6 +16,12 @@ while (fpm_handle_request(function () {
         session_start(['save_path' => sys_get_temp_dir()]);
         usleep(300000);
         session_abort();
+    } elseif ($_GET['kind'] === 'closed') {
+        // the id and $_SESSION stay in place after this, another request must not see them
+        session_start(['save_path' => sys_get_temp_dir()]);
+        $_SESSION['user'] = 'someone';
+        session_write_close();
+        usleep(300000);
     } else {
         // declares the variable, as frameworks do, without starting a session
         $_SESSION = [];
@@ -42,7 +48,7 @@ $tester = new FPM\Tester($cfg);
 $tester->start();
 $tester->expectLogStartNotices();
 
-foreach (['session', 'declared'] as $kind) {
+foreach (['session', 'closed', 'declared'] as $kind) {
     $responses = $tester->multiRequest([['query' => "kind=$kind"], ['query' => "kind=$kind"]], readTimeout: 10000);
     $times = array_map(fn ($response) => json_decode($response->getBody(), true), $responses);
     $overlapped = max(array_column($times, 'start')) < min(array_column($times, 'end'));
@@ -57,6 +63,7 @@ $tester->close();
 Done
 --EXPECT--
 session: one after the other
+closed: one after the other
 declared: overlapped
 Done
 --CLEAN--

@@ -593,6 +593,10 @@ static ZEND_GSHUTDOWN_FUNCTION(gmp)
  * sequence would be predictable by the previous request */
 static void php_gmp_request_reset(bool startup)
 {
+	if (php_request_reset_others_in_flight) {
+		return;
+	}
+
 	if (!startup && GMPG(rand_initialized)) {
 		gmp_randclear(GMPG(rand_state));
 		GMPG(rand_initialized) = 0;

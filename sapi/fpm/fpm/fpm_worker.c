@@ -507,7 +507,9 @@ static void fpm_worker_end_request(void)
 	fpm_worker.baseline = false;
 	if (fpm_worker.others_in_flight) {
 		/* the requests set aside have their own state, the next one starts from here */
+		php_request_reset_others_in_flight = true;
 		php_request_reset(true);
+		php_request_reset_others_in_flight = false;
 		fpm_worker_capture_handlers();
 		fpm_worker.baseline = true;
 	}
@@ -734,12 +736,13 @@ static uint64_t fpm_async_now(void)
 	return (uint64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-/* A started session holds a lock another request would wait on, so a request with
- * one open does not give way. */
+/* A started session holds a lock another request would wait on, and its id and
+ * $_SESSION stay in place after session_write_close(), so a request that has
+ * started one does not give way until it ends. */
 static bool fpm_async_session_active(void)
 {
 #ifdef HAVE_PHP_SESSION
-	return php_get_session_status() == php_session_active;
+	return php_session_has_state();
 #else
 	return false;
 #endif
@@ -970,7 +973,9 @@ static void fpm_async_switch_to(fpm_async_slot *slot)
 	slot->caller = EG(current_fiber_context);
 	fpm_async.current = slot;
 
-	if (PG(max_input_time) != -1) {
+	/* every slice, whatever max_input_time is: the timer set while the request
+	 * was read stopped when the request first gave way */
+	{
 		zend_long limit = zend_ini_long_literal("max_execution_time");
 
 		if (limit > 0) {

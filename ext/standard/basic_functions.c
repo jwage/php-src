@@ -295,7 +295,9 @@ ZEND_TLS HashTable basic_boot_putenv_ht;
 
 /* See php_request_reset(). What a script set up before its first request is
  * kept, what a request leaves behind is dropped. */
-static void php_basic_request_reset(bool startup)
+/* What other requests in flight share with this one: it is put back when the
+ * last of them ends, see php_request_reset_others_in_flight. */
+static void php_basic_process_state_reset(bool startup)
 {
 	if (!startup && BG(user_tick_functions)) {
 		/* the ones registered while booting stay */
@@ -392,6 +394,13 @@ static void php_basic_request_reset(bool startup)
 		}
 		efree(basic_boot_locale);
 		basic_boot_locale = NULL;
+	}
+}
+
+static void php_basic_request_reset(bool startup)
+{
+	if (!php_request_reset_others_in_flight) {
+		php_basic_process_state_reset(startup);
 	}
 
 	if (BG(strtok_string)) {

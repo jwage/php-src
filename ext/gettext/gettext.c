@@ -34,6 +34,10 @@ static char *gettext_boot_domain = NULL;
 /* See php_request_reset(): the text domain a request selected is dropped */
 static void php_gettext_request_reset(bool startup)
 {
+	if (php_request_reset_others_in_flight) {
+		return;
+	}
+
 	if (startup) {
 		char *current = textdomain(NULL);
 		free(gettext_boot_domain);
