@@ -145,7 +145,8 @@ typedef struct {
 	unsigned is_pipe_blocking:1; /* allow blocking read() on pipes, currently Windows only */
 	unsigned no_forced_fstat:1;  /* Use fstat cache even if forced */
 	unsigned is_seekable:1;		/* don't try and seek, if not set */
-	unsigned _reserved:26;
+	unsigned nowait_unsupported:1; /* preadv2(RWF_NOWAIT) failed for this descriptor, read() it */
+	unsigned _reserved:25;
 
 	int lock_flag;			/* stores the lock state */
 	zend_string *temp_name;	/* if non-null, this is the path to a temporary file that
@@ -440,6 +441,9 @@ static ssize_t php_stdio_io_offloaded(int fd, void *buf, size_t count, bool writ
 }
 
 # if defined(__linux__) && defined(RWF_NOWAIT)
+/* The kernel has no preadv2(): that is true for every descriptor. That the
+ * filesystem or the open file does not take RWF_NOWAIT (NFS, FUSE, O_DIRECT,
+ * ...) is not, so it is remembered by the stream only. */
 static bool php_stdio_nowait_unsupported = false;
 # endif
 #endif
@@ -460,6 +464,7 @@ static ssize_t php_stdio_read_fd(php_stdio_stream_data *data, char *buf, size_t 
 			}
 		} else {
 # if defined(__linux__) && defined(RWF_NOWAIT)
+			if (!php_stdio_nowait_unsupported && !data->nowait_unsupported) {
 				struct iovec iov = {.iov_base = buf, .iov_len = count};
 				ssize_t ret = preadv2(data->fd, &iov, 1, -1, RWF_NOWAIT);
 
@@ -469,7 +474,10 @@ static ssize_t php_stdio_read_fd(php_stdio_stream_data *data, char *buf, size_t 
 				if (errno == EAGAIN) {
 					return php_stdio_io_offloaded(data->fd, buf, count, false);
 				}
+				if (errno == ENOSYS) {
 					php_stdio_nowait_unsupported = true;
+				} else if (errno == EOPNOTSUPP || errno == EINVAL) {
+					data->nowait_unsupported = true;
 				}
 				/* anything else: let read() report it */
 			}
