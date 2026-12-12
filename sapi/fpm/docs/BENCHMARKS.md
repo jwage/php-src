@@ -150,6 +150,26 @@ thread, CPU work does not yield, a real fatal error restarts the worker script
 (running requests finish, queued ones are re-served), and static properties and
 `$_ENV` are shared between requests.
 
+## Threads against fibers
+
+The rows above compare async with plain workers at 14 and 48 threads while the
+load has 128 connections, so the thread count was the limit. With enough
+threads plain worker mode reaches the same throughput (FrankenPHP, 20 ms wait,
+single run, host not fully quiet):
+
+| setup | req/s | p50 | p99 | RAM |
+|---|---:|---:|---:|---:|
+| worker mode, 48 threads | 2,309 | 55 ms | 63 ms | not comparable (stray processes) |
+| worker mode, 128 threads | 5,633 | 21 ms | 39 ms | 270 MB |
+| worker mode, 192 threads | 5,548 | 21 ms | 40 ms | 319 MB |
+| async, 4 threads x 32 | 5,392 | 22 ms | 50 ms | 144 MB |
+
+So async does not add throughput over a thread per request in flight; what it
+saves is threads and memory (about half the RAM here, on one application), and
+it keeps working where the number of waiting requests is too large for one
+thread each. NTS builds, which is most distributed PHP and every FPM install,
+cannot use threads at all.
+
 ## Not measured
 
 Worker mode on a CPU-bound page (all rows are equal there), tail latency under
