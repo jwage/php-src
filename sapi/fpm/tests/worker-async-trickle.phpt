@@ -40,9 +40,15 @@ foreach (['SCRIPT_FILENAME' => $script, 'SCRIPT_NAME' => '/index.php', 'REQUEST_
 $bytes = $record(1, pack('nCx5', 1, 0)) . $record(4, $params) . $record(4, '');
 
 $socket = stream_socket_client('tcp://' . $tester->getAddr());
+fwrite($socket, $bytes[0]);
+usleep(500000);
+$t = hrtime(true);
+$meanwhile = $tester->request()->getBody();
+echo 'meanwhile: ', $meanwhile, ', quickly: ', (hrtime(true) - $t) / 1e9 < 2 ? 'yes' : 'no', "\n";
+
 $start = hrtime(true);
 $cut = false;
-for ($i = 0; $i < strlen($bytes) && (hrtime(true) - $start) / 1e9 < 20; $i++) {
+for ($i = 1; $i < strlen($bytes) && (hrtime(true) - $start) / 1e9 < 20; $i++) {
     if (@fwrite($socket, $bytes[$i]) === false) {
         $cut = true;
         break;
@@ -66,6 +72,7 @@ $tester->close();
 ?>
 Done
 --EXPECT--
+meanwhile: served, quickly: yes
 cut off: yes
 in time: yes
 after: served

@@ -720,6 +720,8 @@ typedef struct {
 	HashTable *shutdown_functions;
 	/* the shutdown functions of the request are installed, which they are once it is read */
 	bool shutdown_swapped;
+	/* the client left before its request was read */
+	bool unread;
 	zend_ini_snapshot *ini_before;
 	int connection_status;
 	int header_is_being_sent;
@@ -790,8 +792,13 @@ static int fpm_async_wait(struct pollfd *fds, unsigned int nfds, int timeout_ms)
 /* Reads the request, in the request's own fiber: a client that is slow to send
  * its form data gives way to the others instead of holding them up. Returns
  * false when there is nothing for the script to do. */
-static bool fpm_async_begin(void)
+static bool fpm_async_begin(fpm_async_slot *slot)
 {
+	if (fcgi_read_accepted(slot->request) < 0) {
+		slot->unread = true;
+		return false;
+	}
+
 	if (!fpm_worker_read_request() || fpm_status_handle_request()) {
 		return false;
 	}
@@ -849,7 +856,7 @@ static ZEND_STACK_ALIGNED void fpm_async_execute(zend_fiber_transfer *transfer)
 		EG(stack_limit) = zend_fiber_stack_limit(slot->context.stack);
 #endif
 
-		if (fpm_async_begin()) {
+		if (fpm_async_begin(slot)) {
 			ZVAL_UNDEF(&retval);
 			zend_call_known_fcc(&slot->fcc, &retval, 0, NULL, NULL);
 			zval_ptr_dtor(&retval);
@@ -1054,6 +1061,13 @@ static void fpm_async_finish(fpm_async_slot *slot)
 	fpm_async.active--;
 	zend_fcc_dtor(&slot->fcc);
 
+	if (slot->unread) {
+		/* nothing was bound and nobody is waiting for an answer */
+		fpm_worker.in_request = false;
+		fpm_worker_unbind();
+		return;
+	}
+
 	fpm_worker.others_in_flight = fpm_async.active > 0;
 	fpm_worker_end_request();
 	fpm_worker.others_in_flight = false;
@@ -1133,7 +1147,7 @@ static void fpm_async_start(fpm_async_slot *slot, zend_fcall_info_cache *fcc)
 	slot->active = true;
 	slot->started = fpm_async_now();
 	slot->executed = 0;
-	slot->done = slot->bailed = slot->aborting = false;
+	slot->done = slot->bailed = slot->aborting = slot->unread = false;
 	fpm_async.active++;
 	zend_fcc_dup(&slot->fcc, fcc);
 	slot->resume_context = &slot->context;
@@ -1157,6 +1171,7 @@ static void fpm_async_init(void)
 		fpm_async.slots[i].request = fcgi_init_request(
 			fcgi_request_get_listen_fd(fpm_worker.request), NULL, NULL, NULL);
 		fcgi_request_set_idle_hook(fpm_async.slots[i].request, fpm_async_never_wait);
+		fcgi_request_defer_read(fpm_async.slots[i].request, true);
 		fpm_async.slots[i].module_state = malloc(php_request_state_size() + 1);
 	}
 

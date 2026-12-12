@@ -199,6 +199,8 @@ struct _fcgi_request {
 	int            id;
 	int            keep;
 	int            read_timeout_ms;
+	/* fcgi_accept_request() leaves the request to be read by fcgi_read_accepted() */
+	bool           defer_read;
 	/* when reading the request must be over, in ms of the monotonic clock; 0 for no limit */
 	uint64_t       read_deadline_ms;
 #ifdef TCP_NODELAY
@@ -1618,6 +1620,9 @@ int fcgi_accept_request(fcgi_request *req)
 			}
 		}
 #endif
+		if (req->defer_read) {
+			return req->fd;
+		}
 		req->hook.on_read();
 		int read_result = fcgi_read_request(req);
 		if (read_result == 1) {
@@ -1635,6 +1640,31 @@ int fcgi_accept_request(fcgi_request *req)
 			fcgi_close(req, 1, 1);
 		}
 	}
+}
+
+void fcgi_request_defer_read(fcgi_request *req, bool defer)
+{
+	req->defer_read = defer;
+}
+
+/* Reads the request of a connection fcgi_accept_request() returned with defer_read
+ * set. Gives way to other requests where it waits for the client. Returns the
+ * connection, or -1 when the client went away or sent something invalid, which
+ * closes it. */
+int fcgi_read_accepted(fcgi_request *req)
+{
+	int read_result;
+
+	req->hook.on_read();
+	do {
+		read_result = fcgi_read_request(req);
+	} while (read_result == 2);
+
+	if (read_result == 1) {
+		return req->fd;
+	}
+	fcgi_close(req, 1, 1);
+	return -1;
 }
 
 static inline fcgi_header* open_packet(fcgi_request *req, fcgi_request_type type)

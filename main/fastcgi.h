@@ -100,6 +100,10 @@ void fcgi_request_set_keep(fcgi_request *req, int new_value);
 /* While set, fcgi_accept_request() calls "idle" now and then while it waits and
  * returns -1 once that returns false. */
 void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void));
+/* With defer, fcgi_accept_request() returns once a client is connected and
+ * sending, and leaves the request itself to fcgi_read_accepted() */
+void fcgi_request_defer_read(fcgi_request *req, bool defer);
+int fcgi_read_accepted(fcgi_request *req);
 /* Waits up to "timeout" milliseconds for the next request to arrive */
 bool fcgi_request_wait(fcgi_request *req, int timeout);
 /* The descriptor the next request arrives on */
