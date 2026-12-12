@@ -18,6 +18,9 @@ pointed at the loop?
 Results (14 cores, `wrk -c128`):
 
 - `test1.php`: 10.1 s one after another, 1.4 s in the loop.
+- Symfony page with a 20 ms Postgres wait: 4,988 req/s with 2 processes, 5,827
+  with 7, 5,958 with 14. A version rewritten for async (non-blocking Postgres
+  client in the controller) measured 5,233, 5,844 and 5,832 on the same
   machine, so the unmodified code is as fast.
 
 Limits: the app must be safe for overlapping requests (the controller here keeps
