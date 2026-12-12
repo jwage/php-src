@@ -2189,7 +2189,82 @@ mysqlnd_stream_array_from_fd_set(MYSQLND ** conn_array, fd_set * fds)
 
 
 #ifndef PHP_WIN32
-#define php_select(m, r, w, e, t)	select(m, r, w, e, t)
+/* select(), but while the connections are waited for the other requests of an
+ * IO wait handler (php_io_wait_handler) can run. Returns like select(). */
+static int mysqlnd_select(php_socket_t nfds, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *tv_p)
+{
+	struct pollfd *pfds;
+	unsigned int n = 0;
+	int ready = 0, ret;
+
+	if (!php_io_wait_can_yield()) {
+		return select(nfds, rfds, wfds, efds, tv_p);
+	}
+
+	pfds = safe_emalloc(nfds + 1, sizeof(*pfds), 0);
+	for (php_socket_t fd = 0; fd < nfds; fd++) {
+		short events = 0;
+
+		if (FD_ISSET(fd, rfds)) {
+			events |= POLLIN;
+		}
+		if (FD_ISSET(fd, wfds)) {
+			events |= POLLOUT;
+		}
+		if (FD_ISSET(fd, efds)) {
+			events |= POLLPRI;
+		}
+		if (events) {
+			pfds[n].fd = fd;
+			pfds[n].events = events;
+			pfds[n].revents = 0;
+			n++;
+		}
+	}
+
+	ret = php_io_wait_handler(pfds, n,
+		tv_p ? (int) MIN((zend_long) tv_p->tv_sec * 1000 + (tv_p->tv_usec + 999) / 1000, INT_MAX) : -1);
+	if (ret < 0) {
+		efree(pfds);
+		return -1;
+	}
+
+	for (unsigned int i = 0; i < n; i++) {
+		int fd = pfds[i].fd;
+		short asked = pfds[i].events, got = pfds[i].revents;
+
+		if (got & POLLNVAL) {
+			efree(pfds);
+			errno = EBADF;
+			return -1;
+		}
+		if (asked & POLLIN) {
+			if (got & (POLLIN | POLLHUP | POLLERR)) {
+				ready++;
+			} else {
+				FD_CLR(fd, rfds);
+			}
+		}
+		if (asked & POLLOUT) {
+			if (got & (POLLOUT | POLLERR)) {
+				ready++;
+			} else {
+				FD_CLR(fd, wfds);
+			}
+		}
+		if (asked & POLLPRI) {
+			if (got & POLLPRI) {
+				ready++;
+			} else {
+				FD_CLR(fd, efds);
+			}
+		}
+	}
+
+	efree(pfds);
+	return ready;
+}
+#define php_select(m, r, w, e, t)	mysqlnd_select(m, r, w, e, t)
 #else
 #include "win32/select.h"
 #endif
