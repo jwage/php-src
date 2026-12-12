@@ -416,6 +416,7 @@ static ssize_t php_stdio_io_offloaded(int fd, void *buf, size_t count, bool writ
 	if (count > PHP_STDIO_IO_MAX) {
 		count = PHP_STDIO_IO_MAX;
 	}
+	size_t size = offsetof(php_stdio_io, buf) + count;
 	php_stdio_io *io = emalloc(size);
 
 	io->fd = fd;
