@@ -2510,6 +2510,15 @@ int php_curl_multi_wait_yielding(CURLM *multi, int timeout_ms, int idle_ms)
 	if (!count && timeout_ms > idle_ms) {
 		timeout_ms = idle_ms;
 	}
+	int ready;
+
+	/* the wait can end in a bailout when its request is stopped */
+	zend_try {
+		ready = php_io_wait_handler(fds, count, timeout_ms);
+	} zend_catch {
+		efree(fds);
+		zend_bailout();
+	} zend_end_try();
 
 	efree(fds);
 	return ready;
@@ -2532,6 +2541,17 @@ static CURLcode php_curl_perform_yielding(CURL *cp)
 		return result;
 	}
 
+	/* a callback may exit, and the wait ends in a bailout when its request is
+	 * stopped: the temporary multi handle must not outlive either */
+	zend_try {
+		while (curl_multi_perform(multi, &running) == CURLM_OK && running) {
+			php_curl_multi_wait_yielding(multi, 1000, 10);
+		}
+	} zend_catch {
+		curl_multi_remove_handle(multi, cp);
+		curl_multi_cleanup(multi);
+		zend_bailout();
+	} zend_end_try();
 
 	while ((message = curl_multi_info_read(multi, &left))) {
 		if (message->msg == CURLMSG_DONE && message->easy_handle == cp) {
