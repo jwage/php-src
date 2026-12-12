@@ -24,6 +24,9 @@
 #include "ext/standard/php_var.h"
 #include "php_test.h"
 #include "php_offload.h"
+#include "php_network.h"
+#include <poll.h>
+#include <errno.h>
 #include <time.h>
 #include "observer.h"
 #include "fiber.h"
