@@ -208,6 +208,23 @@ static void php_offload_pipe_put(int fds[2])
 	close(fds[1]);
 }
 
+/* Waits for the thread's notification of a job that is running. */
+static void php_offload_drain(int rfd)
+{
+	struct pollfd p = {.fd = rfd, .events = POLLIN};
+	char buf;
+
+	for (;;) {
+		int n = poll(&p, 1, -1);
+		if (n > 0 && read(rfd, &buf, 1) == 1) {
+			return;
+		}
+		if (n < 0 && errno != EINTR) {
+			return;
+		}
+	}
+}
+
 /* Removes a job that no thread has taken yet. offload_mutex is held. */
 static void php_offload_unqueue(php_offload_job *job)
 {
