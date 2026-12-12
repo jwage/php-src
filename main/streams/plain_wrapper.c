@@ -21,6 +21,10 @@
 #include "ext/standard/php_filestat.h"
 #include <stddef.h>
 #include <fcntl.h>
+#ifndef PHP_WIN32
+# include <sys/uio.h>
+# include <poll.h>
+#endif
 #ifdef HAVE_SYS_WAIT_H
 #include <sys/wait.h>
 #endif
@@ -33,6 +37,7 @@
 #include "SAPI.h"
 
 #include "php_io.h"
+#include "php_offload.h"
 #include "php_streams_int.h"
 #ifdef PHP_WIN32
 # include "win32/winutil.h"
@@ -384,6 +389,78 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 	return stream;
 }
 
+#ifndef PHP_WIN32
+typedef struct {
+	int fd;
+	size_t count;
+	ssize_t ret;
+	int err;
+	bool write;
+} php_stdio_io;
+
+static void php_stdio_io_run(void *arg)
+{
+	php_stdio_io *io = arg;
+
+	io->ret = io->write ? write(io->fd, io->buf, io->count) : read(io->fd, io->buf, io->count);
+	io->err = errno;
+}
+
+static ssize_t php_stdio_io_offloaded(int fd, void *buf, size_t count, bool write)
+{
+
+}
+
+# if defined(__linux__) && defined(RWF_NOWAIT)
+static bool php_stdio_nowait_unsupported = false;
+# endif
+#endif
+
+/* read() for a descriptor, without holding up other requests where they are
+ * interleaved: pipes, terminals and devices are waited for, a regular file is
+ * read at once when its data is cached, else on a helper thread. */
+static ssize_t php_stdio_read_fd(php_stdio_stream_data *data, char *buf, size_t count)
+{
+#ifndef PHP_WIN32
+		if (!data->is_seekable) {
+		} else {
+# if defined(__linux__) && defined(RWF_NOWAIT)
+				struct iovec iov = {.iov_base = buf, .iov_len = count};
+				ssize_t ret = preadv2(data->fd, &iov, 1, -1, RWF_NOWAIT);
+
+				if (ret >= 0) {
+					return ret;
+				}
+				if (errno == EAGAIN) {
+					return php_stdio_io_offloaded(data->fd, buf, count, false);
+				}
+					php_stdio_nowait_unsupported = true;
+				}
+				/* anything else: let read() report it */
+			}
+# endif
+		}
+	}
+#endif
+	return read(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
+}
+
+#ifndef PHP_WIN32
+typedef struct {
+	FILE *file;
+	int ret;
+	int err;
+} php_stdio_pclose_args;
+
+static void php_stdio_pclose_run(void *arg)
+{
+	php_stdio_pclose_args *args = arg;
+
+	args->ret = pclose(args->file);
+	args->err = errno;
+}
+#endif
+
 static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t count)
 {
 	php_stdio_stream_data *data = (php_stdio_stream_data*)stream->abstract;
@@ -396,6 +473,10 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 		bytes_written = _write(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
 #else
 		bytes_written = write(data->fd, buf, count);
+			bytes_written = php_stdio_io_offloaded(data->fd, (void *) buf, count, true);
+		} else {
+			bytes_written = write(data->fd, buf, count);
+		}
 #endif
 		if (bytes_written < 0) {
 			if (PHP_IS_TRANSIENT_ERROR(errno)) {
@@ -468,7 +549,7 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 			}
 		}
 #endif
-		ret = read(data->fd, buf,  PLAIN_WRAP_BUF_SIZE(count));
+		ret = php_stdio_read_fd(data, buf, count);
 
 		if (ret == (size_t)-1 && errno == EINTR) {
 			/* Read was interrupted, retry once,
@@ -547,6 +628,14 @@ static int php_stdiop_close(php_stream *stream, int close_handle)
 		if (data->file) {
 			if (data->is_process_pipe) {
 				errno = 0;
+# ifndef PHP_WIN32
+					/* waits for the process: not while other requests need to run */
+					php_stdio_pclose_args args = {.file = data->file};
+
+					ret = args.ret;
+					errno = args.err;
+				} else
+# endif
 				ret = pclose(data->file);
 
 #ifdef HAVE_SYS_WAIT_H
