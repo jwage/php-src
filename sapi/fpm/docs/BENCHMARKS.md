@@ -104,6 +104,8 @@ ms=20 (requests per second, A / B)
 | FPM worker | 48 | 2,294 | 2,311 | 62 ms | 1,633 |
 | FPM async | 4 x 32 | 5,405 | 5,350 | 41 ms | 156 |
 | FPM async | 14 x 16 | 5,729 | 5,943 | 27 ms | 500 |
+| FrankenPHP classic (no worker) | 14 threads | 546 | 443 | 515 ms | 116 |
+| FrankenPHP classic (no worker) | 48 threads | 1,144 | 1,162 | 181 ms | 158 |
 | FrankenPHP worker | 14 threads | 644 | 675 | 204 ms | 130 |
 | FrankenPHP worker | 48 threads | 2,316 | 2,325 | 62 ms | 175 |
 | FrankenPHP async | 2 x 64 | 5,147 | 5,051 | 67 ms | 141 |
@@ -127,6 +129,17 @@ with 14 threads, 2,300 with 48). At 1 ms FrankenPHP async is about 2.7 times its
 plain worker but behind FPM async and ReactPHP, probably the cost of the
 request and response path through Go; this was not profiled. Two first-pass
 rows (FrankenPHP async 14 x 16 and FPM async 2 x 64) were low and are start-up
+async 14 x 16 settled at about 5,900 (the 4,321 was an outlier); FPM async
+2 x 64 is bimodal by run order (about 2.7k to 3.2k when run first in a pass,
+4.8k to 5.0k in the reverse pass), which looks like a harness effect whose
+cause was not found. A CPU profile at 1 ms shows about the same CPU per request
+for FrankenPHP async (0.31 ms), FPM async with nginx (0.32 ms) and ReactPHP
+(0.32 ms), so the 15 to 25 percent gap at 1 ms is not explained by Go or cgo
+time.
+Limits of the FrankenPHP port: headers and status are written on the PHP
+thread, CPU work does not yield, a real fatal error restarts the worker script
+(running requests finish, queued ones are re-served), and static properties and
+`$_ENV` are shared between requests.
 
 ## Not measured
 
