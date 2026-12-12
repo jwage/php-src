@@ -1126,6 +1126,28 @@ PHP_FUNCTION(flush)
 }
 /* }}} */
 
+#ifndef PHP_WIN32
+/* Waits for ns nanoseconds through the IO wait handler, which lets other requests
+ * run. A handler may return early (with 0), so this goes on until the deadline. */
+static void php_io_sleep_ns(uint64_t ns)
+{
+	zend_hrtime_t now = zend_hrtime();
+	zend_hrtime_t deadline = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
+
+	for (;;) {
+		uint64_t left_ms = (deadline - now + 999999) / 1000000;
+
+		if (php_io_wait_handler(NULL, 0, left_ms > INT_MAX ? INT_MAX : (int) left_ms) < 0) {
+			return;
+		}
+		now = zend_hrtime();
+		if (now >= deadline) {
+			return;
+		}
+	}
+}
+#endif
+
 /* {{{ Delay for a given number of seconds */
 PHP_FUNCTION(sleep)
 {
@@ -1146,6 +1168,7 @@ PHP_FUNCTION(sleep)
 	}
 
 #ifndef PHP_WIN32
+		php_io_sleep_ns((uint64_t) num * 1000000000ULL);
 		RETURN_LONG(0);
 	}
 #endif
@@ -1170,6 +1193,7 @@ PHP_FUNCTION(usleep)
 
 #ifdef HAVE_USLEEP
 #ifndef PHP_WIN32
+		php_io_sleep_ns((uint64_t) num * 1000ULL);
 		return;
 	}
 #endif
@@ -1203,6 +1227,8 @@ PHP_FUNCTION(time_nanosleep)
 	php_req.tv_nsec = (long)tv_nsec;
 #ifndef PHP_WIN32
 		/* let other requests run for as long as this one sleeps */
+		php_io_sleep_ns((zend_ulong) tv_sec > UINT64_MAX / 1000000000ULL - 1
+			? UINT64_MAX : (uint64_t) tv_sec * 1000000000ULL + (uint64_t) tv_nsec);
 		RETURN_TRUE;
 	}
 #endif
@@ -1258,6 +1284,7 @@ PHP_FUNCTION(time_sleep_until)
 	php_req.tv_nsec = (long) (diff_ns % ns_per_sec);
 
 #ifndef PHP_WIN32
+		php_io_sleep_ns(diff_ns);
 		RETURN_TRUE;
 	}
 #endif
