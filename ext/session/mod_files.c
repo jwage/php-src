@@ -50,6 +50,8 @@
 
 #include "php.h"
 #include "php_offload.h"
+#include "fopen_wrappers.h"
+#include "php_network.h"
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -347,6 +349,117 @@ static int ps_files_cleanup_dir(const zend_string *dirname, zend_long maxlifetim
 	return nrdels;
 }
 
+#ifndef PHP_WIN32
+/* The same walk for a request that has to give way to the others while it
+ * runs (php_io_wait_can_yield()): plain C without errors raised, so that it can
+ * run on a helper thread. A directory with a hundred thousand files, or one on a
+ * network file system, takes seconds to walk and unlink. */
+typedef struct {
+	char dirname[MAXPATHLEN];
+	zend_long maxlifetime;
+	size_t depth;
+	int nrdels;
+	int open_errno;	/* of the first opendir() that failed, 0 when none did */
+	char open_failed[MAXPATHLEN];
+} ps_files_gc_args;
+
+static int ps_files_walk_dir(ps_files_gc_args *args, const char *dirname, size_t dirname_len, size_t remaining_depth)
+{
+	DIR *dir;
+	struct dirent *entry;
+	struct stat sbuf;
+	char buf[MAXPATHLEN];
+	time_t now;
+	int nrdels = 0;
+
+	dir = opendir(dirname);
+	if (!dir) {
+		if (!args->open_errno) {
+			args->open_errno = errno;
+			memcpy(args->open_failed, dirname, dirname_len + 1);
+		}
+		return -1;
+	}
+
+	memcpy(buf, dirname, dirname_len);
+	buf[dirname_len] = PHP_DIR_SEPARATOR;
+
+	while ((entry = readdir(dir))) {
+		if (entry->d_name[0] == '.' &&
+				(entry->d_name[1] == '\0' ||
+				 (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
+			continue;
+		}
+		size_t entry_len = strlen(entry->d_name);
+		if (dirname_len + 1 + entry_len >= MAXPATHLEN) {
+			continue;
+		}
+		memcpy(buf + dirname_len + 1, entry->d_name, entry_len);
+		buf[dirname_len + 1 + entry_len] = '\0';
+
+		if (remaining_depth == 0) {
+			if (strncmp(entry->d_name, FILE_PREFIX, sizeof(FILE_PREFIX) - 1) != 0) {
+				continue;
+			}
+			if (stat(buf, &sbuf) != 0) {
+				continue;
+			}
+			time(&now);
+			if ((now - sbuf.st_mtime) > args->maxlifetime) {
+				unlink(buf);
+				nrdels++;
+			}
+		} else {
+			if (lstat(buf, &sbuf) != 0) {
+				continue;
+			}
+			if (S_ISDIR(sbuf.st_mode)) {
+				int n = ps_files_walk_dir(args, buf, dirname_len + 1 + entry_len, remaining_depth - 1);
+				if (n >= 0) {
+					nrdels += n;
+				}
+			}
+		}
+	}
+
+	closedir(dir);
+	return nrdels;
+}
+
+static void ps_files_gc_run(void *arg)
+{
+	ps_files_gc_args *args = arg;
+
+	args->nrdels = ps_files_walk_dir(args, args->dirname, strlen(args->dirname), args->depth);
+}
+
+/* Returns false when the walk is not one to hand over (no handler, a path that
+ * does not fit): the caller walks it itself then. */
+static bool ps_files_cleanup_dir_offloaded(const zend_string *dirname, zend_long maxlifetime, size_t depth, zend_long *nrdels)
+{
+	ps_files_gc_args args;
+
+	if (!php_io_wait_can_yield() || ZSTR_LEN(dirname) >= MAXPATHLEN) {
+		return false;
+	}
+	/* the helper thread has no working directory of the request */
+	if (!expand_filepath(ZSTR_VAL(dirname), args.dirname)) {
+		return false;
+	}
+	args.maxlifetime = maxlifetime;
+	args.depth = depth;
+	args.nrdels = 0;
+	args.open_errno = 0;
+	php_offload_run_copy(ps_files_gc_run, &args, sizeof(args), NULL);
+
+	if (args.open_errno) {
+		php_error_docref(NULL, E_NOTICE, "ps_files_cleanup_dir: opendir(%s) failed: %s (%d)", args.open_failed, strerror(args.open_errno), args.open_errno);
+	}
+	*nrdels = args.nrdels;
+	return true;
+}
+#endif
+
 ZEND_ATTRIBUTE_NONNULL static zend_result ps_files_key_exists(ps_files *data, const zend_string *key)
 {
 	char buf[MAXPATHLEN];
@@ -640,6 +753,11 @@ PS_GC_FUNC(files)
 {
 	PS_FILES_DATA;
 
+#ifndef PHP_WIN32
+	if (ps_files_cleanup_dir_offloaded(data->basedir, maxlifetime, data->dirdepth, nrdels)) {
+		return *nrdels;
+	}
+#endif
 	*nrdels = ps_files_cleanup_dir(data->basedir, maxlifetime, data->dirdepth);
 
 	return *nrdels;
