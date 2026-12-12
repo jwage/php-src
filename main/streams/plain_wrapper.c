@@ -940,7 +940,7 @@ static int php_stdiop_set_option(php_stream *stream, int option, int value, void
 				return 0;
 			}
 
-			if (!flock(fd, value)) {
+			if (!php_flock_yielding(fd, value)) {
 				data->lock_flag = value;
 				return 0;
 			} else {
