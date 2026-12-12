@@ -450,6 +450,7 @@ static bool php_stdio_nowait_unsupported = false;
 static ssize_t php_stdio_read_fd(php_stdio_stream_data *data, char *buf, size_t count)
 {
 #ifndef PHP_WIN32
+	if (php_io_wait_can_yield()) {
 		if (!data->is_seekable) {
 			/* a descriptor set non-blocking is read at once, the caller polls */
 			int flags = fcntl(data->fd, F_GETFL);
@@ -506,7 +507,7 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 #ifdef PHP_WIN32
 		bytes_written = _write(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
 #else
-		bytes_written = write(data->fd, buf, count);
+		if (!data->is_seekable && php_io_wait_can_yield()) {
 			bytes_written = php_stdio_io_offloaded(data->fd, (void *) buf, count, true);
 		} else {
 			bytes_written = write(data->fd, buf, count);
@@ -663,6 +664,7 @@ static int php_stdiop_close(php_stream *stream, int close_handle)
 			if (data->is_process_pipe) {
 				errno = 0;
 # ifndef PHP_WIN32
+				if (php_io_wait_can_yield()) {
 					/* waits for the process: not while other requests need to run */
 					php_stdio_pclose_args args = {.file = data->file};
 
