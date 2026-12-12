@@ -255,7 +255,7 @@ static pid_t waitpid_cached(php_process_handle *proc, int *wait_status, int opti
 		return proc->child;
 	}
 
-	pid_t wait_pid = waitpid(proc->child, wait_status, options);
+	pid_t wait_pid = php_waitpid_yielding(proc->child, wait_status, options);
 
 	/* The "exit" status is the final status of the process.
 	 * If we were to cache the status unconditionally,

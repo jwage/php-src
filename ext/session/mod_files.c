@@ -200,7 +200,7 @@ static void ps_files_open(ps_files *data, /* const */ zend_string *key)
 			}
 #endif
 			do {
-				ret = flock(data->fd, LOCK_EX);
+				ret = php_flock_yielding(data->fd, LOCK_EX);
 			} while (ret == -1 && errno == EINTR);
 
 #if defined(F_SETFD) && !defined(O_CLOEXEC)
