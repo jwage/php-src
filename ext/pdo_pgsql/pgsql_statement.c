@@ -123,10 +123,8 @@ static void pgsql_stmt_finish(pdo_pgsql_stmt *S, int fin_mode)
 
 	/* a buffered query may have already drained this statement's stream */
 	if (S->is_running_unbuffered && H->running_stmt == S && S->result && (fin_mode & FIN_ABORT)) {
-		PGcancel *cancel = PQgetCancel(H->server);
 		char errbuf[256];
-		PQcancel(cancel, errbuf, 256);
-		PQfreeCancel(cancel);
+		pgsql_cancel(H->server, errbuf, 256);
 	}
 
 	if (S->result) {
@@ -159,7 +157,7 @@ static void pgsql_stmt_finish(pdo_pgsql_stmt *S, int fin_mode)
 					? "COPY terminated by PDO"
 					: NULL;
 
-				if (PQputCopyEnd(H->server, error) < 0) {
+				if (pgsql_put_copy_end(H->server, error) < 0) {
 					break;
 				}
 			}
@@ -167,7 +165,7 @@ static void pgsql_stmt_finish(pdo_pgsql_stmt *S, int fin_mode)
 				char *buf;
 				int nbytes;
 
-				while ((nbytes = PQgetCopyData(H->server, &buf, 0)) > 0) {
+				while ((nbytes = pgsql_get_copy_data(H->server, &buf)) > 0) {
 					PQfreemem(buf);
 				}
 				if (nbytes < -1) {
@@ -188,7 +186,7 @@ static void pgsql_stmt_finish(pdo_pgsql_stmt *S, int fin_mode)
 		res = pgsql_exec(H->server, q);
 		efree(q);
 #else
-		res = PQclosePrepared(H->server, S->stmt_name);
+		res = pgsql_close_prepared(H->server, S->stmt_name);
 #endif
 		if (res) {
 			if (H->prepared_stmts && PQresultStatus(res) == PGRES_COMMAND_OK) {
@@ -249,7 +247,7 @@ static int pgsql_stmt_dtor(pdo_stmt_t *stmt)
 			pdo_pgsql_try_cmd(q, "34000", H); /* 34000: invalid_cursor_name */
 			efree(q);
 #else
-			PQclear(PQclosePortal(H->server, S->cursor_name));
+			PQclear(pgsql_close_portal(H->server, S->cursor_name));
 #endif
 		}
 		efree(S->cursor_name);
@@ -305,7 +303,7 @@ static int pgsql_stmt_execute(pdo_stmt_t *stmt)
 
 			efree(q);
 #else
-			PGresult *res = PQclosePortal(H->server, S->cursor_name);
+			PGresult *res = pgsql_close_portal(H->server, S->cursor_name);
 
 			if (PQresultStatus(res) == PGRES_COMMAND_OK) {
 				S->is_cursor_declared = false;
@@ -371,7 +369,7 @@ stmt_retry:
 						snprintf(buf, sizeof(buf), "DEALLOCATE %s", S->stmt_name);
 						res = pgsql_exec(H->server, buf);
 #else
-						res = PQclosePrepared(H->server, S->stmt_name);
+						res = pgsql_close_prepared(H->server, S->stmt_name);
 #endif
 						if (res) {
 							PQclear(res);
@@ -385,7 +383,7 @@ stmt_retry:
 			}
 		}
 		if (S->is_unbuffered) {
-			dispatch_result = PQsendQueryPrepared(H->server, S->stmt_name,
+			dispatch_result = pgsql_send_query_prepared(H->server, S->stmt_name,
 					stmt->bound_params ?
 						zend_hash_num_elements(stmt->bound_params) :
 						0,
@@ -406,7 +404,7 @@ stmt_retry:
 	} else if (stmt->supports_placeholders == PDO_PLACEHOLDER_NAMED) {
 		/* execute query with parameters */
 		if (S->is_unbuffered) {
-			dispatch_result = PQsendQueryParams(H->server, ZSTR_VAL(S->query),
+			dispatch_result = pgsql_send_query_params(H->server, ZSTR_VAL(S->query),
 					stmt->bound_params ? zend_hash_num_elements(stmt->bound_params) : 0,
 					S->param_types,
 					(const char**)S->param_values,
@@ -425,7 +423,7 @@ stmt_retry:
 	} else {
 		/* execute plain query (with embedded parameters) */
 		if (S->is_unbuffered) {
-			dispatch_result = PQsendQuery(H->server, ZSTR_VAL(stmt->active_query_string));
+			dispatch_result = pgsql_send_query(H->server, ZSTR_VAL(stmt->active_query_string));
 		} else {
 			S->result = pgsql_exec(H->server, ZSTR_VAL(stmt->active_query_string));
 		}
@@ -796,7 +794,7 @@ static int pgsql_stmt_get_col(pdo_stmt_t *stmt, int colno, zval *result, enum pd
 				Oid oid = (Oid)strtoul(ptr, &end_ptr, 10);
 				if (type && *type == PDO_PARAM_LOB) {
 					/* If column was bound as LOB, return a stream. */
-					int loid = lo_open(S->H->server, oid, INV_READ);
+					int loid = pgsql_lo_open(S->H->server, oid, INV_READ);
 					if (loid >= 0) {
 						php_stream *stream = pdo_pgsql_create_lob_stream(stmt->database_object_handle, loid, oid);
 						if (stream) {

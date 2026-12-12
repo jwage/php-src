@@ -493,6 +493,35 @@ static int PQsocketPoll(int socket, int read, int write, time_t timeout)
 }
 #endif
 
+/* PQsocketPoll() waits for the socket by itself, with nothing else able to run:
+ * it is what lets a request that is not finished with the connection hold up the
+ * others for as long as it likes (-1 waits for ever). The end is, as for the function
+ * it stands for, a time in microseconds with libpq's, and in seconds with ours. */
+static int pgsql_socket_poll(int socket, int read, int write, time_t end_time)
+{
+	if (!php_io_wait_can_yield() || end_time == 0 || (!read && !write)) {
+		return PQsocketPoll(socket, read, write, end_time);
+	}
+
+	int timeout_ms = -1;
+
+	if (end_time != (time_t) -1) {
+#ifdef HAVE_PG_SOCKET_POLL
+		pg_usec_time_t now = PQgetCurrentTimeUSec();
+
+		timeout_ms = end_time > now ? (int) MIN((end_time - now) / 1000, INT_MAX) : 0;
+#else
+		time_t now = time(NULL);
+
+		timeout_ms = end_time > now ? (int) MIN((end_time - now) * 1000, INT_MAX) : 0;
+#endif
+	}
+
+	int ready = php_io_wait(socket, (read ? PHP_POLLREADABLE : 0) | (write ? POLLOUT : 0), timeout_ms);
+
+	return ready < 0 ? -1 : ready > 0;
+}
+
 /* {{{ PHP_INI */
 PHP_INI_BEGIN()
 STD_PHP_INI_BOOLEAN( "pgsql.allow_persistent",      "1",  PHP_INI_SYSTEM, OnUpdateBool, allow_persistent,      zend_pgsql_globals, pgsql_globals)
@@ -741,7 +770,7 @@ static void php_pgsql_do_connect(INTERNAL_FUNCTION_PARAMETERS, int persistent)
 				while ((pg_result = pgsql_next_result(le->ptr))) {
 					PQclear(pg_result);
 				}
-				PQreset(le->ptr);
+				pgsql_reset(le->ptr);
 			}
 			/* ensure that the link did not die */
 			if (PGG(auto_reset_persistent) & 1) {
@@ -756,7 +785,7 @@ static void php_pgsql_do_connect(INTERNAL_FUNCTION_PARAMETERS, int persistent)
 					le->ptr = pgsql_connect(connstring);
 				}
 				else {
-					PQreset(le->ptr);
+					pgsql_reset(le->ptr);
 				}
 				if (le->ptr == NULL || PQstatus(le->ptr) == CONNECTION_BAD) {
 					php_error_docref(NULL, E_WARNING,"PostgreSQL connection lost, unable to reconnect");
@@ -800,7 +829,7 @@ static void php_pgsql_do_connect(INTERNAL_FUNCTION_PARAMETERS, int persistent)
 
 		/* Non-blocking connect */
 		if (connect_type & PGSQL_CONNECT_ASYNC) {
-			pgsql = PQconnectStart(connstring);
+			pgsql = pgsql_connect_start(connstring);
 			if (pgsql==NULL || PQstatus(pgsql)==CONNECTION_BAD) {
 				zend_string *msgbuf = _php_pgsql_trim_message(PQerrorMessage(pgsql));
 				if (pgsql) {
@@ -879,7 +908,7 @@ PHP_FUNCTION(pg_connect_poll)
 	CHECK_PGSQL_LINK(pgsql_handle);
 	pgsql = pgsql_handle->conn;
 
-	ret = PQconnectPoll(pgsql);
+	ret = pgsql_connect_poll(pgsql);
 
 	RETURN_LONG(ret);
 }
@@ -1135,7 +1164,7 @@ PHP_FUNCTION(pg_ping)
 		RETURN_TRUE;
 
 	/* reset connection if it's broken */
-	PQreset(pgsql);
+	pgsql_reset(pgsql);
 	if (PQstatus(pgsql) == CONNECTION_OK) {
 		RETURN_TRUE;
 	}
@@ -1190,7 +1219,7 @@ PHP_FUNCTION(pg_query)
 	pgsql_result = pgsql_exec(pgsql, query);
 	if ((PGG(auto_reset_persistent) & 2) && PQstatus(pgsql) != CONNECTION_OK) {
 		PQclear(pgsql_result);
-		PQreset(pgsql);
+		pgsql_reset(pgsql);
 		pgsql_result = pgsql_exec(pgsql, query);
 	}
 
@@ -1325,7 +1354,7 @@ PHP_FUNCTION(pg_query_params)
 					NULL, (const char * const *)params, NULL, NULL, 0);
 	if ((PGG(auto_reset_persistent) & 2) && PQstatus(pgsql) != CONNECTION_OK) {
 		PQclear(pgsql_result);
-		PQreset(pgsql);
+		pgsql_reset(pgsql);
 		pgsql_result = pgsql_exec_params(pgsql, query, num_params,
 						NULL, (const char * const *)params, NULL, NULL, 0);
 	}
@@ -1413,7 +1442,7 @@ PHP_FUNCTION(pg_prepare)
 	pgsql_result = pgsql_prepare(pgsql, stmtname, query, 0, NULL);
 	if ((PGG(auto_reset_persistent) & 2) && PQstatus(pgsql) != CONNECTION_OK) {
 		PQclear(pgsql_result);
-		PQreset(pgsql);
+		pgsql_reset(pgsql);
 		pgsql_result = pgsql_prepare(pgsql, stmtname, query, 0, NULL);
 	}
 
@@ -1508,7 +1537,7 @@ PHP_FUNCTION(pg_execute)
 					(const char * const *)params, NULL, NULL, 0);
 	if ((PGG(auto_reset_persistent) & 2) && PQstatus(pgsql) != CONNECTION_OK) {
 		PQclear(pgsql_result);
-		PQreset(pgsql);
+		pgsql_reset(pgsql);
 		pgsql_result = pgsql_exec_prepared(pgsql, stmtname, num_params,
 						(const char * const *)params, NULL, NULL, 0);
 	}
@@ -2575,7 +2604,7 @@ PHP_FUNCTION(pg_lo_create)
 			zend_type_error("OID value must be of type string|int, %s given", zend_zval_value_name(oid));
 			RETURN_THROWS();
 		}
-		if ((pgsql_oid = lo_create(pgsql, wanted_oid)) == InvalidOid) {
+		if ((pgsql_oid = pgsql_lo_create(pgsql, wanted_oid)) == InvalidOid) {
 			php_error_docref(NULL, E_WARNING, "Unable to create PostgreSQL large object");
 			RETURN_FALSE;
 		}
@@ -2583,7 +2612,7 @@ PHP_FUNCTION(pg_lo_create)
 		PGSQL_RETURN_OID(pgsql_oid);
 	}
 
-	if ((pgsql_oid = lo_creat(pgsql, INV_READ|INV_WRITE)) == InvalidOid) {
+	if ((pgsql_oid = pgsql_lo_creat(pgsql, INV_READ|INV_WRITE)) == InvalidOid) {
 		php_error_docref(NULL, E_WARNING, "Unable to create PostgreSQL large object");
 		RETURN_FALSE;
 	}
@@ -2648,7 +2677,7 @@ PHP_FUNCTION(pg_lo_unlink)
 
 	pgsql = link->conn;
 
-	if (lo_unlink(pgsql, oid) == -1) {
+	if (pgsql_lo_unlink(pgsql, oid) == -1) {
 		php_error_docref(NULL, E_WARNING, "Unable to delete PostgreSQL large object %u", oid);
 		RETURN_FALSE;
 	}
@@ -2739,14 +2768,14 @@ PHP_FUNCTION(pg_lo_open)
 		RETURN_THROWS();
 	}
 
-	if ((pgsql_lofd = lo_open(pgsql, oid, pgsql_mode)) == -1) {
+	if ((pgsql_lofd = pgsql_lo_open(pgsql, oid, pgsql_mode)) == -1) {
 		if (create) {
-			if ((oid = lo_creat(pgsql, INV_READ|INV_WRITE)) == 0) {
+			if ((oid = pgsql_lo_creat(pgsql, INV_READ|INV_WRITE)) == 0) {
 				php_error_docref(NULL, E_WARNING, "Unable to create PostgreSQL large object");
 				RETURN_FALSE;
 			} else {
-				if ((pgsql_lofd = lo_open(pgsql, oid, pgsql_mode)) == -1) {
-					if (lo_unlink(pgsql, oid) == -1) {
+				if ((pgsql_lofd = pgsql_lo_open(pgsql, oid, pgsql_mode)) == -1) {
+					if (pgsql_lo_unlink(pgsql, oid) == -1) {
 						php_error_docref(NULL, E_WARNING, "Something is really messed up! Your database is badly corrupted in a way NOT related to PHP");
 					} else {
 						php_error_docref(NULL, E_WARNING, "Unable to open PostgreSQL large object");
@@ -2781,7 +2810,7 @@ PHP_FUNCTION(pg_lo_close)
 	pgsql = Z_PGSQL_LOB_P(pgsql_lofp);
 	CHECK_PGSQL_LOB(pgsql);
 
-	if (lo_close((PGconn *)pgsql->conn, pgsql->lofd) < 0) {
+	if (pgsql_lo_close((PGconn *)pgsql->conn, pgsql->lofd) < 0) {
 		php_error_docref(NULL, E_WARNING, "Unable to close PostgreSQL large object descriptor %d", pgsql->lofd);
 		RETVAL_FALSE;
 	} else {
@@ -2818,7 +2847,7 @@ PHP_FUNCTION(pg_lo_read)
 	}
 
 	buf = zend_string_alloc(buffer_length, 0);
-	if ((nbytes = lo_read((PGconn *)pgsql->conn, pgsql->lofd, ZSTR_VAL(buf), ZSTR_LEN(buf)))<0) {
+	if ((nbytes = pgsql_lo_read((PGconn *)pgsql->conn, pgsql->lofd, ZSTR_VAL(buf), ZSTR_LEN(buf)))<0) {
 		zend_string_efree(buf);
 		RETURN_FALSE;
 	}
@@ -2865,7 +2894,7 @@ PHP_FUNCTION(pg_lo_write)
 	pgsql = Z_PGSQL_LOB_P(pgsql_id);
 	CHECK_PGSQL_LOB(pgsql);
 
-	if ((nbytes = lo_write((PGconn *)pgsql->conn, pgsql->lofd, ZSTR_VAL(str), len)) == (size_t)-1) {
+	if ((nbytes = pgsql_lo_write((PGconn *)pgsql->conn, pgsql->lofd, ZSTR_VAL(str), len)) == (size_t)-1) {
 		RETURN_FALSE;
 	}
 
@@ -2890,7 +2919,7 @@ PHP_FUNCTION(pg_lo_read_all)
 	CHECK_PGSQL_LOB(pgsql);
 
 	tbytes = 0;
-	while ((nbytes = lo_read((PGconn *)pgsql->conn, pgsql->lofd, buf, PGSQL_LO_READ_BUF_SIZE))>0) {
+	while ((nbytes = pgsql_lo_read((PGconn *)pgsql->conn, pgsql->lofd, buf, PGSQL_LO_READ_BUF_SIZE))>0) {
 		PHPWRITE(buf, nbytes);
 		tbytes += nbytes;
 	}
@@ -2950,7 +2979,7 @@ PHP_FUNCTION(pg_lo_import)
 			RETURN_THROWS();
 		}
 
-		returned_oid = lo_import_with_oid(pgsql, ZSTR_VAL(file_in), wanted_oid);
+		returned_oid = pgsql_lo_import_with_oid(pgsql, ZSTR_VAL(file_in), wanted_oid);
 
 		if (returned_oid == InvalidOid) {
 			RETURN_FALSE;
@@ -2959,7 +2988,7 @@ PHP_FUNCTION(pg_lo_import)
 		PGSQL_RETURN_OID(returned_oid);
 	}
 
-	returned_oid = lo_import(pgsql, ZSTR_VAL(file_in));
+	returned_oid = pgsql_lo_import_with_oid(pgsql, ZSTR_VAL(file_in), InvalidOid);
 
 	if (returned_oid == InvalidOid) {
 		RETURN_FALSE;
@@ -3031,7 +3060,7 @@ PHP_FUNCTION(pg_lo_export)
 
 	pgsql = link->conn;
 
-	RETURN_BOOL(lo_export(pgsql, oid, ZSTR_VAL(file_out)) != -1);
+	RETURN_BOOL(pgsql_lo_export(pgsql, oid, ZSTR_VAL(file_out)) != -1);
 }
 /* }}} */
 
@@ -3058,9 +3087,9 @@ PHP_FUNCTION(pg_lo_seek)
 	CHECK_PGSQL_LOB(pgsql);
 
 	if (PQserverVersion((PGconn *)pgsql->conn) >= 90300) {
-		result = lo_lseek64((PGconn *)pgsql->conn, pgsql->lofd, offset, (int)whence);
+		result = pgsql_lo_lseek64((PGconn *)pgsql->conn, pgsql->lofd, offset, (int)whence);
 	} else {
-		result = lo_lseek((PGconn *)pgsql->conn, pgsql->lofd, (int)offset, (int)whence);
+		result = pgsql_lo_lseek((PGconn *)pgsql->conn, pgsql->lofd, (int)offset, (int)whence);
 	}
 
 	if (result > -1) {
@@ -3086,9 +3115,9 @@ PHP_FUNCTION(pg_lo_tell)
 	CHECK_PGSQL_LOB(pgsql);
 
 	if (PQserverVersion((PGconn *)pgsql->conn) >= 90300) {
-		offset = lo_tell64((PGconn *)pgsql->conn, pgsql->lofd);
+		offset = pgsql_lo_tell64((PGconn *)pgsql->conn, pgsql->lofd);
 	} else {
-		offset = lo_tell((PGconn *)pgsql->conn, pgsql->lofd);
+		offset = pgsql_lo_tell((PGconn *)pgsql->conn, pgsql->lofd);
 	}
 	RETURN_LONG(offset);
 }
@@ -3111,9 +3140,9 @@ PHP_FUNCTION(pg_lo_truncate)
 	CHECK_PGSQL_LOB(pgsql);
 
 	if (PQserverVersion((PGconn *)pgsql->conn) >= 90300) {
-		result = lo_truncate64((PGconn *)pgsql->conn, pgsql->lofd, size);
+		result = pgsql_lo_truncate64((PGconn *)pgsql->conn, pgsql->lofd, size);
 	} else {
-		result = lo_truncate((PGconn *)pgsql->conn, pgsql->lofd, size);
+		result = pgsql_lo_truncate((PGconn *)pgsql->conn, pgsql->lofd, size);
 	}
 	if (!result) {
 		RETURN_TRUE;
@@ -3234,7 +3263,7 @@ PHP_FUNCTION(pg_set_client_encoding)
 
 	pgsql = link->conn;
 
-	RETURN_LONG(PQsetClientEncoding(pgsql, encoding));
+	RETURN_LONG(pgsql_set_client_encoding(pgsql, encoding));
 }
 /* }}} */
 
@@ -3289,7 +3318,7 @@ PHP_FUNCTION(pg_end_copy)
 
 	pgsql = link->conn;
 
-	result = PQendcopy(pgsql);
+	result = pgsql_end_copy(pgsql);
 
 	if (result!=0) {
 		PHP_PQ_ERROR("Query failed: %s", pgsql);
@@ -3331,7 +3360,7 @@ PHP_FUNCTION(pg_put_line)
 
 	pgsql = link->conn;
 
-	result = PQputline(pgsql, query);
+	result = pgsql_putline(pgsql, query);
 	if (result==EOF) {
 		PHP_PQ_ERROR("Query failed: %s", pgsql);
 		RETURN_FALSE;
@@ -3398,7 +3427,7 @@ PHP_FUNCTION(pg_copy_to)
 				zend_hash_real_init_packed(Z_ARRVAL_P(return_value));
 				while (!copydone)
 				{
-					int ret = PQgetCopyData(pgsql, &csv, 0);
+					int ret = pgsql_get_copy_data(pgsql, &csv);
 					switch (ret) {
 						case -1:
 							copydone = true;
@@ -3439,11 +3468,11 @@ static zend_result pgsql_copy_from_query(PGconn *pgsql, PGresult *pgsql_result, 
 
 	int result;
 	if (ZSTR_LEN(tmp) == 0 || zend_string_ends_with_literal(tmp, "\n")) {
-		result = PQputCopyData(pgsql, ZSTR_VAL(tmp), ZSTR_LEN(tmp));
+		result = pgsql_put_copy_data(pgsql, ZSTR_VAL(tmp), ZSTR_LEN(tmp));
 	} else {
 		char *zquery = zend_cstr_append_char(
 			ZSTR_VAL(tmp), ZSTR_LEN(tmp), '\n');
-		result = PQputCopyData(pgsql, zquery, ZSTR_LEN(tmp) + 1);
+		result = pgsql_put_copy_data(pgsql, zquery, ZSTR_LEN(tmp) + 1);
 		efree(zquery);
 	}
 
@@ -3534,7 +3563,7 @@ PHP_FUNCTION(pg_copy_from)
 					}
 					zend_iterator_dtor(iter);
 				}
-				if (PQputCopyEnd(pgsql, NULL) != 1) {
+				if (pgsql_put_copy_end(pgsql, NULL) != 1) {
 					PHP_PQ_ERROR("putcopyend failed: %s", pgsql);
 					RETURN_FALSE;
 				}
@@ -3849,7 +3878,7 @@ PHP_FUNCTION(pg_connection_reset)
 	CHECK_PGSQL_LINK(link);
 	pgsql = link->conn;
 
-	PQreset(pgsql);
+	pgsql_reset(pgsql);
 
 	RETURN_BOOL(PQstatus(pgsql) != CONNECTION_BAD);
 }
@@ -3908,18 +3937,16 @@ static void php_pgsql_do_async(INTERNAL_FUNCTION_PARAMETERS, int entry_type)
 			RETVAL_BOOL(PQisBusy(pgsql));
 			break;
 		case PHP_PG_ASYNC_REQUEST_CANCEL: {
-			PGcancel *c;
 			char err[256];
 			int rc;
 
-			c = PQgetCancel(pgsql);
 			/* PQcancel
 			 * The return value of PQcancel is 1 if the cancel request was successfully dispatched and 0 if not.
 			 * If not, errbuf is filled with an explanatory error message.
 			 * errbuf must be a char array of size errbufsize (the recommended size is 256 bytes).
 			 * https://www.postgresql.org/docs/current/libpq-cancel.html#LIBPQ-PQCANCEL
 			 */
-			rc = PQcancel(c, err, sizeof(err));
+			rc = pgsql_cancel(pgsql, err, sizeof(err));
 			RETVAL_BOOL(rc);
 			if (rc == 0) {
 				zend_error(E_WARNING, "cannot cancel the query: %s", err);
@@ -3927,7 +3954,6 @@ static void php_pgsql_do_async(INTERNAL_FUNCTION_PARAMETERS, int entry_type)
 			while ((pgsql_result = pgsql_next_result(pgsql))) {
 				PQclear(pgsql_result);
 			}
-			PQfreeCancel(c);
 			break;
 		}
 		default: ZEND_UNREACHABLE();
@@ -4003,7 +4029,7 @@ PHP_FUNCTION(pg_send_query)
 	} else {
 		if (!PQsendQuery(pgsql, query)) {
 			if ((PGG(auto_reset_persistent) & 2) && PQstatus(pgsql) != CONNECTION_OK) {
-				PQreset(pgsql);
+				pgsql_reset(pgsql);
 			}
 			if (!PQsendQuery(pgsql, query)) {
 				RETURN_FALSE;
@@ -4011,12 +4037,8 @@ PHP_FUNCTION(pg_send_query)
 		}
 
 		/* Wait to finish sending buffer */
-		while ((ret = PQflush(pgsql))) {
-			if (ret == -1) {
-				php_error_docref(NULL, E_NOTICE, "Could not empty PostgreSQL send buffer");
-				break;
-			}
-			usleep(10000);
+		if ((ret = pgsql_flush(pgsql)) == -1) {
+			php_error_docref(NULL, E_NOTICE, "Could not empty PostgreSQL send buffer");
 		}
 
 		if (PQsetnonblocking(pgsql, 0)) {
@@ -4081,7 +4103,7 @@ PHP_FUNCTION(pg_send_query_params)
 		RETURN_FALSE;
 	} else {
 		if ((PGG(auto_reset_persistent) & 2) && PQstatus(pgsql) != CONNECTION_OK) {
-			PQreset(pgsql);
+			pgsql_reset(pgsql);
 		}
 		if (!PQsendQueryParams(pgsql, query, num_params, NULL, (const char * const *)params, NULL, NULL, 0)) {
 			_php_pgsql_free_params(params, num_params);
@@ -4093,12 +4115,8 @@ PHP_FUNCTION(pg_send_query_params)
 		ret = PQflush(pgsql);
 	} else {
 		/* Wait to finish sending buffer */
-		while ((ret = PQflush(pgsql))) {
-			if (ret == -1) {
-				php_error_docref(NULL, E_NOTICE, "Could not empty PostgreSQL send buffer");
-				break;
-			}
-			usleep(10000);
+		if ((ret = pgsql_flush(pgsql)) == -1) {
+			php_error_docref(NULL, E_NOTICE, "Could not empty PostgreSQL send buffer");
 		}
 
 		if (PQsetnonblocking(pgsql, 0) != 0) {
@@ -4154,7 +4172,7 @@ PHP_FUNCTION(pg_send_prepare)
 			RETURN_FALSE;
 		} else {
 			if ((PGG(auto_reset_persistent) & 2) && PQstatus(pgsql) != CONNECTION_OK) {
-				PQreset(pgsql);
+				pgsql_reset(pgsql);
 			}
 			if (!PQsendPrepare(pgsql, stmtname, query, 0, NULL)) {
 				RETURN_FALSE;
@@ -4166,12 +4184,8 @@ PHP_FUNCTION(pg_send_prepare)
 		ret = PQflush(pgsql);
 	} else {
 		/* Wait to finish sending buffer */
-		while ((ret = PQflush(pgsql))) {
-			if (ret == -1) {
-				php_error_docref(NULL, E_NOTICE, "Could not empty PostgreSQL send buffer");
-				break;
-			}
-			usleep(10000);
+		if ((ret = pgsql_flush(pgsql)) == -1) {
+			php_error_docref(NULL, E_NOTICE, "Could not empty PostgreSQL send buffer");
 		}
 		if (PQsetnonblocking(pgsql, 0) != 0) {
 			php_error_docref(NULL, E_NOTICE, "Cannot set connection to blocking mode");
@@ -4236,7 +4250,7 @@ PHP_FUNCTION(pg_send_execute)
 		RETURN_FALSE;
 	} else {
 		if ((PGG(auto_reset_persistent) & 2) && PQstatus(pgsql) != CONNECTION_OK) {
-			PQreset(pgsql);
+			pgsql_reset(pgsql);
 		}
 		if (!PQsendQueryPrepared(pgsql, stmtname, num_params, (const char * const *)params, NULL, NULL, 0)) {
 			_php_pgsql_free_params(params, num_params);
@@ -4248,12 +4262,8 @@ PHP_FUNCTION(pg_send_execute)
 		ret = PQflush(pgsql);
 	} else {
 		/* Wait to finish sending buffer */
-		while ((ret = PQflush(pgsql))) {
-			if (ret == -1) {
-				php_error_docref(NULL, E_NOTICE, "Could not empty PostgreSQL send buffer");
-				break;
-			}
-			usleep(10000);
+		if ((ret = pgsql_flush(pgsql)) == -1) {
+			php_error_docref(NULL, E_NOTICE, "Could not empty PostgreSQL send buffer");
 		}
 		if (PQsetnonblocking(pgsql, 0) != 0) {
 			php_error_docref(NULL, E_NOTICE, "Cannot set connection to blocking mode");
@@ -5541,7 +5551,7 @@ PHP_FUNCTION(pg_convert)
 static bool do_exec(smart_str *querystr, ExecStatusType expect, PGconn *pg_link, zend_ulong opt) /* {{{ */
 {
 	if (opt & PGSQL_DML_ASYNC) {
-		if (PQsendQuery(pg_link, ZSTR_VAL(querystr->s))) {
+		if (pgsql_send_query(pg_link, ZSTR_VAL(querystr->s))) {
 			return true;
 		}
 	} else {
@@ -5775,7 +5785,7 @@ PHP_FUNCTION(pg_insert)
 		pg_result = pgsql_exec(pg_link, ZSTR_VAL(sql));
 		if ((PGG(auto_reset_persistent) & 2) && PQstatus(pg_link) != CONNECTION_OK) {
 			PQclear(pg_result);
-			PQreset(pg_link);
+			pgsql_reset(pg_link);
 			pg_result = pgsql_exec(pg_link, ZSTR_VAL(sql));
 		}
 		efree(sql);
@@ -6327,7 +6337,7 @@ PHP_FUNCTION(pg_put_copy_data)
 
 	// PQputCopyData accepts empty buffers as well
 
-	RETURN_LONG((zend_long)PQputCopyData(link->conn, ZSTR_VAL(cmd), ZSTR_LEN(cmd)));
+	RETURN_LONG((zend_long)pgsql_put_copy_data(link->conn, ZSTR_VAL(cmd), ZSTR_LEN(cmd)));
 }
 
 PHP_FUNCTION(pg_put_copy_end)
@@ -6350,7 +6360,7 @@ PHP_FUNCTION(pg_put_copy_end)
 		err = ZSTR_VAL(error);
 	}
 
-	RETURN_LONG((zend_long)PQputCopyEnd(link->conn, err));
+	RETURN_LONG((zend_long)pgsql_put_copy_end(link->conn, err));
 }
 
 PHP_FUNCTION(pg_socket_poll)
@@ -6373,7 +6383,7 @@ PHP_FUNCTION(pg_socket_poll)
 		RETURN_THROWS();
 	}
 
-	RETURN_LONG((zend_long)PQsocketPoll(socket, (int)read, (int)write, (int)ts));
+	RETURN_LONG((zend_long)pgsql_socket_poll(socket, (int)read, (int)write, (int)ts));
 }
 
 #if defined(HAVE_PG_SET_CHUNKED_ROWS_SIZE)
@@ -6423,7 +6433,7 @@ PHP_FUNCTION(pg_close_stmt)
 	link = Z_PGSQL_LINK_P(pgsql_link);
 	CHECK_PGSQL_LINK(link);
 
-	pgsql_result = PQclosePrepared(link->conn, ZSTR_VAL(stmt));
+	pgsql_result = pgsql_close_prepared(link->conn, ZSTR_VAL(stmt));
 
 	if (PQresultStatus(pgsql_result) != PGRES_COMMAND_OK) {
 		RETURN_FALSE;
