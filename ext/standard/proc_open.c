@@ -13,6 +13,7 @@
  */
 
 #include "php.h"
+#include "php_offload.h"
 #include <ctype.h>
 #include <signal.h>
 #include "ext/standard/basic_functions.h"

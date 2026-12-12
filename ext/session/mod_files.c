@@ -49,6 +49,7 @@
  *************************************************************************/
 
 #include "php.h"
+#include "php_offload.h"
 
 #include <sys/stat.h>
 #include <sys/types.h>
