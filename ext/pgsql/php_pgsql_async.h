@@ -12,6 +12,7 @@
 /* The next result of a command sent with PQsend*(), or NULL when there are none. */
 static inline PGresult *pgsql_next_result(PGconn *conn)
 {
+	if (!php_io_wait_can_yield()) {
 		return PQgetResult(conn);
 	}
 
@@ -66,6 +67,7 @@ static inline PGresult *pgsql_last_result(PGconn *conn)
 
 static inline PGresult *pgsql_exec(PGconn *conn, const char *query)
 {
+	if (!php_io_wait_can_yield()) {
 		return PQexec(conn, query);
 	}
 
@@ -77,6 +79,7 @@ static inline PGresult *pgsql_exec_params(PGconn *conn, const char *command, int
 	const Oid *paramTypes, const char *const *paramValues, const int *paramLengths,
 	const int *paramFormats, int resultFormat)
 {
+	if (!php_io_wait_can_yield()) {
 		return PQexecParams(conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat);
 	}
 
@@ -88,6 +91,7 @@ static inline PGresult *pgsql_exec_params(PGconn *conn, const char *command, int
 static inline PGresult *pgsql_prepare(PGconn *conn, const char *name, const char *query,
 	int nParams, const Oid *paramTypes)
 {
+	if (!php_io_wait_can_yield()) {
 		return PQprepare(conn, name, query, nParams, paramTypes);
 	}
 
@@ -98,6 +102,7 @@ static inline PGresult *pgsql_prepare(PGconn *conn, const char *name, const char
 static inline PGresult *pgsql_exec_prepared(PGconn *conn, const char *name, int nParams,
 	const char *const *paramValues, const int *paramLengths, const int *paramFormats, int resultFormat)
 {
+	if (!php_io_wait_can_yield()) {
 		return PQexecPrepared(conn, name, nParams, paramValues, paramLengths, paramFormats, resultFormat);
 	}
 
@@ -109,6 +114,7 @@ static inline PGresult *pgsql_exec_prepared(PGconn *conn, const char *name, int 
 /* PQconnectdb() */
 static inline PGconn *pgsql_connect(const char *conninfo)
 {
+	if (!php_io_wait_can_yield()) {
 		return PQconnectdb(conninfo);
 	}
 
