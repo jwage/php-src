@@ -14,6 +14,7 @@ typedef int (*php_io_wait_func)(struct pollfd *fds, unsigned int nfds, int timeo
 extern PHPAPI php_io_wait_func php_io_wait_handler;   /* NULL by default */
 ```
 
+A runtime installs a handler with `php_io_wait_set_handler()`. The semantics are those of `poll()`:
 
 | argument / result | meaning |
 |---|---|
