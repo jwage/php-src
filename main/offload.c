@@ -80,7 +80,11 @@ static unsigned int offload_pipe_count = 0;
 
 PHPAPI void php_offload_set_max_threads(unsigned int max)
 {
+	pthread_mutex_lock(&offload_mutex);
+	ZEND_ASSERT((offload_threads == 0 || offload_max == max)
+		&& "the offload pool is process wide: set its size before PHP threads start");
 	offload_max = max;
+	pthread_mutex_unlock(&offload_mutex);
 }
 
 static void *php_offload_thread(void *unused)

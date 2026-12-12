@@ -573,6 +573,17 @@ END_EXTERN_C()
  * handler with the semantics of poll(). With nfds 0 it is a sleep. */
 typedef int (*php_io_wait_func)(struct pollfd *fds, unsigned int nfds, int timeout_ms);
 extern PHPAPI php_io_wait_func php_io_wait_handler;
+
+/* The contract for whoever embeds PHP (see sapi/fpm/docs/IO-HOOK.md):
+ *  - the handler is process wide, one for every PHP thread. Install it once,
+ *    before the PHP threads start (php_io_wait_set_handler()); a debug build
+ *    asserts when a second thread installs a different one.
+ *  - it is called from any PHP thread, so it must be safe to call from all of
+ *    them and must find the calling thread's own scheduler itself, for example
+ *    through a thread-local pointer. It gets no context argument.
+ *  - the offload helper pool (php_offload_run(), php_offload_set_max_threads())
+ *    is process wide as well and shared by all threads. */
+PHPAPI void php_io_wait_set_handler(php_io_wait_func handler);
 #endif
 
 /* Waits for fd, like php_pollfd_for_ms(), but a SAPI running several requests

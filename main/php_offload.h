@@ -52,6 +52,11 @@ PHPAPI void php_offload_run_copy(php_offload_fn fn, void *arg, size_t size, php_
 #endif
 
 /* The most helper threads that may be started (default 4). Threads are started
+ * on first use, in the process that calls php_offload_run(), never before.
+ * The pool is process wide and shared by all PHP threads: set the size once,
+ * before the PHP threads start (a debug build asserts when it is changed after
+ * helper threads exist). flock and waitpid poll through the IO wait hook and
+ * hold no helper thread. */
 PHPAPI void php_offload_set_max_threads(unsigned int max);
 
 #endif

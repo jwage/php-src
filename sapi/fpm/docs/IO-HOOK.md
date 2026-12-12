@@ -30,6 +30,8 @@ Rules for a handler:
   deadline.
 - It must leave the engine in a state where another request can run, and
   restore the state of the waiting request before it returns. In FPM this is
+  `php_request_context_suspend()` and `php_request_context_resume()`
+  (see REQUEST-CONTEXT.md and ISOLATION.md).
 - Outside a context it can suspend (the main program, a thread that is not a
   request), it should do what `poll()` does.
 - It may be called from any place listed below, many times per request.
@@ -70,8 +72,11 @@ list and what to do about each.
 
 1. Decide what a "request" is for your runtime: a fiber, a coroutine, another
    thread's stack.
+2. Install the handler with `php_io_wait_set_handler()`. In it: if not inside a request context, call
    `poll()`; otherwise register the descriptors and timeout with your event
    loop, suspend the context, and return the events when the loop resumes it.
+3. Separate per-request engine state: one `php_request_context` per request in
+   flight (see REQUEST-CONTEXT.md and EXTENSION-AUTHORS.md). Without that,
    overlapping requests see each other's globals, ini settings and extension
    state.
 4. Keep applications honest: request data must not live in statics, globals or
@@ -79,6 +84,21 @@ list and what to do about each.
 
 `reactphp-experiment/` is a complete small example: `reactio.c` is the handler
 (about 100 lines), `scheduler.php` is the part that talks to ReactPHP.
+
+## Process wide, shared by all threads
+
+The embedder contract, for ZTS builds with several PHP threads:
+
+- `php_io_wait_handler` is one pointer for the process. Install it once, before
+  the PHP threads start, with `php_io_wait_set_handler()`. A debug ZTS build
+  asserts when another thread installs a different one.
+- The handler is called from any PHP thread. It must be safe to call from all of
+  them and must find the calling thread's own scheduler itself, for example through
+  a thread-local pointer; it is given no context argument.
+- The offload helper pool (`php_offload_run()`, `php_offload_set_max_threads()`) is
+  process wide too, shared by all threads. Set its size once, before the PHP
+  threads start. `flock` and `waitpid` poll through the hook and hold no helper
+  thread.
 
 ## What the hook does not do
 

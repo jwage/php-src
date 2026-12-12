@@ -27,6 +27,7 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     Without a handler they poll() as before. The handler is process wide; with
     ZTS it must be able to tell which thread's request is waiting.
   . Added php_offload_run() (main/php_offload.h): runs a blocking call on a
+    IO wait handler is process wide and is installed once.
   . Function pointer signature for interface_gets_implemented has been made
     void. Implementations are expected to use zend_error_noreturn upon failure.
   . Redefined ZEND_NORETURN to make use of the [[noreturn]] attribute for C++

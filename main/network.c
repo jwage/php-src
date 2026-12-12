@@ -58,6 +58,28 @@
 
 #ifndef PHP_WIN32
 PHPAPI php_io_wait_func php_io_wait_handler = NULL;
+
+#if ZEND_DEBUG && defined(ZTS)
+# include <pthread.h>
+static pthread_t php_io_wait_installer;
+static bool php_io_wait_installed = false;
+#endif
+
+PHPAPI void php_io_wait_set_handler(php_io_wait_func handler)
+{
+#if ZEND_DEBUG && defined(ZTS)
+	/* process wide: a second thread that installs another handler is a bug in the embedder */
+	if (handler && php_io_wait_handler && php_io_wait_handler != handler && php_io_wait_installed) {
+		ZEND_ASSERT(pthread_equal(php_io_wait_installer, pthread_self())
+			&& "php_io_wait_handler is process wide: install it once, before the PHP threads start");
+	}
+	if (handler) {
+		php_io_wait_installer = pthread_self();
+		php_io_wait_installed = true;
+	}
+#endif
+	php_io_wait_handler = handler;
+}
 #endif
 
 {
