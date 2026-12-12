@@ -139,6 +139,12 @@ static void fpm_worker_unbind(void)
 	SG(request_info).cookie_data = NULL;
 	/* a suspended request keeps its script, which is not looked up for nobody */
 	SG(request_info).path_translated = NULL;
+	/* what a request that is set aside owns is in its slot: sapi_deactivate() of
+	 * the next one would free it, and the request again when it is back */
+	SG(request_info).content_type_dup = NULL;
+	SG(request_info).auth_user = NULL;
+	SG(request_info).auth_password = NULL;
+	SG(request_info).auth_digest = NULL;
 	sapi_activate();
 	SG(request_info).no_headers = 1;
 	SG(server_context) = server_context;
@@ -712,6 +718,8 @@ typedef struct {
 	bool has_ini_current;
 	zval http_globals[NUM_TRACK_VARS];
 	HashTable *shutdown_functions;
+	/* the shutdown functions of the request are installed, which they are once it is read */
+	bool shutdown_swapped;
 	zend_ini_snapshot *ini_before;
 	int connection_status;
 	int header_is_being_sent;
@@ -779,6 +787,42 @@ static int fpm_async_wait(struct pollfd *fds, unsigned int nfds, int timeout_ms)
 	return slot->wait_result;
 }
 
+/* Reads the request, in the request's own fiber: a client that is slow to send
+ * its form data gives way to the others instead of holding them up. Returns
+ * false when there is nothing for the script to do. */
+static bool fpm_async_begin(void)
+{
+	if (!fpm_worker_read_request() || fpm_status_handle_request()) {
+		return false;
+	}
+
+	if (!fpm_worker.baseline) {
+		bool started = false;
+
+		/* a fatal error while the modules start (a session handler, say) must
+		 * not end the script under the requests that are in flight */
+		zend_try {
+			php_request_reset(true);
+			started = true;
+		} zend_end_try();
+
+		if (!started) {
+			zend_unset_timeout();
+			SG(sapi_headers).http_response_code = 500;
+			fpm_worker.restart = true;
+			return false;
+		}
+		fpm_worker_capture_handlers();
+		fpm_worker.baseline = true;
+	}
+
+	PG(ignore_user_abort) = 1;
+	fpm_worker_swap_shutdown_functions();
+	EG(exit_status) = 0;
+
+	return true;
+}
+
 static ZEND_STACK_ALIGNED void fpm_async_execute(zend_fiber_transfer *transfer)
 {
 	fpm_async_slot *slot = fpm_async.current;
@@ -805,18 +849,20 @@ static ZEND_STACK_ALIGNED void fpm_async_execute(zend_fiber_transfer *transfer)
 		EG(stack_limit) = zend_fiber_stack_limit(slot->context.stack);
 #endif
 
-		ZVAL_UNDEF(&retval);
-		zend_call_known_fcc(&slot->fcc, &retval, 0, NULL, NULL);
-		zval_ptr_dtor(&retval);
+		if (fpm_async_begin()) {
+			ZVAL_UNDEF(&retval);
+			zend_call_known_fcc(&slot->fcc, &retval, 0, NULL, NULL);
+			zval_ptr_dtor(&retval);
 
-		if (fpm_worker_ran_out_of_memory()) {
-			zend_bailout();
-		}
+			if (fpm_worker_ran_out_of_memory()) {
+				zend_bailout();
+			}
 
-		zend_object *exception = fpm_worker_take_exception();
-		if (exception) {
-			zend_exception_error(exception, E_ERROR);
-			zend_bailout();
+			zend_object *exception = fpm_worker_take_exception();
+			if (exception) {
+				zend_exception_error(exception, E_ERROR);
+				zend_bailout();
+			}
 		}
 	} zend_catch {
 		slot->bailed = true;
@@ -905,9 +951,12 @@ static void fpm_async_park(fpm_async_slot *slot)
 	fpm_worker_install_boot_handlers();
 	fpm_async_park_ini(slot);
 
-	slot->shutdown_functions = BG(user_shutdown_function_names);
-	BG(user_shutdown_function_names) = fpm_worker.boot_shutdown_functions;
-	fpm_worker.shutdown_functions_swapped = false;
+	slot->shutdown_swapped = fpm_worker.shutdown_functions_swapped;
+	if (slot->shutdown_swapped) {
+		slot->shutdown_functions = BG(user_shutdown_function_names);
+		BG(user_shutdown_function_names) = fpm_worker.boot_shutdown_functions;
+		fpm_worker.shutdown_functions_swapped = false;
+	}
 
 	slot->ini_before = fpm_worker.ini_before;
 	fpm_worker.ini_before = NULL;
@@ -951,9 +1000,11 @@ static void fpm_async_unpark(fpm_async_slot *slot)
 	}
 	fpm_async_unpark_ini(slot);
 
-	fpm_worker.boot_shutdown_functions = BG(user_shutdown_function_names);
-	BG(user_shutdown_function_names) = slot->shutdown_functions;
-	fpm_worker.shutdown_functions_swapped = true;
+	if (slot->shutdown_swapped) {
+		fpm_worker.boot_shutdown_functions = BG(user_shutdown_function_names);
+		BG(user_shutdown_function_names) = slot->shutdown_functions;
+		fpm_worker.shutdown_functions_swapped = true;
+	}
 
 	fpm_worker.ini_before = slot->ini_before;
 
@@ -1066,42 +1117,7 @@ static void fpm_async_start(fpm_async_slot *slot, zend_fcall_info_cache *fcc)
 	fpm_worker_leave_unbound();
 	fpm_worker.in_request = true;
 	fpm_worker.counted = false;
-
-	if (!fpm_worker_read_request() || fpm_status_handle_request()) {
-		fpm_worker.others_in_flight = fpm_async.active > 0;
-		fpm_worker_end_request();
-		fpm_worker.others_in_flight = false;
-		fpm_worker_unbind();
-		return;
-	}
-
-	if (!fpm_worker.baseline) {
-		bool started = false;
-
-		/* a fatal error while the modules start (a session handler, say) must
-		 * not end the script under the requests that are in flight */
-		zend_try {
-			php_request_reset(true);
-			started = true;
-		} zend_end_try();
-
-		if (!started) {
-			zend_unset_timeout();
-			SG(sapi_headers).http_response_code = 500;
-			fpm_worker.restart = true;
-			fpm_worker.others_in_flight = fpm_async.active > 0;
-			fpm_worker_end_request();
-			fpm_worker.others_in_flight = false;
-			fpm_worker_unbind();
-			return;
-		}
-		fpm_worker_capture_handlers();
-		fpm_worker.baseline = true;
-	}
-
-	PG(ignore_user_abort) = 1;
-	fpm_worker_swap_shutdown_functions();
-	EG(exit_status) = 0;
+	fpm_worker.shutdown_functions_swapped = false;
 
 	if (zend_fiber_init_context(&slot->context, fpm_async_execute, fpm_async_execute, EG(fiber_stack_size)) == FAILURE) {
 		/* no stack for another request: this one is told so, the rest go on */
