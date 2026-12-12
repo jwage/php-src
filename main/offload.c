@@ -71,6 +71,7 @@ static unsigned int offload_threads = 0;
 static unsigned int offload_idle = 0;
 static unsigned int offload_pending = 0; /* queued, not yet taken by a thread */
 static unsigned int offload_max = 4;
+static pthread_once_t offload_atfork_once = PTHREAD_ONCE_INIT;
 
 /* Every thread that runs requests (ZTS) shares this cache, so it has a lock. */
 static pthread_mutex_t offload_pipe_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -145,6 +146,18 @@ static void php_offload_after_fork_child(void)
 	offload_threads = 0;
 	offload_idle = 0;
 	offload_pending = 0;
+	/* the cached notification pipes are shared with the parent: the child must not
+	 * take one and read the bytes meant for the parent's request */
+	for (unsigned int i = 0; i < offload_pipe_count; i++) {
+		close(offload_pipes[i][0]);
+		close(offload_pipes[i][1]);
+	}
+	offload_pipe_count = 0;
+}
+
+static void php_offload_register_atfork(void)
+{
+	pthread_atfork(NULL, NULL, php_offload_after_fork_child);
 }
 
 /* Called with offload_mutex held. */
@@ -183,6 +196,8 @@ static bool php_offload_pipe_get(int fds[2])
 		return true;
 	}
 	pthread_mutex_unlock(&offload_pipe_mutex);
+	/* from the first pipe on, a fork must not leave the child with the parent's */
+	pthread_once(&offload_atfork_once, php_offload_register_atfork);
 	if (pipe(fds) != 0) {
 		return false;
 	}
