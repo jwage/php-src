@@ -142,6 +142,12 @@ PHP_FUNCTION(stream_socket_client)
 	php_stream_error_operation_begin();
 	context = php_stream_context_from_zval(zcontext, flags & PHP_FILE_NO_DEFAULT_CONTEXT);
 
+	/* requests that run side by side must not share a connection: one would
+	 * read the answer meant for the other, or write into its conversation */
+	if ((flags & PHP_STREAM_CLIENT_PERSISTENT) && php_io_wait_can_yield()) {
+		flags &= ~PHP_STREAM_CLIENT_PERSISTENT;
+	}
+
 	if (flags & PHP_STREAM_CLIENT_PERSISTENT) {
 		zend_string *escaped = php_stream_escape_persistent_key(ZSTR_VAL(host), ZSTR_LEN(host));
 		spprintf(&hashkey, 0, "stream_socket_client__%s", ZSTR_VAL(escaped));

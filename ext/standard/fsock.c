@@ -75,6 +75,12 @@ static void php_fsockopen_stream(INTERNAL_FUNCTION_PARAMETERS, int persistent)
 		timeout = (double)PG(default_socket_timeout);
 	}
 
+	/* requests that run side by side must not share a connection: one would
+	 * read the answer meant for the other, or write into its conversation */
+	if (persistent && php_io_wait_can_yield()) {
+		persistent = 0;
+	}
+
 	if (persistent) {
 		zend_string *escaped = php_stream_escape_persistent_key(host, host_len);
 		spprintf(&hashkey, 0, "pfsockopen__%pS:"  ZEND_LONG_FMT, escaped, port);
