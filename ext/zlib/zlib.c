@@ -1412,6 +1412,12 @@ static void php_zlib_request_reset(bool startup)
 {
 	zend_module_entry *module = &php_zlib_module_entry;
 
+	/* the request that just ended is still bound: its Accept-Encoding must not
+	 * start a compression handler that appends to its response */
+	if (startup && php_request_reset_others_in_flight) {
+		return;
+	}
+
 	if (startup) {
 		module->request_startup_func(module->type, module->module_number);
 	} else if (module->request_shutdown_func) {
