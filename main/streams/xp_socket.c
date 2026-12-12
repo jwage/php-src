@@ -77,7 +77,9 @@ static ssize_t php_sockop_write(php_stream *stream, const char *buf, size_t coun
 		ptimeout = &sock->timeout;
 
 retry:
-	didwrite = send(sock->socket, buf, XP_SOCK_BUF_SIZE(count), (sock->is_blocked && ptimeout) ? MSG_DONTWAIT : 0);
+	/* no timeout and a handler: do not block the process in send(), wait below for room */
+	didwrite = send(sock->socket, buf, XP_SOCK_BUF_SIZE(count),
+			(sock->is_blocked && (ptimeout || php_io_wait_can_yield())) ? MSG_DONTWAIT : 0);
 
 	if (didwrite <= 0) {
 		char *estr;
@@ -278,11 +280,55 @@ static int php_sockop_stat(php_stream *stream, php_stream_statbuf *ssb)
 #endif
 }
 
+#ifndef PHP_WIN32
+/* sendto()/send() on a blocking socket while requests are interleaved: the
+ * same result as a blocking call (all of the data is sent), but the process is
+ * not blocked while the peer makes room. */
+static int sock_sendto_yielding(php_netstream_data_t *sock, const char *buf, size_t buflen, int flags,
+		struct sockaddr *addr, socklen_t addrlen
+		)
+{
+	size_t sent = 0;
+
+	do {
+		ssize_t ret = addr
+			? sendto(sock->socket, buf + sent, buflen - sent, flags | MSG_DONTWAIT, addr, addrlen)
+			: send(sock->socket, buf + sent, buflen - sent, flags | MSG_DONTWAIT);
+
+		if (ret >= 0) {
+			sent += ret;
+			if (ret == 0) {
+				break;
+			}
+			continue;
+		}
+		if (PHP_IS_TRANSIENT_ERROR(errno)) {
+			int n = php_pollfd_for_yielding(sock->socket, POLLOUT, NULL);
+
+			if (n >= 0 || errno == EINTR) {
+				continue;
+			}
+		} else if (errno == EINTR) {
+			continue;
+		}
+		return sent ? (int) sent : -1;
+	} while (sent < buflen);
+
+	return (int) sent;
+}
+
+#endif
+
 static inline int sock_sendto(php_netstream_data_t *sock, const char *buf, size_t buflen, int flags,
 		struct sockaddr *addr, socklen_t addrlen
 		)
 {
 	int ret;
+#ifndef PHP_WIN32
+	if (sock->is_blocked && !(flags & MSG_DONTWAIT) && php_io_wait_can_yield()) {
+		return sock_sendto_yielding(sock, buf, buflen, flags, addr, addrlen);
+	}
+#endif
 	if (addr) {
 		ret = sendto(sock->socket, buf, XP_SOCK_BUF_SIZE(buflen), flags, addr, XP_SOCK_BUF_SIZE(addrlen));
 
@@ -295,19 +341,25 @@ static inline int sock_sendto(php_netstream_data_t *sock, const char *buf, size_
 #endif
 }
 
-static inline int sock_recvfrom(php_netstream_data_t *sock, char *buf, size_t buflen, int flags,
+static inline int sock_recvfrom_raw(php_netstream_data_t *sock, char *buf, size_t buflen, int flags,
 		zend_string **textaddr,
 		struct sockaddr **addr, socklen_t *addrlen
 		)
 {
 	int ret;
 	int want_addr = textaddr || addr;
+#ifndef PHP_WIN32
+	int err;
+#endif
 
 	if (want_addr) {
 		php_sockaddr_storage sa;
 		socklen_t sl = sizeof(sa);
 		ret = recvfrom(sock->socket, buf, XP_SOCK_BUF_SIZE(buflen), flags, (struct sockaddr*)&sa, &sl);
 		ret = (ret == SOCK_CONN_ERR) ? -1 : ret;
+#ifndef PHP_WIN32
+		err = errno;
+#endif
 #ifdef PHP_WIN32
 		/* POSIX discards excess bytes without signalling failure; emulate this on Windows */
 		if (ret == -1 && WSAGetLastError() == WSAEMSGSIZE) {
@@ -326,12 +378,52 @@ static inline int sock_recvfrom(php_netstream_data_t *sock, char *buf, size_t bu
 				*addrlen = 0;
 			}
 		}
+#ifndef PHP_WIN32
+		/* the name lookups above must not change what the caller sees of recvfrom() */
+		errno = err;
+#endif
 	} else {
 		ret = recv(sock->socket, buf, XP_SOCK_BUF_SIZE(buflen), flags);
 		ret = (ret == SOCK_CONN_ERR) ? -1 : ret;
 	}
 
 	return ret;
+}
+
+
+static inline int sock_recvfrom(php_netstream_data_t *sock, char *buf, size_t buflen, int flags,
+		zend_string **textaddr,
+		struct sockaddr **addr, socklen_t *addrlen
+		)
+{
+#ifndef PHP_WIN32
+	if (sock->is_blocked && !(flags & MSG_DONTWAIT) && php_io_wait_can_yield()) {
+		int ret;
+
+		/* the wait lets other requests run, so another one may take the data first: wait again */
+		do {
+			int n = php_pollfd_for_yielding(sock->socket, PHP_POLLREADABLE, NULL);
+
+			if (n < 0 && errno != EINTR) {
+				return -1;
+			}
+			ret = sock_recvfrom_raw(sock, buf, buflen, flags | MSG_DONTWAIT, textaddr, addr, addrlen);
+			if (ret < 0 && (PHP_IS_TRANSIENT_ERROR(errno) || errno == EINTR)) {
+				if (textaddr && *textaddr) {
+					zend_string_release(*textaddr);
+					*textaddr = NULL;
+				}
+				if (addr && *addr) {
+					efree(*addr);
+					*addr = NULL;
+				}
+				continue;
+			}
+			return ret;
+		} while (1);
+	}
+#endif
+	return sock_recvfrom_raw(sock, buf, buflen, flags, textaddr, addr, addrlen);
 }
 
 static int php_sockop_set_option(php_stream *stream, int option, int value, void *ptrparam)

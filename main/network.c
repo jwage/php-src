@@ -978,6 +978,41 @@ PHPAPI php_socket_t php_network_accept_incoming_ex(php_socket_t srvsock,
 	php_sockaddr_storage sa;
 	socklen_t sl;
 
+#ifndef PHP_WIN32
+	if (php_io_wait_can_yield()) {
+		/* Other requests run during the wait and one of them may take the
+		 * connection this one was woken for: look again, without waiting, right
+		 * before accept() so that it cannot block the process. */
+		struct timeval working_timeout, limit_time, time_now, no_wait = {0, 0};
+
+		if (timeout) {
+			memcpy(&working_timeout, timeout, sizeof(working_timeout));
+			php_network_set_limit_time(&limit_time, &working_timeout);
+		}
+
+		while (true) {
+			n = php_pollfd_for_yielding(srvsock, PHP_POLLREADABLE, timeout ? &working_timeout : NULL);
+			if (n > 0 && php_pollfd_for(srvsock, PHP_POLLREADABLE, &no_wait) == 0) {
+				n = 0;
+			} else if (n < 0 && php_socket_errno() != EINTR) {
+				break;
+			}
+			if (n > 0) {
+				break;
+			}
+			if (timeout) {
+				gettimeofday(&time_now, NULL);
+				if (!timercmp(&time_now, &limit_time, <)) {
+					n = 0;
+					break;
+				}
+				sub_times(limit_time, time_now, &working_timeout);
+			} else if (n == 0) {
+				continue;
+			}
+		}
+	} else
+#endif
 	n = php_pollfd_for(srvsock, PHP_POLLREADABLE, timeout);
 
 	if (n == 0) {
