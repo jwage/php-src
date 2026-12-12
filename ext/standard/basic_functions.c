@@ -1168,6 +1168,7 @@ PHP_FUNCTION(sleep)
 	}
 
 #ifndef PHP_WIN32
+	if (php_io_wait_can_yield()) {
 		php_io_sleep_ns((uint64_t) num * 1000000000ULL);
 		RETURN_LONG(0);
 	}
@@ -1193,6 +1194,7 @@ PHP_FUNCTION(usleep)
 
 #ifdef HAVE_USLEEP
 #ifndef PHP_WIN32
+	if (php_io_wait_can_yield()) {
 		php_io_sleep_ns((uint64_t) num * 1000ULL);
 		return;
 	}
@@ -1226,6 +1228,7 @@ PHP_FUNCTION(time_nanosleep)
 	php_req.tv_sec = (time_t) tv_sec;
 	php_req.tv_nsec = (long)tv_nsec;
 #ifndef PHP_WIN32
+	if (php_io_wait_can_yield()) {
 		/* let other requests run for as long as this one sleeps */
 		php_io_sleep_ns((zend_ulong) tv_sec > UINT64_MAX / 1000000000ULL - 1
 			? UINT64_MAX : (uint64_t) tv_sec * 1000000000ULL + (uint64_t) tv_nsec);
@@ -1284,6 +1287,7 @@ PHP_FUNCTION(time_sleep_until)
 	php_req.tv_nsec = (long) (diff_ns % ns_per_sec);
 
 #ifndef PHP_WIN32
+	if (php_io_wait_can_yield()) {
 		php_io_sleep_ns(diff_ns);
 		RETURN_TRUE;
 	}
