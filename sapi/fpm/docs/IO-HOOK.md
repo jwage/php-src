@@ -1,0 +1,82 @@
+# The IO wait hook
+
+PHP waits on IO in many places: reading a socket, a query to the database, a
+`sleep()`. The hook lets whoever runs PHP (a SAPI, an event loop, an embedding
+application) take over those waits. While one request waits, the runtime may
+run another. The code that waits does not change.
+
+shows another, an event loop, with a 100-line extension.
+
+## The contract
+
+```c
+typedef int (*php_io_wait_func)(struct pollfd *fds, unsigned int nfds, int timeout_ms);
+extern PHPAPI php_io_wait_func php_io_wait_handler;   /* NULL by default */
+```
+
+
+| argument / result | meaning |
+|---|---|
+| `fds`, `nfds` | descriptors to wait for and the events wanted (`POLLIN`, `POLLOUT`). `nfds == 0` is a plain sleep. |
+| `timeout_ms` | `< 0` waits without limit, `0` does not wait. |
+| return value | number of descriptors with events (their `revents` set), `0` on timeout, `-1` on error. |
+
+Rules for a handler:
+
+- It is called on the stack of the code that waits, in the request's own
+  context. To let another request run it suspends that context (a fiber, or
+  another stack) and returns when the descriptors are ready or the timeout has
+  passed. Returning early with `0` is allowed; callers loop until their own
+  deadline.
+- It must leave the engine in a state where another request can run, and
+  restore the state of the waiting request before it returns. In FPM this is
+- Outside a context it can suspend (the main program, a thread that is not a
+  request), it should do what `poll()` does.
+- It may be called from any place listed below, many times per request.
+
+Helpers for code that waits:
+
+- `php_io_wait(fd, events, timeout_ms)`: one descriptor; uses the handler, or
+  `poll()` when there is none.
+- `php_pollfd_for_yielding(fd, events, tv)`: the same with a `timeval`.
+  non-blocking client interface when waiting is worth it.
+- `php_offload_run(fn, arg)`: for calls that cannot be polled (name lookups,
+  request is suspended, and directly when no handler is set.
+
+## Where PHP uses it
+
+| Code | Uses |
+|---|---|
+| `sleep`, `usleep`, `time_nanosleep`, `time_sleep_until` | handler with `nfds == 0` |
+| `stream_select` | handler |
+| TCP, UDP, UNIX and TLS stream sockets (read, write, connect, handshake) | `php_pollfd_for_yielding` |
+| pipes and other non-seekable descriptors (`proc_open`, `popen`) | `php_io_wait`; writes via `php_offload_run` |
+| curl (`curl_exec`, `curl_multi_select`) | handler, with libcurl's descriptor set |
+| pgsql, pdo_pgsql | `php_io_wait` around libpq's non-blocking calls |
+| ext/sockets, ext/ftp | `php_io_wait` |
+| FastCGI request reading and response writing | `php_io_wait` |
+
+What does not use it (it blocks the whole process): CPU work, `include` of an
+uncompiled file, ldap, snmp, odbc, oci8, imap, sqlite, memcached and other
+libraries that do their own IO, and `socket_select`. BLOCKING-IO.md has the full
+list and what to do about each.
+
+## Writing a runtime
+
+1. Decide what a "request" is for your runtime: a fiber, a coroutine, another
+   thread's stack.
+   `poll()`; otherwise register the descriptors and timeout with your event
+   loop, suspend the context, and return the events when the loop resumes it.
+   overlapping requests see each other's globals, ini settings and extension
+   state.
+4. Keep applications honest: request data must not live in statics, globals or
+   shared singletons while another request can run.
+
+`reactphp-experiment/` is a complete small example: `reactio.c` is the handler
+(about 100 lines), `scheduler.php` is the part that talks to ReactPHP.
+
+## What the hook does not do
+
+It does not preempt CPU-bound code, and it does not make an application safe
+for overlapping requests. It only turns waiting into a place where another
+request can run.
