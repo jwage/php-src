@@ -7,6 +7,7 @@ public behaviour.
 
 | # | Proposal | What it adds | Needs | Value without the next one |
 |---|---|---|---|---|
+| 1 | **IO wait hook** (core only, no SAPI) | `php_io_wait_handler`, `php_io_wait()`, `php_io_wait_can_yield()`, `php_pollfd_for_yielding()`, `php_offload_run()` (`main/php_network.h`, `main/php_offload.h`, `main/offload.c`); the call sites in streams, sockets, `proc_open`, DNS, `flock`, curl, pgsql, pdo_pgsql, openssl, mysqli, ftp, soap and the other extensions listed in `EXTENSION-STATUS.md` | nothing | A userland event loop or another SAPI (FrankenPHP, a ReactPHP/Swoole style server) can run other work while one request waits. With no handler installed every call behaves as before. |
 
 Docs that go with each part: 1 `IO-HOOK.md`, `BLOCKING-IO.md`, `EXTENSION-STATUS.md`,
 
