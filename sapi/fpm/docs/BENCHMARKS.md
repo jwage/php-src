@@ -19,6 +19,13 @@ resident memory of every PHP process.
   within noise.
 - Letting one process serve several requests while it waits (FPM async,
 
+## The ReactPHP rows with the IO hook
+
+These run the unmodified blocking Symfony controller inside the ReactPHP loop:
+the core IO hook points at the loop and each request is a fiber. See
+[reactphp-experiment](reactphp-experiment/README.md).
+
+## What the ReactPHP (async pg) row required
 
 The same Symfony kernel runs inside a ReactPHP HTTP server, but the controller
 had to be rewritten to wait on a non-blocking Postgres client (a small adapter
