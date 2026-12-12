@@ -270,6 +270,9 @@ namespace {
     /** Waits on a helper thread for the given time, as a blocking system call would. */
     function zend_test_offload_sleep(int $milliseconds): void {}
 
+    /** Installs an IO wait handler that returns early (with 0) after at most $chunk_ms when it is asked to sleep; null removes it. */
+    function zend_test_io_wait_handler(?int $chunk_ms): void {}
+
     function &zend_test_forward_reference(mixed &$value): mixed {}
 
     function zend_test_compile_string(string $source_string, string $filename, int $position): void {}
