@@ -5,6 +5,10 @@ PHP waits on IO in many places: reading a socket, a query to the database, a
 application) take over those waits. While one request waits, the runtime may
 run another. The code that waits does not change.
 
+FPM async worker mode is one runtime that uses it: its handler is
+`php_scheduler_io_wait()` of the neutral scheduler in `main/php_scheduler.c`
+(REQUEST-CONTEXT.md, "The scheduler"), which any SAPI can reuse instead of writing
+its own. `reactphp-experiment/`
 shows another, an event loop, with a 100-line extension.
 
 ## The contract

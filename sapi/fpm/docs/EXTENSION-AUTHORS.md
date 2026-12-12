@@ -3,6 +3,8 @@
 The hook is process wide, and so is the helper pool behind `php_offload_run()`. A
 runtime installs the handler once with `php_io_wait_set_handler()`, before its PHP
 threads start; the handler is called from every PHP thread and must find the
+calling thread's scheduler itself (a thread-local pointer, say; `php_scheduler_io_wait()`
+does), because it gets
 no context argument. The pool (`php_offload_set_max_threads()`) is shared by all
 threads; `flock` and `waitpid` poll through the hook and hold no helper thread.
 A debug ZTS build asserts when a second thread installs a different handler.
