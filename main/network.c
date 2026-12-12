@@ -82,6 +82,7 @@ PHPAPI void php_io_wait_set_handler(php_io_wait_func handler)
 }
 #endif
 
+PHPAPI bool php_io_wait_can_yield(void)
 {
 #ifndef PHP_WIN32
 #else

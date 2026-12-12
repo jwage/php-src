@@ -21,6 +21,7 @@ typedef void (*php_offload_fn)(void *arg);
 
 /* Runs fn(arg) so that it does not hold up other requests.
  *
+ * Where requests are interleaved (php_io_wait_can_yield()), fn runs on a helper
  * thread while the calling request is suspended, and this returns once fn has
  * finished. Anywhere else fn simply runs in the caller.
  *

@@ -339,6 +339,7 @@ PHPAPI void php_offload_run(php_offload_fn fn, void *arg)
 	php_offload_job job = {.fn = fn, .arg = arg};
 	int fds[2];
 
+	if (!php_io_wait_can_yield() || !php_offload_pipe_get(fds)) {
 		fn(arg);
 		return;
 	}
@@ -359,6 +360,7 @@ PHPAPI void php_offload_run_copy(php_offload_fn fn, void *arg, size_t size, php_
 {
 	int fds[2];
 
+	if (!php_io_wait_can_yield() || !php_offload_pipe_get(fds)) {
 		fn(arg);
 		return;
 	}
@@ -405,6 +407,7 @@ static void php_offload_pause(unsigned int *ms)
 
 PHPAPI int php_flock_yielding(int fd, int operation)
 {
+	if (!php_io_wait_can_yield() || (operation & LOCK_NB) || (operation & ~LOCK_NB) == LOCK_UN) {
 		return flock(fd, operation);
 	}
 
@@ -422,6 +425,7 @@ PHPAPI int php_flock_yielding(int fd, int operation)
 
 PHPAPI pid_t php_waitpid_yielding(pid_t pid, int *status, int options)
 {
+	if (!php_io_wait_can_yield() || (options & WNOHANG)) {
 		return waitpid(pid, status, options);
 	}
 

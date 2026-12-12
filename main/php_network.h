@@ -607,6 +607,7 @@ static inline bool php_errno_is_would_block(int err)
 }
 #endif
 
+PHPAPI bool php_io_wait_can_yield(void);
 
 /* php_pollfd_for(), for waits during which a request may be set aside */
 static inline int php_pollfd_for_yielding(php_socket_t fd, int events, struct timeval *timeouttv)

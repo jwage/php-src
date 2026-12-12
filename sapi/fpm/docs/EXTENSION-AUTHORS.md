@@ -12,6 +12,7 @@ A call that waits for the network or a file should let other requests run.
 - PHP streams already do. Use them when you can.
 - For your own sockets or a client library with a non-blocking interface, wait on
   the descriptor with `php_io_wait(fd, events, timeout_ms)` instead of `poll()`.
+  Without a worker it is a plain poll. `php_io_wait_can_yield()` tells you whether
   it can run something else, so that you can choose the non-blocking interface only
   then. `ext/pgsql/php_pgsql_async.h` and `ext/sockets/sockets.c` show both.
 - For a call that cannot be made non-blocking (a name lookup, a library function),

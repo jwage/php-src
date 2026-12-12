@@ -21,6 +21,7 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     request starts or during an active request. Initialize it with a designated
     initializer such as `.child_init_func = callback` after
     STANDARD_MODULE_PROPERTIES_EX.
+  . Added php_io_wait_handler, php_io_wait(), php_io_wait_can_yield() and
     php_pollfd_for_yielding() (main/php_network.h): a SAPI can install a handler
     that runs other requests while one waits for a file descriptor. Waits in
     ext/standard, openssl, curl, pgsql, sockets and others go through it.
