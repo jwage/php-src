@@ -19,6 +19,25 @@ resident memory of every PHP process.
   within noise.
 - Letting one process serve several requests while it waits (FPM async,
 
+## Sweep: how the gain depends on the wait
+
+Same page, same machine, with the database wait changed (`pg_sleep`). Classic
+FPM uses persistent database connections here (the table above opens one per
+request, which is why its 20 ms row is lower than this one). Requests per second.
+
+| wait | classic 14 | classic 48 | FPM worker 14 | FPM async 14 x 16 | async / worker | async / classic 48 |
+|---:|---:|---:|---:|---:|---:|---:|
+
+
+- Worker and async use the same 14 processes, so "async / worker" isolates what
+  is much longer than the CPU time of a request. The ceiling is about
+  (cpu + wait) / cpu; at 100 ms it is cut short by the 128 connections of the
+  load generator.
+- Part of the gap to classic at 0 ms is worker mode (no per-request framework
+  boot), not async.
+- Against 48 classic children (more than 3x the processes and about twice the
+  memory) async keeps a 2.7x to 3.7x lead.
+
 ## The ReactPHP rows with the IO hook
 
 These run the unmodified blocking Symfony controller inside the ReactPHP loop:
