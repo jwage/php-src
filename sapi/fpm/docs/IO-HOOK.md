@@ -63,6 +63,7 @@ Helpers for code that waits:
 | ext/sockets, ext/ftp | `php_io_wait` |
 | FastCGI request reading and response writing | `php_io_wait` |
 | name lookups, `pclose`, pipe writes | `php_offload_run` / `php_offload_run_copy` |
+| `flock`, `proc_close`, `exec` waits | `php_flock_yielding`, `php_waitpid_yielding` (poll with a pause) |
 
 What does not use it (it blocks the whole process): CPU work, `include` of an
 uncompiled file, ldap, snmp, odbc, oci8, imap, sqlite, memcached and other

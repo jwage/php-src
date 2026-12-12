@@ -33,6 +33,7 @@ PHPAPI void php_offload_set_max_threads(unsigned int max)
 {
 }
 
+PHPAPI int php_flock_yielding(int fd, int operation)
 {
 	return flock(fd, operation);
 }
@@ -402,6 +403,7 @@ static void php_offload_pause(unsigned int *ms)
 	}
 }
 
+PHPAPI int php_flock_yielding(int fd, int operation)
 {
 		return flock(fd, operation);
 	}
@@ -418,6 +420,7 @@ static void php_offload_pause(unsigned int *ms)
 	}
 }
 
+PHPAPI pid_t php_waitpid_yielding(pid_t pid, int *status, int options)
 {
 		return waitpid(pid, status, options);
 	}

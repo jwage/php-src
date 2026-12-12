@@ -27,6 +27,11 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     Without a handler they poll() as before. The handler is process wide; with
     ZTS it must be able to tell which thread's request is waiting.
   . Added php_offload_run() (main/php_offload.h): runs a blocking call on a
+    helper thread while other requests run, used for DNS lookups and pipe
+    writes when requests are interleaved. A call that is not interleaved runs
+    inline. php_flock_yielding() and php_waitpid_yielding() are flock() and
+    waitpid() that poll with a pause through the IO wait handler and use no
+    helper thread.
     IO wait handler is process wide and is installed once.
   . Function pointer signature for interface_gets_implemented has been made
     void. Implementations are expected to use zend_error_noreturn upon failure.

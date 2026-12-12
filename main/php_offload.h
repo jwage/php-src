@@ -44,11 +44,13 @@ PHPAPI void php_offload_run_copy(php_offload_fn fn, void *arg, size_t size, php_
  * without blocking and, while the lock is taken, pauses through the IO wait
  * hook and tries again. It holds no helper thread. Same result and errno as
  * flock(). */
+PHPAPI int php_flock_yielding(int fd, int operation);
 
 #ifndef PHP_WIN32
 # include <sys/types.h>
 /* waitpid() that lets other requests run while it waits for the child (polls
  * with WNOHANG and pauses through the IO wait hook, no helper thread). */
+PHPAPI pid_t php_waitpid_yielding(pid_t pid, int *status, int options);
 #endif
 
 /* The most helper threads that may be started (default 4). Threads are started

@@ -17,6 +17,7 @@ A call that waits for the network or a file should let other requests run.
 - For a call that cannot be made non-blocking (a name lookup, a library function),
   `php_offload_run(fn, arg)` runs it on a helper thread. A call that can wait for
   a long time (another request or a process decides when it ends) must not use up
+  the small pool: poll it with a pause (see `php_flock_yielding()`) or use
   `php_offload_run_copy()`. `fn`
   must use plain C only: no Zend allocator, no PHP errors, no globals. Copy what
   it needs into `arg` first.
