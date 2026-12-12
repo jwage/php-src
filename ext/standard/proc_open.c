@@ -247,6 +247,49 @@ static void _php_free_envp(php_process_env env)
 }
 /* }}} */
 
+#ifdef PHP_EXEC_SPAWN
+/* Starts "/bin/sh -c cmd" like popen() does, and returns the process id as well,
+ * so that waiting for it can poll through the IO wait handler (a pclose() cannot,
+ * it holds a helper thread for as long as the process lives).
+ * child_reads: the pipe is the stdin of the command (the fd is written to),
+ * otherwise its stdout (the fd is read from). Returns 0, or -1 with errno set. */
+int php_spawn_shell_pipe(const char *cmd, bool child_reads, pid_t *pid, int *parent_fd)
+{
+	int fds[2], r;
+	posix_spawn_file_actions_t factions;
+
+	if (pipe(fds) != 0) {
+		return -1;
+	}
+	for (int i = 0; i < 2; i++) {
+		fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+	}
+	int parent_end = child_reads ? fds[1] : fds[0];
+	int child_end = child_reads ? fds[0] : fds[1];
+
+	posix_spawn_file_actions_init(&factions);
+	r = posix_spawn_file_actions_adddup2(&factions, child_end, child_reads ? STDIN_FILENO : STDOUT_FILENO);
+#ifdef ZEND_ENABLE_VIRTUAL_CWD
+	if (r == 0) {
+		r = POSIX_SPAWN_FILE_ACTIONS_ADDCHDIR(&factions, CWDG(cwd).cwd_length ? CWDG(cwd).cwd : "/");
+	}
+#endif
+	if (r == 0) {
+		r = posix_spawn(pid, "/bin/sh", &factions, NULL,
+			(char * const[]) {"sh", "-c", (char *) cmd, NULL}, environ);
+	}
+	posix_spawn_file_actions_destroy(&factions);
+	close(child_end);
+	if (r != 0) {
+		close(parent_end);
+		errno = r;
+		return -1;
+	}
+	*parent_fd = parent_end;
+	return 0;
+}
+#endif
+
 #ifdef HAVE_SYS_WAIT_H
 static pid_t waitpid_cached(php_process_handle *proc, int *wait_status, int options)
 {

@@ -22,4 +22,10 @@ PHPAPI zend_string *php_escape_shell_cmd(const zend_string *unescaped_cmd);
 PHPAPI zend_string *php_escape_shell_arg(const zend_string *unescaped_arg);
 PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value);
 
+#if !defined(PHP_WIN32) && (defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCHDIR_NP) || defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCHDIR))
+# define PHP_EXEC_SPAWN 1
+/* popen() with the process id, see proc_open.c */
+int php_spawn_shell_pipe(const char *cmd, bool child_reads, pid_t *pid, int *parent_fd);
+#endif
+
 #endif /* EXEC_H */

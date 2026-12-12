@@ -22,6 +22,9 @@
 #include "ext/standard/basic_functions.h"
 #include "ext/date/php_date.h"
 #include "zend_smart_str.h"
+#include "php_offload.h"
+#include "php_network.h"
+#include <fcntl.h>
 
 #ifdef HAVE_SYS_WAIT_H
 #include <sys/wait.h>
@@ -431,6 +434,110 @@ static int php_mail_detect_multiple_crlf(const char *hdr) {
 }
 
 
+#ifdef PHP_EXEC_SPAWN
+/* With an IO wait handler (requests that run side by side) the message goes to
+ * sendmail through a pipe that is written when it is ready, and the exit of
+ * sendmail is waited for by polling: other requests run meanwhile, and no helper
+ * thread is held for as long as sendmail takes. Returns 0 with the wait status,
+ * -1 when sendmail could not be started. */
+static int php_mail_deliver_yielding(const char *cmd, const char *data, size_t len, int *wstatus)
+{
+	pid_t pid;
+	int fd;
+
+	if (php_spawn_shell_pipe(cmd, true, &pid, &fd) != 0) {
+		return -1;
+	}
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = write(fd, data + off, len - off);
+
+		if (n > 0) {
+			off += (size_t) n;
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else if (n < 0 && php_errno_is_would_block(errno)) {
+			php_io_wait(fd, POLLOUT, -1);
+		} else {
+			break; /* sendmail stopped reading: its exit status tells */
+		}
+	}
+	close(fd);
+
+	if (php_waitpid_yielding(pid, wstatus, 0) < 0) {
+		*wstatus = -1;
+	}
+	return 0;
+}
+
+/* the result of mail() for the wait status of sendmail (as pclose() returns it) */
+static bool php_mail_wait_status_ok(int wstatus)
+{
+	int ret;
+
+	if (wstatus == -1) {
+		php_error_docref(NULL, E_WARNING, "Sendmail pclose failed %d (%s)", errno, strerror(errno));
+		return false;
+	} else if (WIFSIGNALED(wstatus)) {
+		php_error_docref(NULL, E_WARNING, "Sendmail killed by signal %d (%s)", WTERMSIG(wstatus), strsignal(WTERMSIG(wstatus)));
+		return false;
+	} else if (WIFEXITED(wstatus)) {
+		ret = WEXITSTATUS(wstatus);
+	} else {
+		php_error_docref(NULL, E_WARNING, "Sendmail did not exit");
+		return false;
+	}
+
+#if defined(EX_TEMPFAIL)
+	if ((ret != EX_OK)&&(ret != EX_TEMPFAIL))
+#elif defined(EX_OK)
+	if (ret != EX_OK)
+#else
+	if (ret != 0)
+#endif
+	{
+		php_error_docref(NULL, E_WARNING, "Sendmail exited with non-zero exit code %d", ret);
+		return false;
+	}
+	return true;
+}
+
+/* what php_mail() writes to sendmail */
+static void php_mail_build_message(smart_str *out, const char *to, const char *subject, const char *message,
+	const char *hdr, const char *line_sep, const zend_string *cr_lf_mode)
+{
+	smart_str_appends(out, "To: ");
+	smart_str_appends(out, to);
+	smart_str_appends(out, line_sep);
+	smart_str_appends(out, "Subject: ");
+	smart_str_appends(out, subject);
+	smart_str_appends(out, line_sep);
+	if (hdr != NULL) {
+		smart_str_appends(out, hdr);
+		smart_str_appends(out, line_sep);
+	}
+	smart_str_appends(out, line_sep);
+
+	if (cr_lf_mode && zend_string_equals_literal(cr_lf_mode, "lf")) {
+		size_t msg_len = strlen(message);
+
+		for (size_t i = 0; i < msg_len; ++i) {
+			if (i < msg_len - 1 && message[i] == '\r' && message[i + 1] == '\n') {
+				smart_str_appendc(out, '\n');
+				++i; /* skip LF part */
+			} else {
+				smart_str_appendc(out, message[i]);
+			}
+		}
+	} else {
+		smart_str_appends(out, message);
+	}
+	smart_str_appends(out, line_sep);
+}
+#endif
+
 /* {{{ php_mail */
 PHPAPI bool php_mail(const char *to, const char *subject, const char *message, const char *headers, const zend_string *extra_cmd)
 {
@@ -561,6 +668,35 @@ PHPAPI bool php_mail(const char *to, const char *subject, const char *message, c
 	sig_handler = (void *)signal(SIGCHLD, SIG_DFL);
 	if (sig_handler == SIG_ERR) {
 		sig_handler = NULL;
+	}
+#endif
+
+#ifdef PHP_EXEC_SPAWN
+	if (php_io_wait_can_yield()) {
+		smart_str payload = {0};
+		int wstatus = -1;
+		bool delivered = false;
+
+		php_mail_build_message(&payload, to, subject, message, hdr, line_sep, cr_lf_mode);
+		smart_str_0(&payload);
+		errno = 0;
+		if (php_mail_deliver_yielding(sendmail_cmd, payload.s ? ZSTR_VAL(payload.s) : "", payload.s ? ZSTR_LEN(payload.s) : 0, &wstatus) == 0) {
+			delivered = true;
+		}
+		smart_str_free(&payload);
+		if (extra_cmd != NULL) {
+			efree(sendmail_cmd);
+		}
+#if PHP_SIGCHILD
+		if (sig_handler) {
+			signal(SIGCHLD, sig_handler);
+		}
+#endif
+		if (!delivered) {
+			php_error_docref(NULL, E_WARNING, "Could not execute mail delivery program '%s'", sendmail_path);
+			MAIL_RET(false);
+		}
+		MAIL_RET(php_mail_wait_status_ok(wstatus));
 	}
 #endif
 

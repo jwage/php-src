@@ -20,6 +20,7 @@
 #include "ext/standard/file.h"
 #include "basic_functions.h"
 #include "exec.h"
+#include "php_offload.h"
 #include "SAPI.h"
 
 #ifdef HAVE_SYS_WAIT_H
@@ -100,6 +101,56 @@ static size_t handle_line(int type, zval *array, char *buf, size_t bufl) {
 	return bufl;
 }
 
+#ifdef PHP_EXEC_SPAWN
+/* With an IO wait handler (requests that run side by side) a command is started
+ * so that its process id is known: waiting for it to exit then polls through the
+ * handler, as proc_close() does. pclose() cannot be polled, it holds one of the
+ * few helper threads for as long as the command lives. Returns NULL when the
+ * command is not one to start this way (*handled is false: the caller uses
+ * popen()), or could not be started (*handled is true). */
+static php_stream *php_exec_open_yielding(const char *cmd, pid_t *pid, bool *handled)
+{
+	int fd;
+
+	*pid = 0;
+	*handled = php_io_wait_can_yield();
+	if (!*handled) {
+		return NULL;
+	}
+	if (php_spawn_shell_pipe(cmd, false, pid, &fd) != 0) {
+		*pid = 0;
+		return NULL;
+	}
+	php_stream *stream = php_stream_fopen_from_fd(fd, "rb", NULL);
+	if (!stream) {
+		int status;
+
+		close(fd);
+		php_waitpid_yielding(*pid, &status, 0);
+		*pid = 0;
+	}
+	return stream;
+}
+
+/* closes the stream and, for a command started by php_exec_open_yielding(), waits for it */
+static int php_exec_close(php_stream *stream, pid_t pid)
+{
+	int ret = php_stream_close(stream);
+
+	if (pid) {
+		int status;
+
+		if (php_waitpid_yielding(pid, &status, 0) < 0) {
+			return -1;
+		}
+		ret = WIFEXITED(status) ? WEXITSTATUS(status) : status;
+	}
+	return ret;
+}
+#else
+# define php_exec_close(stream, pid) php_stream_close(stream)
+#endif
+
 /* {{{ php_exec
  * If type==0, only last line of output is returned (exec)
  * If type==1, all lines will be printed and last lined returned (system)
@@ -112,6 +163,9 @@ PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value)
 	FILE *fp;
 	char *buf;
 	int pclose_return;
+#ifdef PHP_EXEC_SPAWN
+	pid_t child = 0;
+#endif
 	char *b, *d=NULL;
 	php_stream *stream;
 	size_t buflen, bufl = 0;
@@ -119,6 +173,12 @@ PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value)
 	void (*sig_handler)(int) = signal(SIGCHLD, SIG_DFL);
 #endif
 
+#ifdef PHP_EXEC_SPAWN
+	bool handled;
+
+	stream = php_exec_open_yielding(cmd, &child, &handled);
+	if (!handled) {
+#endif
 #ifdef PHP_WIN32
 	fp = VCWD_POPEN(cmd, "rb");
 #else
@@ -130,6 +190,12 @@ PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value)
 	}
 
 	stream = php_stream_fopen_from_pipe(fp, "rb");
+#ifdef PHP_EXEC_SPAWN
+	} else if (!stream) {
+		php_error_docref(NULL, E_WARNING, "Unable to fork [%s]", cmd);
+		goto err;
+	}
+#endif
 
 	buf = (char *) emalloc(EXEC_INPUT_BUF);
 	buflen = EXEC_INPUT_BUF;
@@ -176,7 +242,7 @@ PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value)
 		}
 	}
 
-	pclose_return = php_stream_close(stream);
+	pclose_return = php_exec_close(stream, child);
 	efree(buf);
 
 done:
@@ -501,6 +567,9 @@ PHP_FUNCTION(shell_exec)
 	size_t command_len;
 	zend_string *ret;
 	php_stream *stream;
+#ifdef PHP_EXEC_SPAWN
+	pid_t child = 0;
+#endif
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_PATH(command, command_len)
@@ -511,6 +580,18 @@ PHP_FUNCTION(shell_exec)
 		RETURN_THROWS();
 	}
 
+#ifdef PHP_EXEC_SPAWN
+	bool handled;
+
+	stream = php_exec_open_yielding(command, &child, &handled);
+	if (handled) {
+		if (!stream) {
+			php_error_docref(NULL, E_WARNING, "Unable to execute '%s'", command);
+			RETURN_FALSE;
+		}
+	} else
+#endif
+	{
 #ifdef PHP_WIN32
 	if ((in=VCWD_POPEN(command, "rt"))==NULL) {
 #else
@@ -521,8 +602,9 @@ PHP_FUNCTION(shell_exec)
 	}
 
 	stream = php_stream_fopen_from_pipe(in, "rb");
+	}
 	ret = php_stream_copy_to_mem(stream, PHP_STREAM_COPY_ALL, 0);
-	php_stream_close(stream);
+	php_exec_close(stream, child);
 
 	if (ret && ZSTR_LEN(ret) > 0) {
 		RETVAL_STR(ret);
