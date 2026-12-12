@@ -23,6 +23,8 @@
 #include "ext/standard/info.h"
 #include "ext/standard/php_var.h"
 #include "php_test.h"
+#include "php_offload.h"
+#include <time.h>
 #include "observer.h"
 #include "fiber.h"
 #include "iterators.h"
@@ -125,6 +127,26 @@ static ZEND_FUNCTION(zend_test_nullable_array_return)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	RETURN_NULL();
+}
+
+static void zend_test_offload_nap(void *arg)
+{
+	long ms = *(long *) arg;
+	struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
+
+	while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
+static ZEND_FUNCTION(zend_test_offload_sleep)
+{
+	zend_long ms;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_LONG(ms)
+	ZEND_PARSE_PARAMETERS_END();
+
+	long value = (long) ms;
+	php_offload_run(zend_test_offload_nap, &value);
 }
 
 static ZEND_FUNCTION(zend_test_void_return)

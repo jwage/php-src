@@ -267,6 +267,9 @@ namespace {
 
     function zend_test_void_return(): void {}
 
+    /** Waits on a helper thread for the given time, as a blocking system call would. */
+    function zend_test_offload_sleep(int $milliseconds): void {}
+
     function &zend_test_forward_reference(mixed &$value): mixed {}
 
     function zend_test_compile_string(string $source_string, string $filename, int $position): void {}

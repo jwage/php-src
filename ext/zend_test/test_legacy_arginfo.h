@@ -20,6 +20,10 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_zend_test_void_return arginfo_zend_trigger_bailout
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_offload_sleep, 0, 0, 1)
+	ZEND_ARG_INFO(0, milliseconds)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_forward_reference, 0, 1, 1)
 	ZEND_ARG_INFO(1, value)
 ZEND_END_ARG_INFO()
@@ -402,6 +406,7 @@ static ZEND_FUNCTION(zend_return_non_interned_string);
 static ZEND_FUNCTION(zend_test_array_return);
 static ZEND_FUNCTION(zend_test_nullable_array_return);
 static ZEND_FUNCTION(zend_test_void_return);
+static ZEND_FUNCTION(zend_test_offload_sleep);
 static ZEND_FUNCTION(zend_test_forward_reference);
 static ZEND_FUNCTION(zend_test_compile_string);
 static ZEND_FUNCTION(zend_test_deprecated);
@@ -549,6 +554,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_FE(zend_test_array_return, arginfo_zend_test_array_return)
 	ZEND_FE(zend_test_nullable_array_return, arginfo_zend_test_nullable_array_return)
 	ZEND_FE(zend_test_void_return, arginfo_zend_test_void_return)
+	ZEND_FE(zend_test_offload_sleep, arginfo_zend_test_offload_sleep)
 	ZEND_FE(zend_test_forward_reference, arginfo_zend_test_forward_reference)
 	ZEND_FE(zend_test_compile_string, arginfo_zend_test_compile_string)
 #if (PHP_VERSION_ID >= 80400)
