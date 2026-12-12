@@ -584,6 +584,17 @@ extern PHPAPI php_io_wait_func php_io_wait_handler;
  *  - the offload helper pool (php_offload_run(), php_offload_set_max_threads())
  *    is process wide as well and shared by all threads. */
 PHPAPI void php_io_wait_set_handler(php_io_wait_func handler);
+
+/* Whether the calling thread can give way while it waits. The handler is process
+ * wide, but only the threads that run requests through the runtime that installed
+ * it can suspend; any other PHP thread (a thread of ext-parallel, a helper an
+ * extension started) gets a plain poll() from the handler. php_io_wait_can_yield()
+ * answers true for such a thread only when this query says so; without a query it
+ * is true for every thread while a handler is installed. Install it once, from any
+ * thread (it is the same function each time); the scheduler of main/php_scheduler.c
+ * does so itself. It is called often and must be cheap and thread safe. */
+typedef bool (*php_io_wait_can_yield_func)(void);
+PHPAPI void php_io_wait_set_can_yield_query(php_io_wait_can_yield_func query);
 #endif
 
 /* Waits for fd, like php_pollfd_for_ms(), but a SAPI running several requests
@@ -607,6 +618,10 @@ static inline bool php_errno_is_would_block(int err)
 }
 #endif
 
+/* True when php_io_wait() can let other requests run in the calling thread, so
+ * that it pays to use a library's non-blocking interface. Per thread: false in a
+ * PHP thread that has no scheduler of its own (see
+ * php_io_wait_set_can_yield_query()), although the handler is process wide. */
 PHPAPI bool php_io_wait_can_yield(void);
 
 /* php_pollfd_for(), for waits during which a request may be set aside */

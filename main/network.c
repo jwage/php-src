@@ -65,8 +65,18 @@ static pthread_t php_io_wait_installer;
 static bool php_io_wait_installed = false;
 #endif
 
+/* The per-thread answer of php_io_wait_can_yield(), see php_network.h. Set once,
+ * from any thread, so it is read and written atomically. */
+static php_io_wait_can_yield_func php_io_wait_can_yield_query = NULL;
+
+PHPAPI void php_io_wait_set_can_yield_query(php_io_wait_can_yield_func query)
+{
+	__atomic_store_n(&php_io_wait_can_yield_query, query, __ATOMIC_RELEASE);
+}
+
 PHPAPI void php_io_wait_set_handler(php_io_wait_func handler)
 {
+
 #if ZEND_DEBUG && defined(ZTS)
 	/* process wide: a second thread that installs another handler is a bug in the embedder */
 	if (handler && php_io_wait_handler && php_io_wait_handler != handler && php_io_wait_installed) {
@@ -85,6 +95,12 @@ PHPAPI void php_io_wait_set_handler(php_io_wait_func handler)
 PHPAPI bool php_io_wait_can_yield(void)
 {
 #ifndef PHP_WIN32
+	if (!php_io_wait_handler) {
+		return false;
+	}
+	php_io_wait_can_yield_func query = __atomic_load_n(&php_io_wait_can_yield_query, __ATOMIC_ACQUIRE);
+
+	return query == NULL || query();
 #else
 	return false;
 #endif

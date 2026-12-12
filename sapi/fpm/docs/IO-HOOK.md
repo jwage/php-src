@@ -46,6 +46,8 @@ Helpers for code that waits:
 - `php_io_wait(fd, events, timeout_ms)`: one descriptor; uses the handler, or
   `poll()` when there is none.
 - `php_pollfd_for_yielding(fd, events, tv)`: the same with a `timeval`.
+- `php_io_wait_can_yield()`: true when a handler is set and the calling thread can
+  give way (see "Threads that are not request threads"). Code uses it to choose a
   non-blocking client interface when waiting is worth it.
 - `php_offload_run(fn, arg)`: for calls that cannot be polled (name lookups,
   `pclose`, writes to a pipe). `php_offload_run_copy()` is the same for a call
@@ -105,6 +107,36 @@ The embedder contract, for ZTS builds with several PHP threads:
   process wide too, shared by all threads. Set its size once, before the PHP
   threads start. `flock` and `waitpid` poll through the hook and hold no helper
   thread.
+
+## Threads that are not request threads
+
+The handler is one pointer for the process, so it is also called by PHP threads
+that the runtime knows nothing about: the threads of an extension that runs PHP
+code in a thread of its own (ext-parallel is the common one, see BLOCKING-IO.md),
+or any helper that calls `sleep()`, curl or a socket function from its own
+engine. Such a thread has no scheduler and no request to suspend. The rules:
+
+- The handler must behave as `poll()` for a thread it has no context for. The
+  scheduler's `php_scheduler_io_wait()` does: its state is thread local, a thread
+  without a scheduler has none.
+- `php_io_wait_can_yield()` is per thread. It asks an optional query, installed
+  once with `php_io_wait_set_can_yield_query()` (any thread may install it, it is
+  the same function each time); without a query it is true for every thread while a
+  handler is installed, as it was. The scheduler installs a query that is true for
+  the threads that have a scheduler (`php_scheduler_init()` was called in them).
+  An embedder with its own handler that cannot tell a request thread from a foreign
+  one has to install a query of its own, otherwise a foreign thread is offered a
+  helper thread of the pool (`php_offload_run()` would suspend a caller that cannot
+  be suspended, and runs the call on the pool instead of the caller) and a library
+  is put into non-blocking mode for nothing.
+- Code that calls the handler directly (`sleep`, `stream_select`, curl) does not need
+  the query; code that decides between a blocking and a yielding strategy, or that
+  uses `php_offload_run()`, `php_flock_yielding()` or `php_waitpid_yielding()`,
+  goes through `php_io_wait_can_yield()` and gets the plain blocking call in a
+  foreign thread.
+- Installing the same handler again is not a write. A runtime that installs the
+  handler itself while its loop runs must not take it away again under ZTS: another
+  thread may be about to call it (the scheduler leaves it installed under ZTS).
 
 ## What the hook does not do
 
