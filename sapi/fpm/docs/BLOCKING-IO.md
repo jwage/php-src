@@ -1,0 +1,26 @@
+# What yields and what blocks (async worker mode)
+
+In async mode a request gives way to the others when it waits. A wait that
+does not go through the scheduler blocks the whole child until it ends.
+
+Mechanisms:
+
+- **poll**: the wait is on a file descriptor, the scheduler polls it with the others.
+- **thread**: the call runs on a helper thread (`php_offload_run()`, at most 4
+  threads, started on first use inside the child) while the request is suspended.
+- **blocks**: nothing hooks it; every request of the child waits.
+
+| Call | How | Notes |
+|---|---|---|
+| Reading the request, writing the response (FastCGI) | poll | Header read, body read and response writes all yield; a client that stops reading or sending holds only its own request. |
+| TCP/TLS/UDP/UNIX sockets through streams: `fsockopen`, `stream_socket_client`, `file_get_contents('http://...')`, `fread` on sockets, SOAP, mysqli/mysqlnd, redis clients that use streams | poll | Connect, TLS handshake, read, write. |
+| `curl_exec`, `curl_multi_exec` + `curl_multi_select` | poll | Waits through `curl_multi_waitfds()` (libcurl 8.8+) or `fdset`. |
+| `stream_select` | poll | |
+| Pipes, terminals, devices (`proc_open`, `popen`, `php://stdin`) | poll / thread | Reads wait with poll; writes run on a helper thread. |
+| `include` / `require` of a file not yet compiled | blocks | opcache avoids it after the first request. |
+| ldap, snmp, odbc, oci8, imap, sqlite/pdo_sqlite on a slow disk, memcached, PECL clients that use their own sockets | blocks | The library does its own IO. Run these in a pool without `worker.concurrency`. |
+| CPU-bound PHP (regex, json, sorting, image processing, crypto) | blocks | PHP does not preempt. |
+
+If you are not sure whether a call in your application yields, run it in two
+overlapping requests and compare the time: the total should be close to one
+request, not two.
