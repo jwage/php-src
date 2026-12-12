@@ -16,6 +16,7 @@
 
 /* {{{ includes */
 #include "php.h"
+#include "php_offload.h"
 #include "php_network.h"
 
 #ifdef HAVE_SYS_SOCKET_H
@@ -361,6 +362,28 @@ static void _php_dns_free_res(struct __res_state *res) { /* {{{ */
 #define php_dns_free_res(__res__)
 #endif
 
+#if defined(HAVE_RES_NSEARCH) && !defined(HAVE_DNS_SEARCH)
+typedef struct {
+	int type;
+	int anslen;
+	int ret;
+} php_dns_search_args;
+
+static void php_dns_search_run(void *arg)
+{
+	php_dns_search_args *args = arg;
+
+}
+
+static int php_dns_search_offloaded(struct __res_state *handle, const char *name, int type, uint8_t *answer, int anslen)
+{
+
+}
+# define PHP_DNS_SEARCH(handle, name, type, answer, anslen) php_dns_search_offloaded(handle, name, type, answer, anslen)
+#else
+# define PHP_DNS_SEARCH(handle, name, type, answer, anslen) php_dns_search(handle, name, C_IN, type, answer, anslen)
+#endif
+
 /* {{{ Check DNS records corresponding to a given Internet host name or IP address */
 PHP_FUNCTION(dns_check_record)
 {
@@ -424,7 +447,7 @@ PHP_FUNCTION(dns_check_record)
 	res_init();
 #endif
 
-	i = php_dns_search(handle, hostname, C_IN, type, answer.qb2, sizeof answer);
+	i = PHP_DNS_SEARCH(handle, hostname, type, answer.qb2, sizeof answer);
 	php_dns_free_handle(handle);
 
 	if (i < 0) {
@@ -964,7 +987,7 @@ PHP_FUNCTION(dns_get_record)
 			res_init();
 #endif
 
-			n = php_dns_search(handle, hostname, C_IN, type_to_fetch, answer.qb2, sizeof answer);
+			n = PHP_DNS_SEARCH(handle, hostname, type_to_fetch, answer.qb2, sizeof answer);
 
 			if (n < 0) {
 				dns_errno = php_dns_errno(handle);
@@ -1105,7 +1128,7 @@ PHP_FUNCTION(dns_get_mx)
 	res_init();
 #endif
 
-	i = php_dns_search(handle, hostname, C_IN, DNS_T_MX, answer.qb2, sizeof(answer));
+	i = PHP_DNS_SEARCH(handle, hostname, DNS_T_MX, answer.qb2, sizeof(answer));
 	if (i < 0) {
 		php_dns_free_handle(handle);
 		RETURN_FALSE;
