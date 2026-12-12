@@ -82,6 +82,9 @@ The same Symfony kernel runs inside a ReactPHP HTTP server, but the controller
 had to be rewritten to wait on a non-blocking Postgres client (a small adapter
 over ext/pgsql driven by the ReactPHP loop) and the request runs in a fiber.
 The FPM async rows run the unmodified blocking controller (PDO) and change
+only the pool configuration. The kernel's shared services are not isolated between overlapping requests, in
+this page reads nothing from the request after it waits, so it is not affected,
+but a real Symfony application is not safe in async mode as it is.
 
 ## Not measured
 

@@ -26,3 +26,6 @@ Results (14 cores, `wrk -c128`):
 Limits: the app must be safe for overlapping requests (the controller here keeps
 a pool of connections, not one shared connection), and only the IO paths wired
 to the hook overlap.
+
+`WhoAmIController.php` shows the limit: it reads `RequestStack` after a wait and,
+with overlapping requests, sees another request (ISOLATION.md, "Frameworks").
