@@ -167,32 +167,51 @@ PHP_FUNCTION(gethostbyaddr)
 }
 /* }}} */
 
+#ifdef HAVE_IPV6
+/* A reverse lookup can take the resolver's whole timeout: it runs where it does
+ * not hold up other requests. It works on a private copy of its arguments, so
+ * that nothing waits for the thread when the request is torn down meanwhile. */
+typedef struct {
+	struct sockaddr_storage addr;
+	socklen_t addr_len;
+	char name[NI_MAXHOST];
+	int ret;
+} php_gni_args;
+
+static void php_gni_run(void *arg)
+{
+	php_gni_args *args = arg;
+
+	args->ret = getnameinfo((struct sockaddr *) &args->addr, args->addr_len,
+		args->name, sizeof(args->name), NULL, 0, NI_NAMEREQD);
+}
+#endif
+
 /* {{{ php_gethostbyaddr */
 static zend_string *php_gethostbyaddr(char *ip)
 {
 #ifdef HAVE_IPV6
-	struct sockaddr_in sa4;
-	struct sockaddr_in6 sa6;
-	char out[NI_MAXHOST];
-	memset(&sa4, 0, sizeof(struct sockaddr_in));
-	memset(&sa6, 0, sizeof(struct sockaddr_in6));
+	php_gni_args args;
+	struct sockaddr_in *sa4 = (struct sockaddr_in *) &args.addr;
+	struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *) &args.addr;
 
-	if (inet_pton(AF_INET6, ip, &sa6.sin6_addr)) {
-		sa6.sin6_family = AF_INET6;
+	memset(&args.addr, 0, sizeof(args.addr));
 
-		if (getnameinfo((struct sockaddr *)&sa6, sizeof(sa6), out, sizeof(out), NULL, 0, NI_NAMEREQD) != 0) {
-			return zend_string_init(ip, strlen(ip), 0);
-		}
-		return zend_string_init(out, strlen(out), 0);
-	} else if (inet_pton(AF_INET, ip, &sa4.sin_addr)) {
-		sa4.sin_family = AF_INET;
-
-		if (getnameinfo((struct sockaddr *)&sa4, sizeof(sa4), out, sizeof(out), NULL, 0, NI_NAMEREQD) != 0) {
-			return zend_string_init(ip, strlen(ip), 0);
-		}
-		return zend_string_init(out, strlen(out), 0);
+	if (inet_pton(AF_INET6, ip, &sa6->sin6_addr)) {
+		sa6->sin6_family = AF_INET6;
+		args.addr_len = sizeof(*sa6);
+	} else if (inet_pton(AF_INET, ip, &sa4->sin_addr)) {
+		sa4->sin_family = AF_INET;
+		args.addr_len = sizeof(*sa4);
+	} else {
+		return NULL; /* not a valid IP */
 	}
-	return NULL; /* not a valid IP */
+
+	php_offload_run_copy(php_gni_run, &args, sizeof(args), NULL);
+	if (args.ret != 0) {
+		return zend_string_init(ip, strlen(ip), 0);
+	}
+	return zend_string_init(args.name, strlen(args.name), 0);
 #else
 	struct in_addr addr;
 	struct hostent *hp;
@@ -363,21 +382,60 @@ static void _php_dns_free_res(struct __res_state *res) { /* {{{ */
 #endif
 
 #if defined(HAVE_RES_NSEARCH) && !defined(HAVE_DNS_SEARCH)
+/* A lookup can take the resolver's whole timeout (5s x retries x name servers):
+ * it runs on a helper thread when requests are interleaved. The thread works on
+ * a private copy of everything, the resolver state and the answer included, so
+ * that nothing waits for it when the request is torn down meanwhile (the thread
+ * then closes the state it owns). res_nsearch() with its own state is thread-safe. */
 typedef struct {
+	struct __res_state state;
+	char name[MAXHOSTNAMELEN];
 	int type;
 	int anslen;
 	int ret;
+	uint8_t answer[sizeof(querybuf)];
 } php_dns_search_args;
 
 static void php_dns_search_run(void *arg)
 {
 	php_dns_search_args *args = arg;
 
+	args->ret = php_dns_search(&args->state, args->name, C_IN, args->type, args->answer, args->anslen);
+}
+
+static void php_dns_search_abandon(void *arg)
+{
+	php_dns_search_args *args = arg;
+
+	php_dns_free_handle(&args->state);
 }
 
 static int php_dns_search_offloaded(struct __res_state *handle, const char *name, int type, uint8_t *answer, int anslen)
 {
+	php_dns_search_args *args;
+	int ret;
 
+	if (!php_io_wait_can_yield()) {
+		return php_dns_search(handle, name, C_IN, type, answer, anslen);
+	}
+	if (strlen(name) >= sizeof(args->name) || anslen > (int) sizeof(args->answer)) {
+		return -1;
+	}
+
+	args = emalloc(sizeof(*args));
+	args->state = *handle;
+	strcpy(args->name, name);
+	args->type = type;
+	args->anslen = anslen;
+	args->ret = -1;
+	php_offload_run_copy(php_dns_search_run, args, sizeof(*args), php_dns_search_abandon);
+	*handle = args->state;
+	ret = args->ret;
+	if (ret > 0) {
+		memcpy(answer, args->answer, MIN(ret, anslen));
+	}
+	efree(args);
+	return ret;
 }
 # define PHP_DNS_SEARCH(handle, name, type, answer, anslen) php_dns_search_offloaded(handle, name, type, answer, anslen)
 #else
