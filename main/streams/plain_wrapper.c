@@ -451,6 +451,12 @@ static ssize_t php_stdio_read_fd(php_stdio_stream_data *data, char *buf, size_t 
 {
 #ifndef PHP_WIN32
 		if (!data->is_seekable) {
+			/* a descriptor set non-blocking is read at once, the caller polls */
+			int flags = fcntl(data->fd, F_GETFL);
+
+			if (flags >= 0 && !(flags & O_NONBLOCK)) {
+				php_io_wait(data->fd, POLLIN, -1);
+			}
 		} else {
 # if defined(__linux__) && defined(RWF_NOWAIT)
 				struct iovec iov = {.iov_base = buf, .iov_len = count};
