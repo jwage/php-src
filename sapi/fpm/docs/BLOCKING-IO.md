@@ -15,6 +15,7 @@ Mechanisms:
 | Reading the request, writing the response (FastCGI) | poll | Header read, body read and response writes all yield; a client that stops reading or sending holds only its own request. |
 | TCP/TLS/UDP/UNIX sockets through streams: `fsockopen`, `stream_socket_client`, `file_get_contents('http://...')`, `fread` on sockets, SOAP, mysqli/mysqlnd, redis clients that use streams | poll | Connect, TLS handshake, read, write. |
 | `curl_exec`, `curl_multi_exec` + `curl_multi_select` | poll | Waits through `curl_multi_waitfds()` (libcurl 8.8+) or `fdset`. |
+| `pg_*`, `PDO_PGSQL` | poll | Queries and connect; persistent connections are not shared between requests of a child in async worker mode. |
 | `stream_select` | poll | |
 | Pipes, terminals, devices (`proc_open`, `popen`, `php://stdin`) | poll / thread | Reads wait with poll; writes run on a helper thread. |
 | `flock`, session file locks | poll | Tries without blocking and pauses (1 to 50 ms) between tries; holds no helper thread, so any number of requests can wait for one lock. |
