@@ -205,6 +205,34 @@ PHPAPI void php_network_freeaddresses(struct sockaddr **sal)
 }
 /* }}} */
 
+#ifdef HAVE_GETADDRINFO
+typedef struct {
+	struct addrinfo *res;
+	int ret;
+} php_gai_args;
+
+static void php_gai_run(void *arg)
+{
+	php_gai_args *args = arg;
+
+}
+
+/* A name lookup can take as long as the resolver's timeouts, so it runs where it
+ * does not hold up other requests. An address that needs no lookup is not worth it. */
+static int php_network_getaddrinfo(const char *host, const struct addrinfo *hints, struct addrinfo **res)
+{
+	struct addrinfo numeric = *hints;
+
+	numeric.ai_flags |= AI_NUMERICHOST;
+	if (getaddrinfo(host, NULL, &numeric, res) == 0) {
+		return 0;
+	}
+
+	*res = args.res;
+	return args.ret;
+}
+#endif
+
 /* {{{ php_network_getaddresses
  * Returns number of addresses, 0 for none/error
  */
@@ -252,7 +280,8 @@ PHPAPI int php_network_getaddresses(const char *host, int socktype, struct socka
 	hints.ai_family = ipv6_borked ? AF_INET : AF_UNSPEC;
 # endif
 
-	if ((n = getaddrinfo(host, NULL, &hints, &res))) {
+	n = php_network_getaddrinfo(host, &hints, &res);
+	if (n) {
 # if defined(PHP_WIN32)
 		char *gai_error = php_win32_error_to_msg(n);
 # elif defined(HAVE_GAI_STRERROR)
@@ -1605,6 +1634,18 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 	return hostbuf;
 }
 #endif
+#endif
+
+#if defined(HAVE_GETHOSTBYNAME_R)
+typedef struct {
+	struct hostent *ret;
+} php_ghbn_args;
+
+static void php_ghbn_run(void *arg)
+{
+	php_ghbn_args *args = arg;
+
+}
 #endif
 
 PHPAPI struct hostent*	php_network_gethostbyname(const char *name) {
