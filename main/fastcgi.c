@@ -911,6 +911,12 @@ void fcgi_destroy_request(fcgi_request *req) {
 	free(req);
 }
 
+/* Several requests are served by this process, see below */
+static int fcgi_concurrent;
+
+/* how long a client may leave its response unread */
+#define FCGI_CONCURRENT_WRITE_TIMEOUT 60000
+
 static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t count)
 {
 	int    ret;
@@ -937,7 +943,28 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 			}
 		}
 #else
-		ret = write(req->fd, ((char*)buf)+n, count-n);
+		if (fcgi_concurrent) {
+			/* never blocks: a client that does not read gives way to the others */
+			ret = send(req->fd, ((char*)buf)+n, count-n, MSG_DONTWAIT | MSG_NOSIGNAL);
+			if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				int events;
+
+				do {
+					errno = 0;
+					events = php_io_wait(req->fd, POLLOUT, FCGI_CONCURRENT_WRITE_TIMEOUT);
+				} while (events < 0 && errno == EINTR);
+				if (events <= 0) {
+					req->keep = 0;
+					return -1;
+				}
+				continue;
+			}
+			if (ret < 0 && errno == ENOTSOCK) {
+				ret = write(req->fd, ((char*)buf)+n, count-n);
+			}
+		} else {
+			ret = write(req->fd, ((char*)buf)+n, count-n);
+		}
 #endif
 		if (ret > 0) {
 			n += ret;
@@ -950,7 +977,7 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 
 /* Several requests are served by this process: no wait for a client may block
  * the others for long. */
-static int fcgi_concurrent = 0;
+
 
 #define FCGI_CONCURRENT_READ_TIMEOUT 5000
 /* all of a request's headers: a client sending a byte at a time must not hold the process */
