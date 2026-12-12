@@ -14,6 +14,7 @@
 
 #include <php.h>
 #include <php_network.h>
+#include "php_offload.h"
 #include "php_sockets.h"
 
 #ifdef PHP_WIN32
@@ -24,6 +25,61 @@
 #endif
 
 extern zend_result php_string_to_if_index(const char *val, unsigned *out);
+
+#ifndef PHP_WIN32
+/* A lookup can take as long as the resolver's timeouts: it runs where it does not
+ * hold up other requests, on a private copy of its arguments (so that nothing
+ * waits for the thread when the request is torn down meanwhile). */
+typedef struct {
+	char host[NI_MAXHOST];
+	char service[NI_MAXSERV];
+	bool has_service;
+	struct addrinfo hints;
+	struct addrinfo *res;
+	int ret;
+} php_sock_gai_args;
+
+static void php_sock_gai_run(void *arg)
+{
+	php_sock_gai_args *args = arg;
+
+	args->ret = getaddrinfo(args->host, args->has_service ? args->service : NULL, &args->hints, &args->res);
+}
+
+static void php_sock_gai_abandon(void *arg)
+{
+	php_sock_gai_args *args = arg;
+
+	if (args->ret == 0 && args->res) {
+		freeaddrinfo(args->res);
+	}
+}
+#endif
+
+int php_sock_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+{
+#ifndef PHP_WIN32
+	if (php_io_wait_can_yield()) {
+		php_sock_gai_args args;
+
+		if (strlen(host) >= sizeof(args.host) || (service && strlen(service) >= sizeof(args.service))) {
+			*res = NULL;
+			return EAI_NONAME;
+		}
+		memset(&args, 0, sizeof(args));
+		strcpy(args.host, host);
+		if (service) {
+			strcpy(args.service, service);
+			args.has_service = true;
+		}
+		args.hints = *hints;
+		php_offload_run_copy(php_sock_gai_run, &args, sizeof(args), php_sock_gai_abandon);
+		*res = args.ret == 0 ? args.res : NULL;
+		return args.ret;
+	}
+#endif
+	return getaddrinfo(host, service, hints, res);
+}
 
 #ifdef HAVE_IPV6
 /* Sets addr by hostname, or by ip in string form (AF_INET6) */
@@ -48,7 +104,7 @@ bool php_set_inet6_addr(struct sockaddr_in6 *sin6, zend_string *string, php_sock
 #else
 		hints.ai_flags = AI_ADDRCONFIG;
 #endif
-		getaddrinfo(ZSTR_VAL(string), NULL, &hints, &addrinfo);
+		php_sock_getaddrinfo(ZSTR_VAL(string), NULL, &hints, &addrinfo);
 		if (!addrinfo) {
 #ifdef PHP_WIN32
 			PHP_SOCKET_ERROR(php_sock, "Host lookup failed", WSAGetLastError());

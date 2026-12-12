@@ -38,10 +38,12 @@ extern zend_module_entry sockets_module_entry;
 
 #ifdef PHP_WIN32
 #include <Winsock2.h>
+#include <Ws2tcpip.h>
 #else
 #ifdef HAVE_SYS_SOCKET_H
 #include <sys/socket.h>
 #endif
+#include <netdb.h>
 #endif
 
 #ifndef PHP_WIN32
@@ -92,6 +94,24 @@ struct	sockaddr_un {
 	char	sun_path[108];
 };
 #endif
+
+/* Waiting for a socket without holding up the other requests (see sockets.c) */
+#if defined(MSG_DONTWAIT)
+# define PHP_SOCK_NOWAIT MSG_DONTWAIT
+#else
+# define PHP_SOCK_NOWAIT 0
+#endif
+
+/* true when the call may go on, false when SO_RCVTIMEO / SO_SNDTIMEO expired first */
+bool php_sock_wait(php_socket *sock, int events);
+
+#ifndef PHP_WIN32
+bool php_sock_send_yielding(php_socket *sock, const void *buf, size_t len, int flags,
+	const struct sockaddr *to, socklen_t tolen, ssize_t *result);
+#endif
+
+/* getaddrinfo() that lets other requests run during the lookup */
+int php_sock_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **res);
 
 #define PHP_SOCKET_ERROR(socket, msg, errn) \
 		do { \

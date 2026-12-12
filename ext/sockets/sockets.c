@@ -77,6 +77,7 @@
 #include "sockaddr_conv.h"
 #include "multicast.h"
 #include "sendrecvmsg.h"
+#include "php_offload.h"
 #include "sockets_arginfo.h"
 
 ZEND_DECLARE_MODULE_GLOBALS(sockets)
@@ -286,6 +287,7 @@ static int php_sock_timeout_ms(php_socket *sock, int option)
 }
 #endif
 
+bool php_sock_wait(php_socket *sock, int events)
 {
 #ifndef PHP_WIN32
 	if (sock->blocking && php_io_wait_can_yield()) {
@@ -332,6 +334,62 @@ static int php_sock_connect(php_socket *sock, const struct sockaddr *addr, sockl
 	}
 #endif
 	return connect(sock->bsd_socket, addr, len);
+}
+
+/* send(), sendto() and write() of a blocking socket, but while the buffer of the
+ * socket is full the request gives way to the others: the data goes out in
+ * non-blocking steps with a wait for POLLOUT in between. It does what the blocking
+ * call does: a stream socket takes all the data (or the part sent before an error
+ * or before SO_SNDTIMEO expired), a datagram goes out whole. Returns false, and
+ * sends nothing, when the call is not one to yield in (a non-blocking socket,
+ * no IO wait handler, MSG_DONTWAIT given): the caller makes its own call then. */
+bool php_sock_send_yielding(php_socket *sock, const void *buf, size_t len, int flags,
+	const struct sockaddr *to, socklen_t tolen, ssize_t *result)
+{
+#if defined(MSG_DONTWAIT) && !defined(PHP_WIN32)
+	if (sock->blocking && php_io_wait_can_yield() && !(flags & MSG_DONTWAIT)) {
+		int type = 0;
+		socklen_t type_len = sizeof(type);
+		bool stream = getsockopt(sock->bsd_socket, SOL_SOCKET, SO_TYPE, &type, &type_len) == 0 && type == SOCK_STREAM;
+		size_t sent = 0;
+
+		for (;;) {
+			ssize_t n = to
+				? sendto(sock->bsd_socket, (const char *) buf + sent, len - sent, flags | MSG_DONTWAIT, to, tolen)
+				: send(sock->bsd_socket, (const char *) buf + sent, len - sent, flags | MSG_DONTWAIT);
+
+			if (n >= 0) {
+				sent += (size_t) n;
+				if (!stream || sent >= len || n == 0) {
+					*result = (ssize_t) sent;
+					return true;
+				}
+				continue;
+			}
+			if (!php_errno_is_would_block(errno)) {
+				*result = sent ? (ssize_t) sent : -1;
+				return true;
+			}
+			if (!php_sock_wait(sock, POLLOUT)) {
+				/* SO_SNDTIMEO expired */
+				errno = EAGAIN;
+				*result = sent ? (ssize_t) sent : -1;
+				return true;
+			}
+		}
+	}
+#endif
+	return false;
+}
+
+static ssize_t php_sock_sendto(php_socket *sock, const void *buf, size_t len, int flags, const struct sockaddr *to, socklen_t tolen)
+{
+	ssize_t result;
+
+	if (php_sock_send_yielding(sock, buf, len, flags, to, tolen, &result)) {
+		return result;
+	}
+	return sendto(sock->bsd_socket, buf, len, flags, to, tolen);
 }
 
 static bool php_accept_connect(php_socket *in_sock, php_socket *out_sock, struct sockaddr *la, socklen_t *la_len) /* {{{ */
@@ -690,6 +748,85 @@ static void php_sock_array_from_fd_set(zval *sock_array, fd_set *fds) /* {{{ */
 }
 /* }}} */
 
+#ifndef PHP_WIN32
+/* select() over the same sets, waiting through the IO wait handler so that other
+ * requests can run meanwhile. Returns like select(): the number of ready bits. */
+static int php_sock_select(PHP_SOCKET max_fd, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *tv_p)
+{
+	if (!php_io_wait_can_yield()) {
+		return select(max_fd + 1, rfds, wfds, efds, tv_p);
+	}
+
+	struct pollfd *pfds = safe_emalloc(max_fd + 1, sizeof(*pfds), 0);
+	unsigned int n = 0;
+	int ready = 0, ret;
+
+	for (PHP_SOCKET fd = 0; fd <= max_fd; fd++) {
+		short events = 0;
+
+		if (FD_ISSET(fd, rfds)) {
+			events |= POLLIN;
+		}
+		if (FD_ISSET(fd, wfds)) {
+			events |= POLLOUT;
+		}
+		if (FD_ISSET(fd, efds)) {
+			events |= POLLPRI;
+		}
+		if (events) {
+			pfds[n].fd = fd;
+			pfds[n].events = events;
+			pfds[n].revents = 0;
+			n++;
+		}
+	}
+
+	int timeout_ms = tv_p ? (int) MIN((zend_long) tv_p->tv_sec * 1000 + (tv_p->tv_usec + 999) / 1000, INT_MAX) : -1;
+	ret = php_io_wait_handler(pfds, n, timeout_ms);
+	if (ret < 0) {
+		efree(pfds);
+		return -1;
+	}
+
+	for (unsigned int i = 0; i < n; i++) {
+		int fd = pfds[i].fd;
+		short asked = pfds[i].events, got = pfds[i].revents;
+
+		if (got & POLLNVAL) {
+			efree(pfds);
+			errno = EBADF;
+			return -1;
+		}
+		if (asked & POLLIN) {
+			if (got & (POLLIN | POLLHUP | POLLERR)) {
+				ready++;
+			} else {
+				FD_CLR(fd, rfds);
+			}
+		}
+		if (asked & POLLOUT) {
+			if (got & (POLLOUT | POLLERR)) {
+				ready++;
+			} else {
+				FD_CLR(fd, wfds);
+			}
+		}
+		if (asked & POLLPRI) {
+			if (got & POLLPRI) {
+				ready++;
+			} else {
+				FD_CLR(fd, efds);
+			}
+		}
+	}
+
+	efree(pfds);
+	return ready;
+}
+#else
+# define php_sock_select(max_fd, rfds, wfds, efds, tv_p) select((max_fd) + 1, (rfds), (wfds), (efds), (tv_p))
+#endif
+
 /* {{{ Runs the select() system call on the sets mentioned with a timeout specified by tv_sec and tv_usec */
 PHP_FUNCTION(socket_select)
 {
@@ -766,7 +903,7 @@ PHP_FUNCTION(socket_select)
 		tv_p = &tv;
 	}
 
-	retval = select(max_fd+1, &rfds, &wfds, &efds, tv_p);
+	retval = php_sock_select(max_fd, &rfds, &wfds, &efds, tv_p);
 
 	if (retval == -1) {
 		SOCKETS_G(last_error) = errno;
@@ -1001,7 +1138,15 @@ PHP_FUNCTION(socket_write)
 	}
 
 #ifndef PHP_WIN32
-	retval = write(php_sock->bsd_socket, str, MIN(length, str_len));
+	{
+		ssize_t yielded;
+
+		if (php_sock_send_yielding(php_sock, str, MIN(length, str_len), 0, NULL, 0, &yielded)) {
+			retval = (int) yielded;
+		} else {
+			retval = write(php_sock->bsd_socket, str, MIN(length, str_len));
+		}
+	}
 #else
 	retval = send(php_sock->bsd_socket, str, min(length, str_len), 0);
 #endif
@@ -1589,7 +1734,15 @@ PHP_FUNCTION(socket_send)
 		RETURN_THROWS();
 	}
 
-	retval = send(php_sock->bsd_socket, buf, (buf_len < (size_t)len ? buf_len : (size_t)len), flags);
+	{
+		ssize_t yielded;
+
+		if (php_sock_send_yielding(php_sock, buf, (buf_len < (size_t)len ? buf_len : (size_t)len), (int) flags, NULL, 0, &yielded)) {
+			retval = (int) yielded;
+		} else {
+			retval = send(php_sock->bsd_socket, buf, (buf_len < (size_t)len ? buf_len : (size_t)len), flags);
+		}
+	}
 
 	if (retval == (size_t)-1) {
 		PHP_SOCKET_ERROR(php_sock, "Unable to write to socket", errno);
@@ -1859,7 +2012,7 @@ PHP_FUNCTION(socket_sendto)
 			s_un.sun_family = AF_UNIX;
 			memcpy(s_un.sun_path, ZSTR_VAL(addr), ZSTR_LEN(addr) + 1);
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len,	flags, (struct sockaddr *) &s_un, SUN_LEN(&s_un));
+			retval = php_sock_sendto(php_sock, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &s_un, SUN_LEN(&s_un));
 			break;
 
 		case AF_INET:
@@ -1881,7 +2034,7 @@ PHP_FUNCTION(socket_sendto)
 				RETURN_FALSE;
 			}
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin, sizeof(sin));
+			retval = php_sock_sendto(php_sock, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin, sizeof(sin));
 			break;
 #ifdef HAVE_IPV6
 		case AF_INET6:
@@ -1903,7 +2056,7 @@ PHP_FUNCTION(socket_sendto)
 				RETURN_FALSE;
 			}
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin6, sizeof(sin6));
+			retval = php_sock_sendto(php_sock, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin6, sizeof(sin6));
 			break;
 #endif
 #ifdef AF_PACKET
@@ -1917,7 +2070,7 @@ PHP_FUNCTION(socket_sendto)
 			sll.sll_family = AF_PACKET;
 			sll.sll_ifindex = (int)port;
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *)&sll, sizeof(sll));
+			retval = php_sock_sendto(php_sock, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *)&sll, sizeof(sll));
 			break;
 #endif
 		default:
@@ -3014,7 +3167,7 @@ PHP_FUNCTION(socket_addrinfo_lookup)
 		} ZEND_HASH_FOREACH_END();
 	}
 
-	if ((ret = getaddrinfo(ZSTR_VAL(hostname), service ? ZSTR_VAL(service) : NULL, &hints, &result)) != 0) {
+	if ((ret = php_sock_getaddrinfo(ZSTR_VAL(hostname), service ? ZSTR_VAL(service) : NULL, &hints, &result)) != 0) {
 		if (error_code) {
 			ZEND_TRY_ASSIGN_REF_LONG(error_code, ret);
 		}
