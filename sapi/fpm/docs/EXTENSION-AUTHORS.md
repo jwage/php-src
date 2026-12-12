@@ -7,6 +7,10 @@ A call that waits for the network or a file should let other requests run.
   the descriptor with `php_io_wait(fd, events, timeout_ms)` instead of `poll()`.
   it can run something else, so that you can choose the non-blocking interface only
   then. `ext/pgsql/php_pgsql_async.h` and `ext/sockets/sockets.c` show both.
+- For a call that cannot be made non-blocking (a name lookup, a library function),
+  `php_offload_run(fn, arg)` runs it on a helper thread. A call that can wait for
+  a long time (another request or a process decides when it ends) must not use up
+  `php_offload_run_copy()`. `fn`
   must use plain C only: no Zend allocator, no PHP errors, no globals. Copy what
   it needs into `arg` first.
 

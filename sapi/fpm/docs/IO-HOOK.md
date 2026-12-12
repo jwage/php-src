@@ -41,6 +41,10 @@ Helpers for code that waits:
 - `php_pollfd_for_yielding(fd, events, tv)`: the same with a `timeval`.
   non-blocking client interface when waiting is worth it.
 - `php_offload_run(fn, arg)`: for calls that cannot be polled (name lookups,
+  `pclose`, writes to a pipe). `php_offload_run_copy()` is the same for a call
+  that may wait a long time: it works on a copy of its arguments, so tearing the
+  request down never waits for the thread. `flock` and `waitpid` poll with a
+  pause through the hook and use no thread. Runs `fn` on a helper thread while the
   request is suspended, and directly when no handler is set.
 
 ## Where PHP uses it
@@ -55,6 +59,7 @@ Helpers for code that waits:
 | pgsql, pdo_pgsql | `php_io_wait` around libpq's non-blocking calls |
 | ext/sockets, ext/ftp | `php_io_wait` |
 | FastCGI request reading and response writing | `php_io_wait` |
+| name lookups, `pclose`, pipe writes | `php_offload_run` / `php_offload_run_copy` |
 
 What does not use it (it blocks the whole process): CPU work, `include` of an
 uncompiled file, ldap, snmp, odbc, oci8, imap, sqlite, memcached and other

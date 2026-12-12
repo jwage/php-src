@@ -24,6 +24,11 @@ PHPAPI void php_offload_run(php_offload_fn fn, void *arg)
 	fn(arg);
 }
 
+PHPAPI void php_offload_run_copy(php_offload_fn fn, void *arg, size_t size, php_offload_fn abandon)
+{
+	fn(arg);
+}
+
 PHPAPI void php_offload_set_max_threads(unsigned int max)
 {
 }
@@ -49,6 +54,14 @@ typedef struct _php_offload_job {
 	void *arg;
 	int notify_fd;
 	struct _php_offload_job *next;
+	/* the fields below are guarded by offload_mutex */
+	bool started;
+	bool done;
+	bool abandoned;
+	/* a job that owns a private copy of its argument (php_offload_run_copy()) */
+	bool owned;
+	int pipe_fds[2];
+	php_offload_fn abandon_fn;
 } php_offload_job;
 
 static pthread_mutex_t offload_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -56,6 +69,7 @@ static pthread_cond_t offload_cond = PTHREAD_COND_INITIALIZER;
 static php_offload_job *offload_head = NULL, *offload_tail = NULL;
 static unsigned int offload_threads = 0;
 static unsigned int offload_idle = 0;
+static unsigned int offload_pending = 0; /* queued, not yet taken by a thread */
 static unsigned int offload_max = 4;
 
 /* Every thread that runs requests (ZTS) shares this cache, so it has a lock. */
@@ -83,10 +97,37 @@ static void *php_offload_thread(void *unused)
 		if (!offload_head) {
 			offload_tail = NULL;
 		}
+		offload_pending--;
+		job->started = true;
 		pthread_mutex_unlock(&offload_mutex);
 
 		int fd = job->notify_fd;
 		job->fn(job->arg);
+
+		if (!job->owned) {
+			/* the caller may reuse or free the job as soon as it is told */
+			char done = 1;
+			while (write(fd, &done, 1) < 0 && errno == EINTR) {}
+			pthread_mutex_lock(&offload_mutex);
+			continue;
+		}
+
+		pthread_mutex_lock(&offload_mutex);
+		if (job->abandoned) {
+			/* the request that wanted the result is gone: the job is ours */
+			pthread_mutex_unlock(&offload_mutex);
+			if (job->abandon_fn) {
+				job->abandon_fn(job->arg);
+			}
+			close(job->pipe_fds[0]);
+			close(job->pipe_fds[1]);
+			free(job);
+			pthread_mutex_lock(&offload_mutex);
+			continue;
+		}
+		job->done = true;
+		pthread_mutex_unlock(&offload_mutex);
+		/* the caller may free the job as soon as it is told */
 		char done = 1;
 		while (write(fd, &done, 1) < 0 && errno == EINTR) {}
 		pthread_mutex_lock(&offload_mutex);
@@ -103,6 +144,7 @@ static void php_offload_after_fork_child(void)
 	offload_head = offload_tail = NULL;
 	offload_threads = 0;
 	offload_idle = 0;
+	offload_pending = 0;
 }
 
 /* Called with offload_mutex held. */
@@ -166,13 +208,98 @@ static void php_offload_pipe_put(int fds[2])
 	close(fds[1]);
 }
 
+/* Removes a job that no thread has taken yet. offload_mutex is held. */
+static void php_offload_unqueue(php_offload_job *job)
 {
+	php_offload_job **link = &offload_head, *prev = NULL;
 
+	while (*link && *link != job) {
+		prev = *link;
+		link = &prev->next;
 	}
+	if (*link) {
+		*link = job->next;
+		if (offload_tail == job) {
+			offload_tail = prev;
+		}
+		offload_pending--;
+	}
+}
+
+/* Queues the job and makes sure a thread will take it. Returns false, with the
+ * job not queued, when no thread exists to run it. */
+static bool php_offload_submit(php_offload_job *job)
+{
+	pthread_mutex_lock(&offload_mutex);
+	job->next = NULL;
+	if (offload_tail) {
+		offload_tail->next = job;
+	} else {
+		offload_head = job;
+	}
+	offload_tail = job;
+	offload_pending++;
+	/* a thread that was signalled but has not woken yet still counts as idle:
+	 * start another one whenever the jobs outnumber the idle threads */
+	if (offload_pending <= offload_idle) {
+		pthread_cond_signal(&offload_cond);
+	} else if (offload_threads >= offload_max || !php_offload_start_thread()) {
+		if (offload_threads == 0) {
+			php_offload_unqueue(job);
+			pthread_mutex_unlock(&offload_mutex);
+			return false;
+		}
+		/* all threads are busy: one picks the job up when it is done */
+	}
+	pthread_mutex_unlock(&offload_mutex);
+	return true;
+}
+
+/* Waits for the job's notification. On a bailout (the request is going away)
+ * a job that has not started is withdrawn, and a running one is waited for only
+ * when its arguments live on the caller's stack. An owned job is handed over to
+ * the thread, which cleans it up, so nothing waits on a helper thread. */
+static void php_offload_wait(php_offload_job *job, int *fds)
+{
+	bool finished = false;
+
+	zend_try {
+		while (!finished) {
+			int events = php_io_wait(fds[0], PHP_POLLREADABLE, -1);
+			if (events > 0) {
+				char buf;
+				ssize_t n = read(fds[0], &buf, 1);
+				finished = n == 1;
+			}
+		}
+	} zend_catch {
+		pthread_mutex_lock(&offload_mutex);
+		if (!job->started) {
+			php_offload_unqueue(job);
+			pthread_mutex_unlock(&offload_mutex);
+			php_offload_pipe_put(fds);
+			if (job->owned) {
+				free(job);
+			}
+		} else if (job->owned && !job->done) {
+			job->abandoned = true;
+			pthread_mutex_unlock(&offload_mutex);
+			/* the thread closes the pipe and frees the job */
+		} else {
+			pthread_mutex_unlock(&offload_mutex);
+			php_offload_drain(fds[0]);
+			php_offload_pipe_put(fds);
+			if (job->owned) {
+				free(job);
+			}
+		}
+		zend_bailout();
+	} zend_end_try();
 }
 
 PHPAPI void php_offload_run(php_offload_fn fn, void *arg)
 {
+	php_offload_job job = {.fn = fn, .arg = arg};
 	int fds[2];
 
 		fn(arg);
@@ -180,19 +307,78 @@ PHPAPI void php_offload_run(php_offload_fn fn, void *arg)
 	}
 	job.notify_fd = fds[1];
 
+	if (!php_offload_submit(&job)) {
+		/* no thread could be started: run it here */
 		php_offload_pipe_put(fds);
+		fn(arg);
+		return;
+	}
 
+	php_offload_wait(&job, fds);
 	php_offload_pipe_put(fds);
 }
 
+PHPAPI void php_offload_run_copy(php_offload_fn fn, void *arg, size_t size, php_offload_fn abandon)
 {
+	int fds[2];
 
+		fn(arg);
+		return;
+	}
+
+	php_offload_job *job = malloc(sizeof(php_offload_job) + size);
+	if (!job) {
+		php_offload_pipe_put(fds);
+		fn(arg);
+		return;
+	}
+	memset(job, 0, sizeof(php_offload_job));
+	memcpy(job + 1, arg, size);
+	job->fn = fn;
+	job->arg = job + 1;
+	job->owned = true;
+	job->abandon_fn = abandon;
+	job->notify_fd = fds[1];
+	job->pipe_fds[0] = fds[0];
+	job->pipe_fds[1] = fds[1];
+
+	if (!php_offload_submit(job)) {
+		free(job);
+		php_offload_pipe_put(fds);
+		fn(arg);
+		return;
+	}
+
+	php_offload_wait(job, fds);
+	memcpy(arg, job->arg, size);
+	free(job);
+	php_offload_pipe_put(fds);
+}
+
+/* Waiting for a lock or a child polls with a growing pause instead of blocking a
+ * helper thread: the wait can last as long as another request holds the lock,
+ * and that request may itself need a helper thread to finish. */
+static void php_offload_pause(unsigned int *ms)
+{
+	php_io_wait_handler(NULL, 0, (int) *ms);
+	if (*ms < 50) {
+		*ms += *ms < 10 ? 2 : 10;
+	}
 }
 
 {
 		return flock(fd, operation);
 	}
 
+	unsigned int ms = 1;
+	for (;;) {
+		if (flock(fd, operation | LOCK_NB) == 0) {
+			return 0;
+		}
+		if (!php_errno_is_would_block(errno)) {
+			return -1;
+		}
+		php_offload_pause(&ms);
 	}
 }
 
@@ -200,6 +386,16 @@ PHPAPI void php_offload_run(php_offload_fn fn, void *arg)
 		return waitpid(pid, status, options);
 	}
 
+	unsigned int ms = 1;
+	for (;;) {
+		pid_t ret = waitpid(pid, status, options | WNOHANG);
+		if (ret != 0) {
+			if (ret == -1 && errno == EINTR) {
+				continue;
+			}
+			return ret;
+		}
+		php_offload_pause(&ms);
 	}
 }
 

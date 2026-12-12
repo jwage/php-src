@@ -31,9 +31,24 @@ typedef void (*php_offload_fn)(void *arg);
  * valid for the whole call. */
 PHPAPI void php_offload_run(php_offload_fn fn, void *arg);
 
+/* Like php_offload_run(), but fn works on a private copy of the "size" bytes at
+ * "arg", which are copied back when it has finished. Use it for a call that can
+ * wait for a long time: if the request is torn down meanwhile, nothing waits for
+ * the helper thread, it finishes on its own and frees the copy. "abandon" (may be
+ * NULL) is then called on the copy, on the helper thread, to release what fn
+ * produced (descriptors, memory from malloc). The copy must hold no pointer into
+ * the request's memory that fn uses, so bounce buffers are copied in "size". */
+PHPAPI void php_offload_run_copy(php_offload_fn fn, void *arg, size_t size, php_offload_fn abandon);
+
+/* flock() that lets other requests run while it waits for the lock: it tries
+ * without blocking and, while the lock is taken, pauses through the IO wait
+ * hook and tries again. It holds no helper thread. Same result and errno as
+ * flock(). */
 
 #ifndef PHP_WIN32
 # include <sys/types.h>
+/* waitpid() that lets other requests run while it waits for the child (polls
+ * with WNOHANG and pauses through the IO wait hook, no helper thread). */
 #endif
 
 /* The most helper threads that may be started (default 4). Threads are started

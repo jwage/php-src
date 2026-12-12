@@ -17,9 +17,11 @@ Mechanisms:
 | `curl_exec`, `curl_multi_exec` + `curl_multi_select` | poll | Waits through `curl_multi_waitfds()` (libcurl 8.8+) or `fdset`. |
 | `stream_select` | poll | |
 | Pipes, terminals, devices (`proc_open`, `popen`, `php://stdin`) | poll / thread | Reads wait with poll; writes run on a helper thread. |
+| `flock`, session file locks | poll | Tries without blocking and pauses (1 to 50 ms) between tries; holds no helper thread, so any number of requests can wait for one lock. |
 | `include` / `require` of a file not yet compiled | blocks | opcache avoids it after the first request. |
 | ldap, snmp, odbc, oci8, imap, sqlite/pdo_sqlite on a slow disk, memcached, PECL clients that use their own sockets | blocks | The library does its own IO. Run these in a pool without `worker.concurrency`. |
 | CPU-bound PHP (regex, json, sorting, image processing, crypto) | blocks | PHP does not preempt. |
+| A request with an open session | poll / thread | Session id, `$_SESSION` and the save handler state belong to each request. Two requests with the same session id take turns on the session lock (the file handler's lock is retried with a pause, so other requests keep running). Handlers registered with `session_set_save_handler()` in a request are shared by all requests of the child: register them once, in the worker script before the loop. |
 
 If you are not sure whether a call in your application yields, run it in two
 overlapping requests and compare the time: the total should be close to one
