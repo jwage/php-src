@@ -19,6 +19,7 @@
 #endif
 
 #include "php.h"
+#include "php_network.h"
 #include "Zend/zend_smart_str.h"
 
 #include "curl_private.h"
@@ -215,6 +216,16 @@ PHP_FUNCTION(curl_multi_select)
 		zend_argument_value_error(2, "must be between 0 and %f", INT_MAX / 1000.0);
 		RETURN_THROWS();
 	}
+
+#ifndef PHP_WIN32
+	if (php_io_wait_handler) {
+		numfds = php_curl_multi_wait_yielding(mh->multi, (int) (timeout * 1000.0), (int) (timeout * 1000.0));
+		if (numfds < 0) {
+			RETURN_LONG(-1);
+		}
+		RETURN_LONG(numfds);
+	}
+#endif
 
 	error = curl_multi_wait(mh->multi, NULL, 0, (int) (timeout * 1000.0), &numfds);
 	if (CURLM_OK != error) {

@@ -171,4 +171,10 @@ void curl_share_free_persistent_curlsh(zval *data);
 void curlfile_register_class(void);
 zend_result curl_cast_object(zend_object *obj, zval *result, int type);
 
+
+#ifndef PHP_WIN32
+/* Waits for a multi handle through the request scheduler; see interface.c */
+int php_curl_multi_wait_yielding(CURLM *multi, int timeout_ms, int idle_ms);
+#endif
+
 #endif  /* _PHP_CURL_PRIVATE_H */

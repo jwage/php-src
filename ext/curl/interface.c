@@ -2450,6 +2450,71 @@ void _php_curl_cleanup_handle(php_curl *ch)
 /* }}} */
 
 #ifndef PHP_WIN32
+/* Waits for activity on a multi handle through php_io_wait_handler, so that other
+ * requests can run meanwhile. Returns the number of descriptors with activity, or
+ * -1 on error. Without sockets (e.g. while resolving) it waits at most "idle_ms". */
+int php_curl_multi_wait_yielding(CURLM *multi, int timeout_ms, int idle_ms)
+{
+	long curl_timeout = -1;
+
+	curl_multi_timeout(multi, &curl_timeout);
+	if (curl_timeout >= 0 && curl_timeout < timeout_ms) {
+		timeout_ms = (int) curl_timeout;
+	}
+
+# if LIBCURL_VERSION_NUM >= 0x080800
+	struct curl_waitfd stack_cfds[32];
+	struct curl_waitfd *cfds = stack_cfds;
+	unsigned int needed = 0;
+	unsigned int count;
+
+	curl_multi_waitfds(multi, stack_cfds, sizeof(stack_cfds) / sizeof(stack_cfds[0]), &needed);
+	if (needed > sizeof(stack_cfds) / sizeof(stack_cfds[0])) {
+		cfds = safe_emalloc(needed, sizeof(*cfds), 0);
+		curl_multi_waitfds(multi, cfds, needed, &needed);
+	}
+	count = needed;
+
+	struct pollfd *fds = safe_emalloc(count ? count : 1, sizeof(*fds), 0);
+	for (unsigned int i = 0; i < count; i++) {
+		fds[i].fd = cfds[i].fd;
+		fds[i].events = (cfds[i].events & CURL_WAIT_POLLIN ? POLLIN : 0)
+			| (cfds[i].events & CURL_WAIT_POLLOUT ? POLLOUT : 0)
+			| (cfds[i].events & CURL_WAIT_POLLPRI ? POLLPRI : 0);
+		fds[i].revents = 0;
+	}
+	if (cfds != stack_cfds) {
+		efree(cfds);
+	}
+# else
+	/* select() style sets cannot hold descriptors from FD_SETSIZE up; libcurl leaves those out */
+	fd_set readable, writable, failed;
+	unsigned int count = 0;
+	int max_fd = -1;
+
+	FD_ZERO(&readable);
+	FD_ZERO(&writable);
+	FD_ZERO(&failed);
+	curl_multi_fdset(multi, &readable, &writable, &failed, &max_fd);
+
+	struct pollfd *fds = safe_emalloc(max_fd >= 0 ? max_fd + 1 : 1, sizeof(*fds), 0);
+	for (int fd = 0; fd <= max_fd; fd++) {
+		short events = (FD_ISSET(fd, &readable) ? POLLIN : 0) | (FD_ISSET(fd, &writable) ? POLLOUT : 0);
+
+		if (events) {
+			fds[count++] = (struct pollfd) {.fd = fd, .events = events};
+		}
+	}
+# endif
+
+	if (!count && timeout_ms > idle_ms) {
+		timeout_ms = idle_ms;
+	}
+
+	efree(fds);
+	return ready;
+}
+
 /* curl_easy_perform() waits inside libcurl, so run the transfer on a multi
  * handle and do the waiting here. */
 static CURLcode php_curl_perform_yielding(CURL *cp)
