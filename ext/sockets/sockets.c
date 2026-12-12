@@ -288,6 +288,7 @@ static int php_sock_timeout_ms(php_socket *sock, int option)
 
 {
 #ifndef PHP_WIN32
+	if (sock->blocking && php_io_wait_can_yield()) {
 		int ms = php_sock_timeout_ms(sock, events == POLLIN ? SO_RCVTIMEO : SO_SNDTIMEO);
 
 		if (php_io_wait(sock->bsd_socket, events, ms) == 0) {
@@ -303,6 +304,7 @@ static int php_sock_timeout_ms(php_socket *sock, int option)
 static int php_sock_connect(php_socket *sock, const struct sockaddr *addr, socklen_t len)
 {
 #ifndef PHP_WIN32
+	if (sock->blocking && php_io_wait_can_yield()) {
 		int result, error = 0;
 		socklen_t error_len = sizeof(error);
 
