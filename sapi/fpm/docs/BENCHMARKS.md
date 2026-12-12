@@ -170,6 +170,31 @@ it keeps working where the number of waiting requests is too large for one
 thread each. NTS builds, which is most distributed PHP and every FPM install,
 cannot use threads at all.
 
+## About the memory column
+
+The MB figures above are the sum of the resident size (RSS) of every PHP process.
+RSS counts a shared page in each process that has it mapped (the opcache
+segment, shared libraries, pages inherited from the FPM master), so with many
+FPM children the total is two to four times too large. A FrankenPHP server is
+one process, so its threads' shared pages count once. The FPM and FrankenPHP
+memory figures are therefore not comparable as printed. Measured again with each
+process's private pages summed plus the shared pages once (an estimate: copy on
+write pages count as private), 20 ms wait:
+
+| setup | summed RSS | private + shared once |
+|---|---:|---:|
+| FPM classic, 48 children | 1,291 MB | 345 MB |
+| FPM worker mode, 48 children | 1,667 MB | 696 MB |
+| FPM async worker mode, 4 children x 32 | 159 MB | 94 MB |
+| FrankenPHP worker mode, 48 threads | 178 MB | 177 MB (PSS) |
+| FrankenPHP worker mode, 128 threads | 275 MB | 273 MB (PSS) |
+| FrankenPHP async worker mode, 4 x 32 | 152 MB | 150 MB (PSS) |
+
+Worker mode uses about twice the memory of classic because every child keeps its
+booted application in memory between requests, where classic frees it after each
+one. Async worker mode needs the fewest processes and the least memory of the FPM
+modes.
+
 ## Not measured
 
 Worker mode on a CPU-bound page (all rows are equal there), tail latency under
