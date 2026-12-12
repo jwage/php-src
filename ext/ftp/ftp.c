@@ -310,7 +310,7 @@ bool ftp_login(ftpbuf_t *ftp, const char *user, const size_t user_len, const cha
 				case SSL_ERROR_WANT_WRITE: {
 						int i, events = (err == SSL_ERROR_WANT_READ) ? (POLLIN|POLLPRI) : POLLOUT;
 
-						i = php_pollfd_for_ms(ftp->fd, events, 300);
+						i = php_io_wait(ftp->fd, events, 300);
 
 						retry = i > 0;
 					}
@@ -1387,7 +1387,7 @@ static ssize_t single_send(ftpbuf_t *ftp, php_socket_t s, void *buf, size_t size
 			case SSL_ERROR_WANT_CONNECT: {
 					int i, events = POLLOUT;
 
-					i = php_pollfd_for_ms(fd, events, 300);
+					i = php_io_wait(fd, events, 300);
 
 					retry = i > 0;
 				}
@@ -1410,7 +1410,7 @@ static int my_poll(php_socket_t fd, int events, int timeout) {
 
 	while (true) {
 		zend_hrtime_t start_ns = zend_hrtime();
-		n = php_pollfd_for_ms(fd, events, (int) (timeout_hr / 1000000));
+		n = php_io_wait(fd, events, (int) (timeout_hr / 1000000));
 
 		if (n == -1 && php_socket_errno() == EINTR) {
 			zend_hrtime_t delta_ns = zend_hrtime() - start_ns;
@@ -1515,7 +1515,7 @@ static int my_recv(ftpbuf_t *ftp, php_socket_t s, void *buf, size_t len)
 				case SSL_ERROR_WANT_CONNECT: {
 						int i, events = POLLIN|POLLPRI;
 
-						i = php_pollfd_for_ms(fd, events, 300);
+						i = php_io_wait(fd, events, 300);
 
 						retry = i > 0;
 					}
@@ -1817,7 +1817,7 @@ data_accepted:
 				case SSL_ERROR_WANT_WRITE: {
 						int i, events = (err == SSL_ERROR_WANT_READ) ? (POLLIN|POLLPRI) : POLLOUT;
 
-						i = php_pollfd_for_ms(data->fd, events, 300);
+						i = php_io_wait(data->fd, events, 300);
 
 						retry = i > 0;
 					}
