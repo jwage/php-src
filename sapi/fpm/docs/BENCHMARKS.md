@@ -86,6 +86,48 @@ only the pool configuration. The kernel's shared services are not isolated betwe
 this page reads nothing from the request after it waits, so it is not affected,
 but a real Symfony application is not safe in async mode as it is.
 
+## FrankenPHP rows
+
+FrankenPHP has an async worker mode built on the same IO wait hook (a
+`concurrency` option, one fiber per request, one booted kernel per request in
+flight). These rows were measured with the same page and `wrk -t4 -c128` (12 s
+after a 4 s warm-up), each row twice in alternating order (A then B). They were
+taken by a separate run of the harness, so compare them with the table above
+only loosely. The FrankenPHP async rows ran on a ZTS build of this branch; the
+FPM rows on the NTS build. Every figure is a single run per pass; differences of
+a few percent are noise.
+
+ms=20 (requests per second, A / B)
+
+|---|---|---:|---:|---:|---:|
+| FPM worker | 14 | 671 | 672 | 207 ms | 485 |
+| FPM worker | 48 | 2,294 | 2,311 | 62 ms | 1,633 |
+| FPM async | 4 x 32 | 5,405 | 5,350 | 41 ms | 156 |
+| FPM async | 14 x 16 | 5,729 | 5,943 | 27 ms | 500 |
+| FrankenPHP worker | 14 threads | 644 | 675 | 204 ms | 130 |
+| FrankenPHP worker | 48 threads | 2,316 | 2,325 | 62 ms | 175 |
+| FrankenPHP async | 2 x 64 | 5,147 | 5,051 | 67 ms | 141 |
+| FrankenPHP async | 4 x 32 | 5,501 | 5,536 | 46 ms | 152 |
+| FrankenPHP async | 14 x 16 | 4,321 (low) | 5,975 | 27 ms | 248 |
+| ReactPHP, IO hook | 14 | 5,897 | 5,868 | 34 ms | 685 |
+
+ms=1
+
+|---|---|---:|---:|
+| FPM worker | 14 | 5,117 | 5,206 |
+| FPM async | 14 x 16 | 16,855 | 18,942 |
+| FrankenPHP worker | 14 threads | 5,602 | 5,699 |
+| FrankenPHP async | 4 x 32 | 15,411 | 15,901 |
+| FrankenPHP async | 14 x 16 | 14,690 | 14,850 |
+| ReactPHP, IO hook | 14 | 19,742 | 20,411 |
+
+At 20 ms the async rows are tied at the limit of the machine, whichever server
+runs them; FrankenPHP's plain worker behaves like FPM worker mode (about 650 rps
+with 14 threads, 2,300 with 48). At 1 ms FrankenPHP async is about 2.7 times its
+plain worker but behind FPM async and ReactPHP, probably the cost of the
+request and response path through Go; this was not profiled. Two first-pass
+rows (FrankenPHP async 14 x 16 and FPM async 2 x 64) were low and are start-up
+
 ## Not measured
 
 Worker mode on a CPU-bound page (all rows are equal there), tail latency under
