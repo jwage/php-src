@@ -207,6 +207,8 @@ PHPAPI void php_network_freeaddresses(struct sockaddr **sal)
 
 #ifdef HAVE_GETADDRINFO
 typedef struct {
+	char host[NI_MAXHOST];
+	struct addrinfo hints;
 	struct addrinfo *res;
 	int ret;
 } php_gai_args;
@@ -215,12 +217,23 @@ static void php_gai_run(void *arg)
 {
 	php_gai_args *args = arg;
 
+	args->ret = getaddrinfo(args->host, NULL, &args->hints, &args->res);
+}
+
+static void php_gai_abandon(void *arg)
+{
+	php_gai_args *args = arg;
+
+	if (args->ret == 0 && args->res) {
+		freeaddrinfo(args->res);
+	}
 }
 
 /* A name lookup can take as long as the resolver's timeouts, so it runs where it
  * does not hold up other requests. An address that needs no lookup is not worth it. */
 static int php_network_getaddrinfo(const char *host, const struct addrinfo *hints, struct addrinfo **res)
 {
+	php_gai_args args;
 	struct addrinfo numeric = *hints;
 
 	numeric.ai_flags |= AI_NUMERICHOST;
@@ -228,6 +241,14 @@ static int php_network_getaddrinfo(const char *host, const struct addrinfo *hint
 		return 0;
 	}
 
+	if (strlen(host) >= sizeof(args.host)) {
+		*res = NULL;
+		return EAI_NONAME;
+	}
+	memset(&args, 0, sizeof(args));
+	strcpy(args.host, host);
+	args.hints = *hints;
+	php_offload_run_copy(php_gai_run, &args, sizeof(args), php_gai_abandon);
 	*res = args.res;
 	return args.ret;
 }
@@ -1637,7 +1658,13 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 #endif
 
 #if defined(HAVE_GETHOSTBYNAME_R)
+/* The lookup may run on a helper thread, with other requests running meanwhile:
+ * it works on a private copy of its arguments and its own result buffer. */
 typedef struct {
+	char name[NI_MAXHOST];
+	struct hostent info;
+	char *buf;
+	size_t buf_len;
 	struct hostent *ret;
 } php_ghbn_args;
 
@@ -1645,6 +1672,17 @@ static void php_ghbn_run(void *arg)
 {
 	php_ghbn_args *args = arg;
 
+	args->ret = gethostname_re(args->name, &args->info, &args->buf, &args->buf_len);
+}
+
+/* the thread's result is released if nobody is left to take it */
+static void php_ghbn_abandon(void *arg)
+{
+	php_ghbn_args *args = arg;
+
+	if (args->buf) {
+		free(args->buf);
+	}
 }
 #endif
 
@@ -1652,15 +1690,26 @@ PHPAPI struct hostent*	php_network_gethostbyname(const char *name) {
 #if !defined(HAVE_GETHOSTBYNAME_R)
 	return gethostbyname(name);
 #else
+	php_ghbn_args args;
+
+	memset(&args, 0, sizeof(args));
+	if (strlen(name) >= sizeof(args.name)) {
+		return NULL;
+	}
+	strcpy(args.name, name);
+
+	php_offload_run_copy(php_ghbn_run, &args, sizeof(args), php_ghbn_abandon);
+
+	/* the result is valid until the next lookup of this request, as it always was */
 	if (FG(tmp_host_buf)) {
 		free(FG(tmp_host_buf));
 	}
-
-	FG(tmp_host_buf) = NULL;
-	FG(tmp_host_buf_len) = 0;
-
-	memset(&FG(tmp_host_info), 0, sizeof(struct hostent));
-
-	return gethostname_re(name, &FG(tmp_host_info), &FG(tmp_host_buf), &FG(tmp_host_buf_len));
+	FG(tmp_host_buf) = args.buf;
+	FG(tmp_host_buf_len) = args.buf_len;
+	if (!args.ret) {
+		return NULL;
+	}
+	FG(tmp_host_info) = args.info;
+	return &FG(tmp_host_info);
 #endif
 }
