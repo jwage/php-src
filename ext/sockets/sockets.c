@@ -272,8 +272,23 @@ static bool php_open_listen_sock(php_socket *sock, unsigned short port, int back
 /* In async worker mode a blocking socket waits through the scheduler, so that
  * the other requests run in the meantime. Returns false when the socket's
  * SO_RCVTIMEO (SO_SNDTIMEO for writes) expired before it became ready. */
+#ifndef PHP_WIN32
+/* the socket's SO_RCVTIMEO / SO_SNDTIMEO in ms, -1 for none */
+static int php_sock_timeout_ms(php_socket *sock, int option)
+{
+	struct timeval tv = {0, 0};
+	socklen_t len = sizeof(tv);
+
+	if (getsockopt(sock->bsd_socket, SOL_SOCKET, option, &tv, &len) == 0 && (tv.tv_sec || tv.tv_usec)) {
+		return (int) (tv.tv_sec * 1000 + tv.tv_usec / 1000);
+	}
+	return -1;
+}
+#endif
+
 {
 #ifndef PHP_WIN32
+		int ms = php_sock_timeout_ms(sock, events == POLLIN ? SO_RCVTIMEO : SO_SNDTIMEO);
 
 		if (php_io_wait(sock->bsd_socket, events, ms) == 0) {
 			return false;
@@ -296,6 +311,10 @@ static int php_sock_connect(php_socket *sock, const struct sockaddr *addr, sockl
 		}
 		result = connect(sock->bsd_socket, addr, len);
 		if (result != 0 && errno == EINPROGRESS) {
+			/* a blocking connect() gives up after SO_SNDTIMEO, so does this one */
+			if (php_io_wait(sock->bsd_socket, POLLOUT, php_sock_timeout_ms(sock, SO_SNDTIMEO)) == 0) {
+				errno = ETIMEDOUT;
+			} else if (getsockopt(sock->bsd_socket, SOL_SOCKET, SO_ERROR, &error, &error_len) == 0 && error == 0) {
 				result = 0;
 			} else {
 				errno = error ? error : errno;
