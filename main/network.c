@@ -76,6 +76,11 @@ PHPAPI void php_io_wait_set_can_yield_query(php_io_wait_can_yield_func query)
 
 PHPAPI void php_io_wait_set_handler(php_io_wait_func handler)
 {
+	if (php_io_wait_handler == handler) {
+		/* installed again by another thread (or the same loop): not a write, so a
+		 * thread that is waiting through it is not raced */
+		return;
+	}
 
 #if ZEND_DEBUG && defined(ZTS)
 	/* process wide: a second thread that installs another handler is a bug in the embedder */
