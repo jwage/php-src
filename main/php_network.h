@@ -584,6 +584,18 @@ extern PHPAPI php_io_wait_func php_io_wait_handler;
  * forever. */
 PHPAPI int php_io_wait(php_socket_t fd, int events, int timeout_ms);
 
+#ifndef PHP_WIN32
+/* EAGAIN and EWOULDBLOCK are the same value on most systems */
+static inline bool php_errno_is_would_block(int err)
+{
+# if EAGAIN == EWOULDBLOCK
+	return err == EAGAIN;
+# else
+	return err == EAGAIN || err == EWOULDBLOCK;
+# endif
+}
+#endif
+
 
 /* php_pollfd_for(), for waits during which a request may be set aside */
 static inline int php_pollfd_for_yielding(php_socket_t fd, int events, struct timeval *timeouttv)

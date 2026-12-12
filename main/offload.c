@@ -58,6 +58,8 @@ static unsigned int offload_threads = 0;
 static unsigned int offload_idle = 0;
 static unsigned int offload_max = 4;
 
+/* Every thread that runs requests (ZTS) shares this cache, so it has a lock. */
+static pthread_mutex_t offload_pipe_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int offload_pipes[PHP_OFFLOAD_PIPE_CACHE][2];
 static unsigned int offload_pipe_count = 0;
 
@@ -96,6 +98,7 @@ static void *php_offload_thread(void *unused)
 static void php_offload_after_fork_child(void)
 {
 	pthread_mutex_init(&offload_mutex, NULL);
+	pthread_mutex_init(&offload_pipe_mutex, NULL);
 	pthread_cond_init(&offload_cond, NULL);
 	offload_head = offload_tail = NULL;
 	offload_threads = 0;
@@ -129,12 +132,15 @@ static bool php_offload_start_thread(void)
 
 static bool php_offload_pipe_get(int fds[2])
 {
+	pthread_mutex_lock(&offload_pipe_mutex);
 	if (offload_pipe_count > 0) {
 		offload_pipe_count--;
 		fds[0] = offload_pipes[offload_pipe_count][0];
 		fds[1] = offload_pipes[offload_pipe_count][1];
+		pthread_mutex_unlock(&offload_pipe_mutex);
 		return true;
 	}
+	pthread_mutex_unlock(&offload_pipe_mutex);
 	if (pipe(fds) != 0) {
 		return false;
 	}
@@ -147,12 +153,15 @@ static bool php_offload_pipe_get(int fds[2])
 
 static void php_offload_pipe_put(int fds[2])
 {
+	pthread_mutex_lock(&offload_pipe_mutex);
 	if (offload_pipe_count < PHP_OFFLOAD_PIPE_CACHE) {
 		offload_pipes[offload_pipe_count][0] = fds[0];
 		offload_pipes[offload_pipe_count][1] = fds[1];
 		offload_pipe_count++;
+		pthread_mutex_unlock(&offload_pipe_mutex);
 		return;
 	}
+	pthread_mutex_unlock(&offload_pipe_mutex);
 	close(fds[0]);
 	close(fds[1]);
 }

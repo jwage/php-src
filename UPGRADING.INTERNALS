@@ -21,6 +21,12 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     request starts or during an active request. Initialize it with a designated
     initializer such as `.child_init_func = callback` after
     STANDARD_MODULE_PROPERTIES_EX.
+    php_pollfd_for_yielding() (main/php_network.h): a SAPI can install a handler
+    that runs other requests while one waits for a file descriptor. Waits in
+    ext/standard, openssl, curl, pgsql, sockets and others go through it.
+    Without a handler they poll() as before. The handler is process wide; with
+    ZTS it must be able to tell which thread's request is waiting.
+  . Added php_offload_run() (main/php_offload.h): runs a blocking call on a
   . Function pointer signature for interface_gets_implemented has been made
     void. Implementations are expected to use zend_error_noreturn upon failure.
   . Redefined ZEND_NORETURN to make use of the [[noreturn]] attribute for C++
