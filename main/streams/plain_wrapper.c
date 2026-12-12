@@ -390,13 +390,18 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 }
 
 #ifndef PHP_WIN32
+/* The data travels in the job's own copy, so a request that is torn down while
+ * the helper thread works leaves the thread nothing of the request's to touch. */
 typedef struct {
 	int fd;
 	size_t count;
 	ssize_t ret;
 	int err;
 	bool write;
+	char buf[1];
 } php_stdio_io;
+
+#define PHP_STDIO_IO_MAX (64 * 1024)
 
 static void php_stdio_io_run(void *arg)
 {
@@ -408,7 +413,29 @@ static void php_stdio_io_run(void *arg)
 
 static ssize_t php_stdio_io_offloaded(int fd, void *buf, size_t count, bool write)
 {
+	if (count > PHP_STDIO_IO_MAX) {
+		count = PHP_STDIO_IO_MAX;
+	}
+	php_stdio_io *io = emalloc(size);
 
+	io->fd = fd;
+	io->count = count;
+	io->ret = -1;
+	io->err = 0;
+	io->write = write;
+	if (write) {
+		memcpy(io->buf, buf, count);
+	}
+	php_offload_run_copy(php_stdio_io_run, io, size, NULL);
+
+	ssize_t ret = io->ret;
+	int err = io->err;
+	if (!write && ret > 0) {
+		memcpy(buf, io->buf, ret);
+	}
+	efree(io);
+	errno = err;
+	return ret;
 }
 
 # if defined(__linux__) && defined(RWF_NOWAIT)
@@ -632,6 +659,7 @@ static int php_stdiop_close(php_stream *stream, int close_handle)
 					/* waits for the process: not while other requests need to run */
 					php_stdio_pclose_args args = {.file = data->file};
 
+					php_offload_run_copy(php_stdio_pclose_run, &args, sizeof(args), NULL);
 					ret = args.ret;
 					errno = args.err;
 				} else
