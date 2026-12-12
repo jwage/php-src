@@ -1740,8 +1740,11 @@ PHPAPI zend_result _php_stream_copy_to_stream_ex(php_stream *src, php_stream *de
 	}
 
 	/* Try optimized fd-level copy if both streams support it and their read buffers
-	 * are empty, so the fd offsets match the logical stream positions */
-	if (!php_stream_is(src, PHP_STREAM_IS_USERSPACE) && !php_stream_is(dest, PHP_STREAM_IS_USERSPACE) &&
+	 * are empty, so the fd offsets match the logical stream positions.
+	 * Not when requests are interleaved (an io wait handler is installed): the fd
+	 * path waits and blocks on its own, without letting other requests run, while
+	 * the fallback goes through the stream ops, which do. */
+	if (!php_io_wait_can_yield() && !php_stream_is(src, PHP_STREAM_IS_USERSPACE) && !php_stream_is(dest, PHP_STREAM_IS_USERSPACE) &&
 			src->writepos == src->readpos && dest->writepos == dest->readpos &&
 			!php_stream_is_filtered(src) && !php_stream_is_filtered(dest) &&
 			!php_stream_has_notifier(src) && !php_stream_has_notifier(dest)) {
