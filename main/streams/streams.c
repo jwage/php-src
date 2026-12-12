@@ -1536,7 +1536,10 @@ PHPAPI ssize_t _php_stream_passthru(php_stream * stream STREAMS_DC)
 	char buf[8192];
 	ssize_t b;
 
-	if (php_stream_mmap_possible(stream)) {
+	/* Not while requests are interleaved: a cold page of the mapping is read
+	 * from disk on this thread, and a file truncated during one of the waits for
+	 * a slow client would raise SIGBUS in a process shared by other requests. */
+	if (!php_io_wait_can_yield() && php_stream_mmap_possible(stream)) {
 		char *p;
 		size_t mapped;
 
