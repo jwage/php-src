@@ -158,6 +158,14 @@ static inline void php_poll_set_error(php_poll_ctx *ctx, php_poll_error error)
 	ctx->last_error = error;
 }
 
+#ifndef PHP_WIN32
+/* poll() through the IO wait handler (php_io_wait_handler), so that other requests
+ * run while this one waits. Used by the backends when a handler is set and the
+ * wait is not a zero one. Goes on until the deadline when the handler wakes up
+ * early. Returns like poll(). */
+int php_poll_yield_wait(struct pollfd *fds, unsigned int nfds, int timeout_ms);
+#endif
+
 static inline int php_poll_timespec_to_ms(const struct timespec *timeout)
 {
 	if (timeout == NULL) {

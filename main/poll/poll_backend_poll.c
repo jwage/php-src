@@ -190,7 +190,12 @@ static int poll_backend_wait(
 	int fd_count = php_poll_fd_table_count(backend_data->fd_table);
 	if (fd_count == 0) {
 		if (timeout != NULL && (timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
-			nanosleep(timeout, NULL);
+			if (php_io_wait_can_yield()) {
+				/* other requests run while this one sleeps */
+				php_poll_yield_wait(NULL, 0, php_poll_timespec_to_ms(timeout));
+			} else {
+				nanosleep(timeout, NULL);
+			}
 		}
 		return 0;
 	}
@@ -213,7 +218,9 @@ static int poll_backend_wait(
 
 	/* Convert timespec to milliseconds (poll() only supports ms resolution) */
 	int timeout_ms = php_poll_timespec_to_ms(timeout);
-	int nfds = poll(backend_data->temp_fds, fd_count, timeout_ms);
+	int nfds = php_io_wait_can_yield() && timeout_ms != 0
+		? php_poll_yield_wait(backend_data->temp_fds, fd_count, timeout_ms)
+		: poll(backend_data->temp_fds, fd_count, timeout_ms);
 
 	if (nfds < 0) {
 		php_poll_set_current_errno_error(ctx);

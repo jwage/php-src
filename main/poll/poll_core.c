@@ -13,6 +13,7 @@
 */
 
 #include "php_poll_internal.h"
+#include "zend_hrtime.h"
 
 /* Backend registry */
 static const php_poll_backend_ops *registered_backends[8];
@@ -307,6 +308,31 @@ PHPAPI int php_poll_wait(php_poll_ctx *ctx, php_poll_event *events, int max_even
 
 	return nfds;
 }
+
+#ifndef PHP_WIN32
+int php_poll_yield_wait(struct pollfd *fds, unsigned int nfds, int timeout_ms)
+{
+	zend_hrtime_t deadline = timeout_ms < 0 ? 0 : zend_hrtime() + (zend_hrtime_t) timeout_ms * 1000000ULL;
+	int left = timeout_ms;
+
+	for (;;) {
+		int ret = php_io_wait_handler(fds, nfds, left);
+
+		if (ret != 0 || timeout_ms == 0) {
+			return ret;
+		}
+		/* an early wake-up with nothing ready: wait for what is left of the timeout */
+		if (timeout_ms > 0) {
+			zend_hrtime_t now = zend_hrtime();
+
+			if (now >= deadline) {
+				return 0;
+			}
+			left = (int) ((deadline - now + 999999) / 1000000);
+		}
+	}
+}
+#endif
 
 /* Get backend name */
 PHPAPI const char *php_poll_backend_name(php_poll_ctx *ctx)
