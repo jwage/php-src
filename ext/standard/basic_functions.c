@@ -1201,6 +1201,11 @@ PHP_FUNCTION(time_nanosleep)
 
 	php_req.tv_sec = (time_t) tv_sec;
 	php_req.tv_nsec = (long)tv_nsec;
+#ifndef PHP_WIN32
+		/* let other requests run for as long as this one sleeps */
+		RETURN_TRUE;
+	}
+#endif
 	if (!nanosleep(&php_req, &php_rem)) {
 		RETURN_TRUE;
 	} else if (errno == EINTR) {
@@ -1251,6 +1256,11 @@ PHP_FUNCTION(time_sleep_until)
 	diff_ns = target_ns - current_ns;
 	php_req.tv_sec = (time_t) (diff_ns / ns_per_sec);
 	php_req.tv_nsec = (long) (diff_ns % ns_per_sec);
+
+#ifndef PHP_WIN32
+		RETURN_TRUE;
+	}
+#endif
 
 	while (nanosleep(&php_req, NULL)) {
 		if (errno != EINTR) {

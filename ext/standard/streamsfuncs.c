@@ -14,6 +14,9 @@
 */
 
 #include "php.h"
+#ifndef PHP_WIN32
+# include <poll.h>
+#endif
 #include "main/flock_compat.h"
 #include "ext/standard/file.h"
 #include "ext/standard/basic_functions.h"
@@ -647,6 +650,81 @@ PHP_FUNCTION(stream_clear_errors)
 	php_stream_error_clear_stored();
 }
 
+#ifndef PHP_WIN32
+/* select() over the same sets, waiting through php_io_wait_handler so that other
+ * requests can run meanwhile. Returns like select(): the number of ready bits. */
+static int stream_select_yielding(php_socket_t max_fd, php_growable_fd_set *rfds, php_growable_fd_set *wfds,
+		php_growable_fd_set *efds, const struct timeval *tv_p)
+{
+	struct pollfd *pfds = safe_emalloc(max_fd + 1, sizeof(*pfds), 0);
+	unsigned int n = 0;
+	int ready = 0, ret;
+
+	for (php_socket_t fd = 0; fd <= max_fd; fd++) {
+		short events = 0;
+
+		if (FD_ISSET(fd, rfds->set)) {
+			events |= POLLIN;
+		}
+		if (FD_ISSET(fd, wfds->set)) {
+			events |= POLLOUT;
+		}
+		if (FD_ISSET(fd, efds->set)) {
+			events |= POLLPRI;
+		}
+		if (events) {
+			pfds[n].fd = fd;
+			pfds[n].events = events;
+			pfds[n].revents = 0;
+			n++;
+		}
+	}
+
+	int timeout_ms = tv_p ? (int) MIN((zend_long) tv_p->tv_sec * 1000 + (tv_p->tv_usec + 999) / 1000, INT_MAX) : -1;
+	ret = php_io_wait_handler(pfds, n, timeout_ms);
+	if (ret < 0) {
+		efree(pfds);
+		return -1;
+	}
+
+	for (unsigned int i = 0; i < n; i++) {
+		int fd = pfds[i].fd;
+		short asked = pfds[i].events, got = pfds[i].revents;
+
+		if (got & POLLNVAL) {
+			efree(pfds);
+			errno = EBADF;
+			return -1;
+		}
+
+		if (asked & POLLIN) {
+			if (got & (POLLIN | POLLHUP | POLLERR)) {
+				ready++;
+			} else {
+				FD_CLR(fd, rfds->set);
+			}
+		}
+		if (asked & POLLOUT) {
+			if (got & (POLLOUT | POLLERR)) {
+				ready++;
+			} else {
+				FD_CLR(fd, wfds->set);
+			}
+		}
+		if (asked & POLLPRI) {
+			if (got & POLLPRI) {
+				ready++;
+			} else {
+				FD_CLR(fd, efds->set);
+			}
+		}
+	}
+
+	efree(pfds);
+	return ready;
+}
+#endif
+
 /* {{{ stream_select related functions */
 static int stream_array_to_fd_set(const HashTable *stream_array, php_growable_fd_set *fds, php_socket_t *max_fd)
 {
@@ -870,6 +948,11 @@ PHP_FUNCTION(stream_select)
 	php_growable_fd_set_reserve(&rfds, max_fd + 1);
 	php_growable_fd_set_reserve(&wfds, max_fd + 1);
 	php_growable_fd_set_reserve(&efds, max_fd + 1);
+#endif
+#ifndef PHP_WIN32
+	if (php_io_wait_handler) {
+		retval = stream_select_yielding(max_fd, &rfds, &wfds, &efds, tv_p);
+	} else
 #endif
 	retval = php_select(max_fd + 1, rfds.set, wfds.set, efds.set, tv_p);
 	php_stream_error_operation_end(context);
