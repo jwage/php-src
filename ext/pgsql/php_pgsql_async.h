@@ -26,6 +26,17 @@ static inline PGresult *pgsql_next_result(PGconn *conn)
 	return PQgetResult(conn);
 }
 
+/* A connection runs one command at a time. PQTRANS_ACTIVE is libpq's own state
+ * for "a command was sent and its results are not all read yet", so while it holds,
+ * the connection belongs to whichever request sent that command, and another request
+ * that shares the connection waits for its turn instead of failing in libpq.
+ *
+ * This serializes commands, not transactions: two requests that share one
+ * connection can still interleave statements between their commands, so a
+ * connection must not be shared across concurrent requests when it carries a
+ * transaction or session state (SET, search_path, prepared statements, advisory
+ * locks). Persistent connections are never shared for that reason; only a
+ * connection that user code keeps in a global of the worker script can be. */
 static inline void pgsql_wait_turn(PGconn *conn)
 {
 	/* bounded: whoever owns the connection may be gone, the command then fails instead of hanging */
