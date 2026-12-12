@@ -54,6 +54,7 @@
 #endif
 
 #include "php_network.h"
+#include "php_offload.h"
 
 #ifndef PHP_WIN32
 PHPAPI php_io_wait_func php_io_wait_handler = NULL;
