@@ -406,6 +406,7 @@ PDO_API void php_pdo_internal_construct_driver(INTERNAL_FUNCTION_PARAMETERS, zen
 
 		/* requests that run side by side must not share a connection: one
 		 * would run inside the other's transaction, role and settings */
+		if (is_persistent && php_io_wait_can_yield()) {
 			is_persistent = 0;
 		}
 
