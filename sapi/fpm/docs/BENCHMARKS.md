@@ -8,7 +8,10 @@ FPM sits behind nginx (4 workers); FrankenPHP and ReactPHP are hit directly.
 `rps` is requests per second, `p50`/`p99` are latency, `MB` is the total
 resident memory of every PHP process.
 
+| server | processes x concurrency | rps | p50 | p99 | MB |
 |---|---|---:|---:|---:|---:|
+| classic mode | 14 | 529 | 235 ms | 335 ms | 536 |
+| classic mode | 48 | 1,119 | 110 ms | 192 ms | 1,364 |
 | FPM worker | 14 | 669 | 189 ms | 207 ms | 651 |
 | FPM worker | 48 | 2,291 | 56 ms | 65 ms | 1,742 |
 | FrankenPHP worker | 14 threads | 677 | 187 ms | 206 ms | 316 |
@@ -38,6 +41,7 @@ below for persistent connections).
   ReactPHP) reaches the same ceiling with 2 to 7 processes. Around 5,500 to
   6,000 rps every row is limited by the machine (wrk, nginx and 14 processes
   share the 14 cores), so the top rows are tied.
+- Async worker mode is also bounded by its concurrency: 2 x 32 is 64 requests in flight, and
   64 / 22 ms is about 2,900 rps however much CPU is spare. With 128 client
   connections it needs 2 x 64 or more (4,641) to keep up. ReactPHP has no such
   limit, which is why it leads at 2 processes (4,988 to 5,233 against 4,641);
@@ -83,6 +87,7 @@ had to be rewritten to wait on a non-blocking Postgres client (a small adapter
 over ext/pgsql driven by the ReactPHP loop) and the request runs in a fiber.
 The FPM async rows run the unmodified blocking controller (PDO) and change
 only the pool configuration. The kernel's shared services are not isolated between overlapping requests, in
+the ReactPHP server and in async worker mode alike (see ISOLATION.md, "Frameworks"):
 this page reads nothing from the request after it waits, so it is not affected,
 but a real Symfony application is not safe in async mode as it is.
 
@@ -99,6 +104,7 @@ a few percent are noise.
 
 ms=20 (requests per second, A / B)
 
+| server | procs x concurrency | A | B | p99 (B) | MB (B) |
 |---|---|---:|---:|---:|---:|
 | FPM worker | 14 | 671 | 672 | 207 ms | 485 |
 | FPM worker | 48 | 2,294 | 2,311 | 62 ms | 1,633 |
@@ -115,6 +121,7 @@ ms=20 (requests per second, A / B)
 
 ms=1
 
+| server | procs x concurrency | A | B |
 |---|---|---:|---:|
 | FPM worker | 14 | 5,117 | 5,206 |
 | FPM async | 14 x 16 | 16,855 | 18,942 |
@@ -129,6 +136,8 @@ with 14 threads, 2,300 with 48). At 1 ms FrankenPHP async is about 2.7 times its
 plain worker but behind FPM async and ReactPHP, probably the cost of the
 request and response path through Go; this was not profiled. Two first-pass
 rows (FrankenPHP async 14 x 16 and FPM async 2 x 64) were low and are start-up
+artefacts or unexplained; classic mode with 14 children was broken in pass A.
+Later passes: classic mode with 14 children gave 542 and 537 rps; FrankenPHP
 async 14 x 16 settled at about 5,900 (the 4,321 was an outlier); FPM async
 2 x 64 is bimodal by run order (about 2.7k to 3.2k when run first in a pass,
 4.8k to 5.0k in the reverse pass), which looks like a harness effect whose
