@@ -269,8 +269,56 @@ static bool php_open_listen_sock(php_socket *sock, unsigned short port, int back
 }
 /* }}} */
 
+/* In async worker mode a blocking socket waits through the scheduler, so that
+ * the other requests run in the meantime. Returns false when the socket's
+ * SO_RCVTIMEO (SO_SNDTIMEO for writes) expired before it became ready. */
+{
+#ifndef PHP_WIN32
+
+		if (php_io_wait(sock->bsd_socket, events, ms) == 0) {
+			return false;
+		}
+	}
+#endif
+	return true;
+}
+
+
+/* connect() that lets other requests run while the handshake is under way */
+static int php_sock_connect(php_socket *sock, const struct sockaddr *addr, socklen_t len)
+{
+#ifndef PHP_WIN32
+		int result, error = 0;
+		socklen_t error_len = sizeof(error);
+
+		if (php_set_sock_blocking(sock->bsd_socket, 0) != SUCCESS) {
+			return connect(sock->bsd_socket, addr, len);
+		}
+		result = connect(sock->bsd_socket, addr, len);
+		if (result != 0 && errno == EINPROGRESS) {
+				result = 0;
+			} else {
+				errno = error ? error : errno;
+			}
+		}
+		{
+			int saved = errno;
+
+			php_set_sock_blocking(sock->bsd_socket, 1);
+			errno = saved;
+		}
+		return result;
+	}
+#endif
+	return connect(sock->bsd_socket, addr, len);
+}
+
 static bool php_accept_connect(php_socket *in_sock, php_socket *out_sock, struct sockaddr *la, socklen_t *la_len) /* {{{ */
 {
+	if (!php_sock_wait(in_sock, POLLIN)) {
+		PHP_SOCKET_ERROR(in_sock, "unable to accept incoming connection", EAGAIN);
+		return false;
+	}
 #if defined(HAVE_ACCEPT4)
 	int flags = SOCK_CLOEXEC;
 	if (!in_sock->blocking) {
@@ -375,7 +423,7 @@ static int php_read(php_socket *sock, void *buf, size_t maxlen, int flags)
 		}
 
 		if (n < maxlen) {
-			m = recv(sock->bsd_socket, (void *) t, 1, flags);
+			m = recv(sock->bsd_socket, (void *) t, 1, flags | (php_sock_wait(sock, POLLIN) ? 0 : PHP_SOCK_NOWAIT));
 		}
 
 		if (errno != 0 && errno != ESPIPE && errno != EAGAIN) {
@@ -975,7 +1023,7 @@ PHP_FUNCTION(socket_read)
 	if (type == PHP_NORMAL_READ) {
 		retval = php_read(php_sock, ZSTR_VAL(tmpbuf), length, 0);
 	} else {
-		retval = recv(php_sock->bsd_socket, ZSTR_VAL(tmpbuf), length, 0);
+		retval = recv(php_sock->bsd_socket, ZSTR_VAL(tmpbuf), length, php_sock_wait(php_sock, POLLIN) ? 0 : PHP_SOCK_NOWAIT);
 	}
 
 	if (retval == -1) {
@@ -1262,7 +1310,7 @@ PHP_FUNCTION(socket_connect)
 				RETURN_FALSE;
 			}
 
-			retval = connect(php_sock->bsd_socket, (struct sockaddr *)&sin6, sizeof(struct sockaddr_in6));
+			retval = php_sock_connect(php_sock, (struct sockaddr *)&sin6, sizeof(struct sockaddr_in6));
 			break;
 		}
 #endif
@@ -1286,7 +1334,7 @@ PHP_FUNCTION(socket_connect)
 				RETURN_FALSE;
 			}
 
-			retval = connect(php_sock->bsd_socket, (struct sockaddr *)&sin, sizeof(struct sockaddr_in));
+			retval = php_sock_connect(php_sock, (struct sockaddr *)&sin, sizeof(struct sockaddr_in));
 			break;
 		}
 
@@ -1300,7 +1348,7 @@ PHP_FUNCTION(socket_connect)
 
 			s_un.sun_family = AF_UNIX;
 			memcpy(&s_un.sun_path, ZSTR_VAL(addr), ZSTR_LEN(addr));
-			retval = connect(php_sock->bsd_socket, (struct sockaddr *) &s_un,
+			retval = php_sock_connect(php_sock, (struct sockaddr *) &s_un,
 				(socklen_t)(offsetof(struct sockaddr_un, sun_path) + ZSTR_LEN(addr)));
 			break;
 		}
@@ -1478,7 +1526,7 @@ PHP_FUNCTION(socket_recv)
 
 	recv_buf = zend_string_alloc(len, 0);
 
-	if ((retval = recv(php_sock->bsd_socket, ZSTR_VAL(recv_buf), len, flags)) < 1) {
+	if ((retval = recv(php_sock->bsd_socket, ZSTR_VAL(recv_buf), len, flags | (php_sock_wait(php_sock, POLLIN) ? 0 : PHP_SOCK_NOWAIT))) < 1) {
 		zend_string_efree(recv_buf);
 		ZEND_TRY_ASSIGN_REF_NULL(buf);
 	} else {
@@ -1612,7 +1660,7 @@ PHP_FUNCTION(socket_recvfrom)
 			memset(&s_un, 0, slen);
 			s_un.sun_family = AF_UNIX;
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&s_un, (socklen_t *)&slen);
+			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags | (php_sock_wait(php_sock, POLLIN) ? 0 : PHP_SOCK_NOWAIT), (struct sockaddr *)&s_un, (socklen_t *)&slen);
 
 			if (retval < 0) {
 				PHP_SOCKET_ERROR(php_sock, "Unable to recvfrom", errno);
@@ -1640,7 +1688,7 @@ PHP_FUNCTION(socket_recvfrom)
 				RETURN_THROWS();
 			}
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin, (socklen_t *)&slen);
+			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags | (php_sock_wait(php_sock, POLLIN) ? 0 : PHP_SOCK_NOWAIT), (struct sockaddr *)&sin, (socklen_t *)&slen);
 
 			if (retval < 0) {
 				PHP_SOCKET_ERROR(php_sock, "Unable to recvfrom", errno);
@@ -1671,7 +1719,7 @@ PHP_FUNCTION(socket_recvfrom)
 				RETURN_THROWS();
 			}
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin6, (socklen_t *)&slen);
+			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags | (php_sock_wait(php_sock, POLLIN) ? 0 : PHP_SOCK_NOWAIT), (struct sockaddr *)&sin6, (socklen_t *)&slen);
 
 			if (retval < 0) {
 				PHP_SOCKET_ERROR(php_sock, "unable to recvfrom", errno);
@@ -1695,7 +1743,7 @@ PHP_FUNCTION(socket_recvfrom)
 			slen = sizeof(sll);
 			memset(&sll, 0, slen);
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sll, (socklen_t *)&slen);
+			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags | (php_sock_wait(php_sock, POLLIN) ? 0 : PHP_SOCK_NOWAIT), (struct sockaddr *)&sll, (socklen_t *)&slen);
 
 			if (retval < 0) {
 				PHP_SOCKET_ERROR(php_sock, "unable to recvfrom", errno);
@@ -3058,7 +3106,7 @@ PHP_FUNCTION(socket_addrinfo_connect)
 	php_sock->error = 0;
 	php_sock->blocking = 1;
 
-	if (connect(php_sock->bsd_socket, ai->addrinfo.ai_addr, ai->addrinfo.ai_addrlen) != 0) {
+	if (php_sock_connect(php_sock, ai->addrinfo.ai_addr, ai->addrinfo.ai_addrlen) != 0) {
 		PHP_SOCKET_ERROR(php_sock, "Unable to connect address", errno);
 		close(php_sock->bsd_socket);
 		zval_ptr_dtor(return_value);
