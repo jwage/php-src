@@ -513,7 +513,7 @@ static ssize_t php_stdio_write_fifo(int fd, const char *buf, size_t count)
 /* The kernel has no preadv2(): that is true for every descriptor. That the
  * filesystem or the open file does not take RWF_NOWAIT (NFS, FUSE, O_DIRECT,
  * ...) is not, so it is remembered by the stream only. */
-static bool php_stdio_nowait_unsupported = false;
+static bool php_stdio_nowait_unsupported = false; /* read and set by any thread: atomically, relaxed (a flag that only goes false to true) */
 # endif
 #endif
 
@@ -533,7 +533,7 @@ static ssize_t php_stdio_read_fd(php_stdio_stream_data *data, char *buf, size_t 
 			}
 		} else {
 # if defined(__linux__) && defined(RWF_NOWAIT)
-			if (!php_stdio_nowait_unsupported && !data->nowait_unsupported) {
+			if (!__atomic_load_n(&php_stdio_nowait_unsupported, __ATOMIC_RELAXED) && !data->nowait_unsupported) {
 				struct iovec iov = {.iov_base = buf, .iov_len = count};
 				ssize_t ret = preadv2(data->fd, &iov, 1, -1, RWF_NOWAIT);
 
@@ -544,7 +544,7 @@ static ssize_t php_stdio_read_fd(php_stdio_stream_data *data, char *buf, size_t 
 					return php_stdio_io_offloaded(data->fd, buf, count, false);
 				}
 				if (errno == ENOSYS) {
-					php_stdio_nowait_unsupported = true;
+					__atomic_store_n(&php_stdio_nowait_unsupported, true, __ATOMIC_RELAXED);
 				} else if (errno == EOPNOTSUPP || errno == EINVAL) {
 					data->nowait_unsupported = true;
 				}
