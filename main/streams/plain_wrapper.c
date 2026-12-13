@@ -146,7 +146,9 @@ typedef struct {
 	unsigned no_forced_fstat:1;  /* Use fstat cache even if forced */
 	unsigned is_seekable:1;		/* don't try and seek, if not set */
 	unsigned nowait_unsupported:1; /* preadv2(RWF_NOWAIT) failed for this descriptor, read() it */
-	unsigned _reserved:25;
+	unsigned fifo_checked:1;	/* is_fifo is known */
+	unsigned is_fifo:1;			/* a pipe or FIFO: written when it is ready, see php_stdio_write_fifo() */
+	unsigned _reserved:23;
 
 	int lock_flag;			/* stores the lock state */
 	zend_string *temp_name;	/* if non-null, this is the path to a temporary file that
@@ -440,6 +442,73 @@ static ssize_t php_stdio_io_offloaded(int fd, void *buf, size_t count, bool writ
 	return ret;
 }
 
+/* A pipe is not written on a helper thread: a write that waits for a reader that
+ * does not read (a command that never reads its stdin, a sendmail that is slow to
+ * start) would hold the thread for as long as that lasts, and a few of those use up
+ * the whole pool that name lookups and waits for children need. The request waits
+ * for the pipe to be writable through the IO wait handler instead, and writes in
+ * pieces of PIPE_BUF, which cannot block once the pipe has said it is writable
+ * (it is writable when at least PIPE_BUF bytes fit). A piece is written without
+ * asking the handler as long as the pipe takes them, so a large write does not
+ * give way to the other requests once per 4 KiB, only when the pipe is full. */
+static bool php_stdio_is_fifo(php_stdio_stream_data *data)
+{
+	if (!data->fifo_checked) {
+		zend_stat_t sb;
+
+		data->is_fifo = zend_fstat(data->fd, &sb) == 0 && S_ISFIFO(sb.st_mode);
+		data->fifo_checked = 1;
+	}
+	return data->is_fifo;
+}
+
+static ssize_t php_stdio_write_fifo(int fd, const char *buf, size_t count)
+{
+	size_t done = 0;
+	int flags = fcntl(fd, F_GETFL);
+
+	if (flags >= 0 && (flags & O_NONBLOCK)) {
+		/* the caller polls: the write returns what fits, or EAGAIN */
+		return write(fd, buf, count);
+	}
+
+	while (done < count) {
+		struct pollfd p = {.fd = fd, .events = POLLOUT};
+		int n = poll(&p, 1, 0);
+
+		if (n == 0) {
+			if (done > 0) {
+				break; /* the pipe is full: the caller writes the rest when it is called again */
+			}
+			php_io_wait(fd, POLLOUT, -1);
+			continue;
+		}
+		if (n < 0 && errno != EINTR) {
+			break;
+		}
+		if (n > 0) {
+			size_t piece = count - done < PIPE_BUF ? count - done : PIPE_BUF;
+			ssize_t w = write(fd, buf + done, piece);
+
+			if (w < 0) {
+				if (errno == EINTR) {
+					continue;
+				}
+				if (done > 0) {
+					break; /* reported by the next call */
+				}
+				return -1;
+			}
+			done += (size_t) w;
+		}
+	}
+	if (done == 0) {
+		/* poll() failed: let write() say why */
+		return write(fd, buf, count);
+	}
+	return (ssize_t) done;
+}
+
 # if defined(__linux__) && defined(RWF_NOWAIT)
 /* The kernel has no preadv2(): that is true for every descriptor. That the
  * filesystem or the open file does not take RWF_NOWAIT (NFS, FUSE, O_DIRECT,
@@ -516,7 +585,13 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 		bytes_written = _write(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
 #else
 		if (!data->is_seekable && php_io_wait_can_yield()) {
-			bytes_written = php_stdio_io_offloaded(data->fd, (void *) buf, count, true);
+			if (php_stdio_is_fifo(data)) {
+				bytes_written = php_stdio_write_fifo(data->fd, buf, count);
+			} else {
+				/* a terminal, a device or a socket's descriptor: the write cannot be
+				 * polled for its size, so it runs on a helper thread */
+				bytes_written = php_stdio_io_offloaded(data->fd, (void *) buf, count, true);
+			}
 		} else {
 			bytes_written = write(data->fd, buf, count);
 		}
