@@ -171,15 +171,16 @@ static zend_function *pgsql_link_get_constructor(zend_object *object) {
 
 static void pgsql_link_free(pgsql_link_handle *link)
 {
-	PGresult *res;
-
-	/* Results that were not read are thrown away with the connection. Where other requests
-	 * run, a request that ends in the middle of a command (it timed out, or was cancelled)
-	 * must not hold them up by waiting for the server to finish it. */
-	while ((link->persistent || !php_io_wait_can_yield()) && (res = pgsql_next_result(link->conn))) {
-		PQclear(res);
-	}
-	if (!link->persistent) {
+	if (link->persistent) {
+		pgsql_make_idle(link->conn, CG(unclean_shutdown));
+	} else {
+		/* Results that were not read are thrown away with the connection. A request
+		 * that ends in the middle of a command (it timed out, or was cancelled) must
+		 * not wait for the server to finish it, and where other requests run, no
+		 * request waits at all. */
+		if (!CG(unclean_shutdown) && !php_io_wait_can_yield()) {
+			pgsql_drain_results(link->conn);
+		}
 		PQuntrace(link->conn);
 		PQfinish(link->conn);
 	}
@@ -324,11 +325,8 @@ static void php_pgsql_set_default_link(zend_object *obj)
 static void _close_pgsql_plink(zend_resource *rsrc)
 {
 	PGconn *link = (PGconn *)rsrc->ptr;
-	PGresult *res;
 
-	while ((res = pgsql_next_result(link))) {
-		PQclear(res);
-	}
+	pgsql_drain_results(link);
 	PQfinish(link);
 	PGG(num_persistent)--;
 	PGG(num_links)--;
@@ -383,9 +381,7 @@ static int _rollback_transactions(zval *el)
 		return -1;
 	}
 
-	while ((res = pgsql_next_result(link))) {
-		PQclear(res);
-	}
+	pgsql_make_idle(link, CG(unclean_shutdown));
 	if (PQtransactionStatus(link) != PQTRANS_IDLE) {
 		int orig = PGG(ignore_notices);
 		PGG(ignore_notices) = 1;
@@ -768,11 +764,7 @@ static void php_pgsql_do_connect(INTERNAL_FUNCTION_PARAMETERS, int persistent)
 				goto err;
 			}
 			if (connect_type & PGSQL_CONNECT_FORCE_NEW) {
-				PGresult *pg_result;
-
-				while ((pg_result = pgsql_next_result(le->ptr))) {
-					PQclear(pg_result);
-				}
+				pgsql_drain_results(le->ptr);
 				pgsql_reset(le->ptr);
 			}
 			/* ensure that the link did not die */
@@ -3408,9 +3400,7 @@ PHP_FUNCTION(pg_copy_to)
 
 	spprintf(&query, 0, "COPY %s TO STDOUT DELIMITER E'%c' NULL AS E'%s'", ZSTR_VAL(table_name), *ZSTR_VAL(pg_delimiter), pg_null_as);
 
-	while ((pgsql_result = pgsql_next_result(pgsql))) {
-		PQclear(pgsql_result);
-	}
+	pgsql_drain_results(pgsql);
 	pgsql_result = pgsql_exec(pgsql, query);
 	efree(query);
 
@@ -3445,9 +3435,7 @@ PHP_FUNCTION(pg_copy_to)
 							break;
 					}
 				}
-				while ((pgsql_result = pgsql_next_result(pgsql))) {
-					PQclear(pgsql_result);
-				}
+				pgsql_drain_results(pgsql);
 			} else {
 				PQclear(pgsql_result);
 				RETURN_FALSE;
@@ -3520,9 +3508,7 @@ PHP_FUNCTION(pg_copy_from)
 	}
 
 	spprintf(&query, 0, "COPY %s FROM STDIN DELIMITER E'%c' NULL AS E'%s'", ZSTR_VAL(table_name), *ZSTR_VAL(pg_delimiter), pg_null_as);
-	while ((pgsql_result = pgsql_next_result(pgsql))) {
-		PQclear(pgsql_result);
-	}
+	pgsql_drain_results(pgsql);
 	pgsql_result = pgsql_exec(pgsql, query);
 
 	efree(query);
@@ -3915,7 +3901,6 @@ static void php_pgsql_do_async(INTERNAL_FUNCTION_PARAMETERS, int entry_type)
 	zval *pgsql_link;
 	pgsql_link_handle *link;
 	PGconn *pgsql;
-	PGresult *pgsql_result;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_OBJECT_OF_CLASS(pgsql_link, pgsql_link_ce)
@@ -3954,9 +3939,7 @@ static void php_pgsql_do_async(INTERNAL_FUNCTION_PARAMETERS, int entry_type)
 			if (rc == 0) {
 				zend_error(E_WARNING, "cannot cancel the query: %s", err);
 			}
-			while ((pgsql_result = pgsql_next_result(pgsql))) {
-				PQclear(pgsql_result);
-			}
+			pgsql_drain_results(pgsql);
 			break;
 		}
 		default: ZEND_UNREACHABLE();

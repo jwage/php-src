@@ -67,6 +67,27 @@ static inline PGresult *pgsql_last_result(PGconn *conn)
 	return last;
 }
 
+/* Reads and throws away the results of the commands that were sent. False when the
+ * connection is in the middle of a COPY instead: PQgetResult() hands out the same
+ * COPY result again and again for as long as the copy goes on, so a loop that waits
+ * for NULL never ends (a request that is cut off in the middle of a COPY leaves its
+ * connection like that). Such a connection can only be reset or closed. */
+static inline bool pgsql_drain_results(PGconn *conn)
+{
+	PGresult *res;
+
+	while ((res = pgsql_next_result(conn))) {
+		ExecStatusType status = PQresultStatus(res);
+
+		PQclear(res);
+		if (status == PGRES_COPY_IN || status == PGRES_COPY_OUT || status == PGRES_COPY_BOTH) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
 /* PQflush() until everything is sent, in a connection that is in non-blocking
  * mode: 0 when done, -1 on error. With nothing to yield to, it sleeps between
  * attempts as before; otherwise it waits for the socket to take more (and reads
@@ -416,6 +437,18 @@ static inline void pgsql_reset(PGconn *conn)
 	pgsql_connect_job_do(&job);
 	if (job.result) {
 		pgsql_connect_finish(conn, true);
+	}
+}
+
+/* A connection that is kept (a persistent one) is made ready for the next request:
+ * what is left of its commands is read and thrown away. A request that was cut off
+ * (it timed out, or died) in the middle of a command must not wait for the server to
+ * finish it, and a connection in the middle of a COPY can not be drained at all: both
+ * get a new connection instead. */
+static inline void pgsql_make_idle(PGconn *conn, bool cut_off)
+{
+	if ((cut_off && PQtransactionStatus(conn) == PQTRANS_ACTIVE) || !pgsql_drain_results(conn)) {
+		pgsql_reset(conn);
 	}
 }
 

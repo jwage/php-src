@@ -757,9 +757,7 @@ void pgsqlCopyFromArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 	/* Obtain db Handle */
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	while ((pgsql_result = pgsql_next_result(H->server))) {
-		PQclear(pgsql_result);
-	}
+	pgsql_drain_results(H->server);
 	pgsql_result = pgsql_exec(H->server, query);
 
 	efree(query);
@@ -887,9 +885,7 @@ void pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	while ((pgsql_result = pgsql_next_result(H->server))) {
-		PQclear(pgsql_result);
-	}
+	pgsql_drain_results(H->server);
 	pgsql_result = pgsql_exec(H->server, query);
 
 	efree(query);
@@ -983,9 +979,7 @@ void pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 		RETURN_FALSE;
 	}
 
-	while ((pgsql_result = pgsql_next_result(H->server))) {
-		PQclear(pgsql_result);
-	}
+	pgsql_drain_results(H->server);
 
 	/* using pre-9.0 syntax as PDO_pgsql is 7.4+ compatible */
 	if (pg_fields) {
@@ -1029,9 +1023,7 @@ void pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 		}
 		php_stream_close(stream);
 
-		while ((pgsql_result = pgsql_next_result(H->server))) {
-			PQclear(pgsql_result);
-		}
+		pgsql_drain_results(H->server);
 		RETURN_TRUE;
 	} else {
 		php_stream_close(stream);
@@ -1074,9 +1066,7 @@ void pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	while ((pgsql_result = pgsql_next_result(H->server))) {
-		PQclear(pgsql_result);
-	}
+	pgsql_drain_results(H->server);
 
 	/* using pre-9.0 syntax as PDO_pgsql is 7.4+ compatible */
 	if (pg_fields) {
@@ -1112,9 +1102,7 @@ void pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 			}
 		}
 
-		while ((pgsql_result = pgsql_next_result(H->server))) {
-			PQclear(pgsql_result);
-		}
+		pgsql_drain_results(H->server);
 	} else {
 		pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, pdo_pgsql_sqlstate(pgsql_result));
 		PQclear(pgsql_result);
