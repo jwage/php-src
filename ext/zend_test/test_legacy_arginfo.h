@@ -1,5 +1,5 @@
 /* This is a generated file, edit test.stub.php instead.
- * Stub hash: b3c6209d96da50e9aa0e0dbd0ee5e9926d64be4d
+ * Stub hash: 4cd78963164741d397273b97cebb6629f0b65930
  * Has decl header: yes */
 
 #include "zend_constants.h"
@@ -23,6 +23,23 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_offload_sleep, 0, 0, 1)
 	ZEND_ARG_INFO(0, milliseconds)
 ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_io_wait_claim, 0, 0, 1)
+	ZEND_ARG_INFO(0, owner)
+	ZEND_ARG_INFO(0, handler)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_io_wait_release, 0, 0, 0)
+	ZEND_ARG_INFO(0, handler)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_io_wait_set, 0, 0, 1)
+	ZEND_ARG_INFO(0, handler)
+ZEND_END_ARG_INFO()
+
+#define arginfo_zend_test_io_wait_owner arginfo_zend_trigger_bailout
+
+#define arginfo_zend_test_io_wait_installed arginfo_zend_trigger_bailout
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_forward_reference, 0, 1, 1)
 	ZEND_ARG_INFO(1, value)
@@ -407,6 +424,11 @@ static ZEND_FUNCTION(zend_test_array_return);
 static ZEND_FUNCTION(zend_test_nullable_array_return);
 static ZEND_FUNCTION(zend_test_void_return);
 static ZEND_FUNCTION(zend_test_offload_sleep);
+static ZEND_FUNCTION(zend_test_io_wait_claim);
+static ZEND_FUNCTION(zend_test_io_wait_release);
+static ZEND_FUNCTION(zend_test_io_wait_set);
+static ZEND_FUNCTION(zend_test_io_wait_owner);
+static ZEND_FUNCTION(zend_test_io_wait_installed);
 static ZEND_FUNCTION(zend_test_forward_reference);
 static ZEND_FUNCTION(zend_test_compile_string);
 static ZEND_FUNCTION(zend_test_deprecated);
@@ -555,6 +577,11 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_FE(zend_test_nullable_array_return, arginfo_zend_test_nullable_array_return)
 	ZEND_FE(zend_test_void_return, arginfo_zend_test_void_return)
 	ZEND_FE(zend_test_offload_sleep, arginfo_zend_test_offload_sleep)
+	ZEND_FE(zend_test_io_wait_claim, arginfo_zend_test_io_wait_claim)
+	ZEND_FE(zend_test_io_wait_release, arginfo_zend_test_io_wait_release)
+	ZEND_FE(zend_test_io_wait_set, arginfo_zend_test_io_wait_set)
+	ZEND_FE(zend_test_io_wait_owner, arginfo_zend_test_io_wait_owner)
+	ZEND_FE(zend_test_io_wait_installed, arginfo_zend_test_io_wait_installed)
 	ZEND_FE(zend_test_forward_reference, arginfo_zend_test_forward_reference)
 	ZEND_FE(zend_test_compile_string, arginfo_zend_test_compile_string)
 #if (PHP_VERSION_ID >= 80400)
