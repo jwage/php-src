@@ -273,6 +273,19 @@ namespace {
     /** Installs an IO wait handler that returns early (with 0) after at most $chunk_ms when it is asked to sleep; null removes it. */
     function zend_test_io_wait_handler(?int $chunk_ms): void {}
 
+    /** Takes the IO wait hook as $owner with handler "a" or "b" (two handlers that poll()). */
+    function zend_test_io_wait_claim(string $owner, string $handler = "a"): bool {}
+
+    function zend_test_io_wait_release(string $handler = "a"): void {}
+
+    /** The hook installed the way an embedder that names nobody does: php_io_wait_set_handler(). */
+    function zend_test_io_wait_set(string $handler): bool {}
+
+    function zend_test_io_wait_owner(): ?string {}
+
+    /** Which handler is installed: "a", "b", "other" or null. */
+    function zend_test_io_wait_installed(): ?string {}
+
     function &zend_test_forward_reference(mixed &$value): mixed {}
 
     function zend_test_compile_string(string $source_string, string $filename, int $position): void {}

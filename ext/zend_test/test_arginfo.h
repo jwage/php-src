@@ -1,5 +1,5 @@
 /* This is a generated file, edit test.stub.php instead.
- * Stub hash: b3c6209d96da50e9aa0e0dbd0ee5e9926d64be4d
+ * Stub hash: 9a5927fdd7c4169f393ec920cd6644d04283dd91
  * Has decl header: yes */
 
 #include "zend_attributes.h"
@@ -24,13 +24,31 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_void_return, 0, 0, IS_VOID, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_offload_sleep, 0, 1, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO(0, milliseconds, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_io_wait_handler, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, chunk_ms, IS_LONG, 1)
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_offload_sleep, 0, 1, IS_VOID, 0)
-	ZEND_ARG_TYPE_INFO(0, milliseconds, IS_LONG, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_io_wait_claim, 0, 1, _IS_BOOL, 0)
+	ZEND_ARG_TYPE_INFO(0, owner, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, handler, IS_STRING, 0, "\"a\"")
 ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_io_wait_release, 0, 0, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, handler, IS_STRING, 0, "\"a\"")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_io_wait_set, 0, 1, _IS_BOOL, 0)
+	ZEND_ARG_TYPE_INFO(0, handler, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_io_wait_owner, 0, 0, IS_STRING, 1)
+ZEND_END_ARG_INFO()
+
+#define arginfo_zend_test_io_wait_installed arginfo_zend_test_io_wait_owner
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_forward_reference, 1, 1, IS_MIXED, 0)
 	ZEND_ARG_TYPE_INFO(1, value, IS_MIXED, 0)
@@ -337,8 +355,7 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_create_throwing_resource, 0, 0, 0)
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_get_open_basedir, 0, 0, IS_STRING, 1)
-ZEND_END_ARG_INFO()
+#define arginfo_get_open_basedir arginfo_zend_test_io_wait_owner
 
 #if defined(HAVE_LIBXML) && !defined(PHP_WIN32)
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_override_libxml_global_state, 0, 0, IS_VOID, 0)
@@ -488,6 +505,11 @@ static ZEND_FUNCTION(zend_test_nullable_array_return);
 static ZEND_FUNCTION(zend_test_void_return);
 static ZEND_FUNCTION(zend_test_offload_sleep);
 static ZEND_FUNCTION(zend_test_io_wait_handler);
+static ZEND_FUNCTION(zend_test_io_wait_claim);
+static ZEND_FUNCTION(zend_test_io_wait_release);
+static ZEND_FUNCTION(zend_test_io_wait_set);
+static ZEND_FUNCTION(zend_test_io_wait_owner);
+static ZEND_FUNCTION(zend_test_io_wait_installed);
 static ZEND_FUNCTION(zend_test_forward_reference);
 static ZEND_FUNCTION(zend_test_compile_string);
 static ZEND_FUNCTION(zend_test_deprecated);
@@ -645,6 +667,11 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_FE(zend_test_void_return, arginfo_zend_test_void_return)
 	ZEND_FE(zend_test_offload_sleep, arginfo_zend_test_offload_sleep)
 	ZEND_FE(zend_test_io_wait_handler, arginfo_zend_test_io_wait_handler)
+	ZEND_FE(zend_test_io_wait_claim, arginfo_zend_test_io_wait_claim)
+	ZEND_FE(zend_test_io_wait_release, arginfo_zend_test_io_wait_release)
+	ZEND_FE(zend_test_io_wait_set, arginfo_zend_test_io_wait_set)
+	ZEND_FE(zend_test_io_wait_owner, arginfo_zend_test_io_wait_owner)
+	ZEND_FE(zend_test_io_wait_installed, arginfo_zend_test_io_wait_installed)
 	ZEND_FE(zend_test_forward_reference, arginfo_zend_test_forward_reference)
 	ZEND_FE(zend_test_compile_string, arginfo_zend_test_compile_string)
 #if (PHP_VERSION_ID >= 80400)
