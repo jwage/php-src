@@ -17,6 +17,9 @@ PHP                                                                        NEWS
   . Added capitalization hints to "Unknown named parameter" errors.
     (Weilin Du)
   . Fixed AST export treating 0x7f as a valid name character. (Jorg Sowa)
+  . Added an IO wait hook (php_io_wait_claim(), php_io_wait_set_handler()) and
+    a pool of helper threads (php_offload_run()) that let a SAPI run other work
+    while PHP waits for IO. Nothing changes unless a SAPI installs a handler.
 
 - Curl:
   . Negative values for CURLOPT_POSTREDIR are now rejected, causing
