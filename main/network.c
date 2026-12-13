@@ -214,7 +214,9 @@ PHPAPI int php_network_getaddresses(const char *host, int socktype, struct socka
 	int n;
 #ifdef HAVE_GETADDRINFO
 # ifdef HAVE_IPV6
-	static int ipv6_borked = -1; /* the way this is used *is* thread safe */
+	/* every thread that makes the first call stores the same value: relaxed atomics make that
+	 * defined (ThreadSanitizer reports the plain int) at no cost */
+	static _Atomic int ipv6_borked = -1;
 # endif
 	struct addrinfo hints, *res, *sai;
 #else
@@ -238,18 +240,18 @@ PHPAPI int php_network_getaddresses(const char *host, int socktype, struct socka
 	 * static variable use is safe here since simple store or fetch operations
 	 * are atomic and because the actual probe process is not in danger of
 	 * collisions or race conditions. */
-	if (ipv6_borked == -1) {
+	if (atomic_load_explicit(&ipv6_borked, memory_order_relaxed) == -1) {
 		int s;
 
 		s = socket(PF_INET6, SOCK_DGRAM, 0);
 		if (s == SOCK_ERR) {
-			ipv6_borked = 1;
+			atomic_store_explicit(&ipv6_borked, 1, memory_order_relaxed);
 		} else {
-			ipv6_borked = 0;
+			atomic_store_explicit(&ipv6_borked, 0, memory_order_relaxed);
 			closesocket(s);
 		}
 	}
-	hints.ai_family = ipv6_borked ? AF_INET : AF_UNSPEC;
+	hints.ai_family = atomic_load_explicit(&ipv6_borked, memory_order_relaxed) ? AF_INET : AF_UNSPEC;
 # endif
 
 	if ((n = getaddrinfo(host, NULL, &hints, &res))) {
