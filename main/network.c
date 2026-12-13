@@ -1799,6 +1799,21 @@ PHPAPI struct hostent*	php_network_gethostbyname(const char *name) {
 #else
 	php_ghbn_args args;
 
+	if (!php_io_wait_can_yield()) {
+		/* nobody can run a request meanwhile, so the lookup needs no helper thread
+		 * and no private copy of the arguments: resolve in place */
+		int herr;
+
+		if (FG(tmp_host_buf)) {
+			free(FG(tmp_host_buf));
+		}
+		FG(tmp_host_buf) = NULL;
+		FG(tmp_host_buf_len) = 0;
+		memset(&FG(tmp_host_info), 0, sizeof(struct hostent));
+
+		return gethostname_re(name, &FG(tmp_host_info), &FG(tmp_host_buf), &FG(tmp_host_buf_len), &herr);
+	}
+
 	memset(&args, 0, sizeof(args));
 	if (strlen(name) >= sizeof(args.name)) {
 		h_errno = HOST_NOT_FOUND;
