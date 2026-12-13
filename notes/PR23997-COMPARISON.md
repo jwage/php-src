@@ -216,7 +216,7 @@ be met through 23997's hooks with a C provider that does what `php_scheduler_io_
 | curl | `curl_exec` via multi handle + `php_io_wait_handler` over `curl_multi_waitfds` (`php_curl_multi_wait_yielding`), `curl_multi_select` (io-extensions) | Yes, much more complete: `curl_exec()` drives `curl_multi_socket_action` and waits in one Any op of Poll ops + a timer (`interface.c:2609-2870`, gate `2932`), `CurlSocketPollWeakHandle`, freeze, `curl_multi_select()` | Yes. The multi loop is an fd-readiness wait with a timeout from inside a fiber, which is exactly what a POLL/ANY op is. |
 | ftp | `php_io_wait` at 5 `php_pollfd_for_ms` sites (`ftp.c`) (io-extensions) | **No** (`ext/ftp/ftp.c` still uses `php_pollfd_for_ms`, lines 313,1390,1413,1518,1820) | Yes if rebased onto `php_io_poll(NULL, fd, ev, &dl)`. |
 | PDO persistent connection rule | `pdo_dbh.c`: persistent off when `can_yield` (io-extensions); similarly `streamsfuncs.c` persistent sockets (io-standard) | **No** (only the freeze: a persistent stream used by a second fiber throws "Concurrent access") | Different mechanism: ours silently does not share; theirs errors. A worker-mode scheduler still needs the policy. |
-| proc_open / popen / exec | `exec.c`: spawn + `php_waitpid_yielding`; `proc_open.c`, `plain_wrapper.c` `php_stdio_pclose_run` offload | `proc_open` and `proc_close` hooked: `php_io_waitpid()` (`proc_open.c:260,306`), pipes made non-blocking/overlapped; **`exec()`, `shell_exec()`, `system()`, `passthru()`, `popen()` keep blocking** (RFC: "exec() and its siblings") | `proc_open`: yes (WaitPid op: a provider can answer with pidfd readiness). exec family: no. |
+| proc_open / popen / exec | `exec.c`: spawn + `php_waitpid_yielding`; `proc_open.c`, `plain_wrapper.c` `php_stdio_pclose_run` offload | `proc_open` and `proc_close` hooked: `php_io_waitpid()` (`proc_open.c:260,306`), pipes made non-blocking/overlapped; the `exec()` family now goes through `php_stream_popen()`, whose reads are READ ops and whose close waits with WAITPID (`exec.c`, `plain_wrapper.c`; corrected 2026-12-13 after a second read of the pinned head, 4c3a94e12d; an earlier version of this table said the exec family stays blocking, which was wrong) | Yes for `proc_open` and the exec family (WaitPid op: a provider can answer with pidfd readiness). Not covered: reaping an abandoned child when a request is torn down while the worker lives on (`php_waitpid_orphan`). |
 | flock (userland `flock()`) | `plain_wrapper.c` `php_flock_yielding` (io-streams) | No on POSIX (`flock_compat.c` change is Windows LockFileEx only, `ext/standard/flock_compat.c +42/-12`) | No. |
 | DNS | `main/network.c`: `getaddrinfo` and `gethostbyname_r` run on helper thread via `php_offload_run_copy`, numeric addresses in place (io-streams) | Yes: `php_io_getaddrinfo()` (`network.c:189`), `gethostbyname/gethostbyaddr` family in `dns.c:186,273,313` via `GetAddrInfo/GetNameInfo` ops | With a readiness-only provider these come back UNSUPPORTED and run synchronously (RFC table: "unsupported, or answered from a userland resolver"). To make them yield a C provider must run `getaddrinfo` itself, on a thread: that is our offload, there is no hook for it. `gethostbyname_r` path (`php_network_gethostbyname`) is not in the PR diff [unverified]. |
 | `sleep`, `usleep`, `time_nanosleep`, `time_sleep_until` | `php_io_sleep_ns` with handler `nfds == 0` | Yes: `php_io_sleep()` Timer op (`basic_functions.c:1147,1289`) | Yes. |
@@ -324,7 +324,7 @@ re-tries after a wake [read: `php_io_hooks.c:1218-1240`].
 
 What does not map today: everything that is not a stream/socket/curl wait.
 pgsql and pdo_pgsql (a large part of the value for database-bound workloads), mysqlnd's own
-`select()`, ftp, session flock and GC, `exec` family, `mail()`, plain-C blocking calls via
+`select()`, ftp, session flock and GC, `mail()` (its own popen), plain-C blocking calls via
 `php_offload_run`, `gethostbyname_r`. These stay our code (calling `php_io_poll(NULL, fd, ...)`
 where possible, see 5.2), or stay blocking. The offload pool has no counterpart.
 
@@ -353,7 +353,7 @@ base of 27k lines with ABI-break label. [read: labels include "ABI break"].
    installs one.
 5. A **name** in `php_io_hooks` for the error message when two owners meet (small).
 6. Hook points for what 23997 deliberately leaves blocking and we hook: `flock()` / session lock,
-   `exec` family/`popen`, `Io\Poll\Context::wait()` under a flag "yield to the provider when the
+   `Io\Poll\Context::wait()` under a flag "yield to the provider when the
    caller is itself inside a request that can suspend". The last is a policy decision for the authors.
 7. A `FG(io_*)` registration in our per-request state registry (our side, not theirs).
 
@@ -364,7 +364,7 @@ Replaced by 23997: `php_pollfd_for_yielding` in `main/network.c`/`xp_socket.c`/`
 `php_io_sleep_ns` code in `basic_functions.c`; `php_waitpid_yielding` for `proc_open`; the poll
 backends' `php_poll_yield_wait` (conflict, see 3 "Poll API"); `php_network_getaddrinfo` helper
 thread for getaddrinfo (only if the provider performs it). Kept: `php_offload.*`, `php_flock_yielding`,
-pgsql/pdo_pgsql async, session, mysqlnd_select, ftp, PDO persistence rule, exec/popen, mail. The
+pgsql/pdo_pgsql async, session, mysqlnd_select, ftp, PDO persistence rule, orphan reaping, mail. The
 claim/owner layer would become the provider-registration failure.
 
 ### 5.4 Overlap and conflict
@@ -437,7 +437,7 @@ through the handler, theirs adds sources/handles and restarts of interrupted wai
    public entry for them, and how should a handle be frozen (a PGconn)?
 6. `Io\Poll\Context::wait()` not being a hook point: is there a way for a provider to opt in so an
    event loop run by a request does not block other requests?
-7. Why is `flock()`, session locking and the `exec()` family excluded, and would patches that hook them
+7. Why is `flock()` and session locking excluded, and would patches that hook them
    (poll with NB and a Timer op) be welcome?
 8. Is the ior dependency final (bundled, vendored, or an external library), and can the hooks and
    the poll queue be reviewed and merged without it (the PR body says smaller PRs will follow; which order)?
