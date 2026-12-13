@@ -73,7 +73,7 @@ Helpers for code that waits:
 
 What does not use it (it blocks the whole process): CPU work, `include` of an
 uncompiled file, ldap, snmp, odbc, oci8, imap, sqlite, memcached and other
-libraries that do their own IO, and `socket_select`. BLOCKING-IO.md has the full
+libraries that do their own IO. BLOCKING-IO.md has the full
 list and what to do about each.
 
 ## Writing a runtime

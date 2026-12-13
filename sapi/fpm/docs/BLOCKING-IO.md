@@ -6,8 +6,8 @@ does not go through the scheduler blocks the whole child until it ends.
 Mechanisms:
 
 - **poll**: the wait is on a file descriptor, the scheduler polls it with the others.
-- **thread**: the call runs on a helper thread (`php_offload_run()`, at most 4
-  threads, started on first use inside the child) while the request is suspended.
+- **thread**: the call runs on a helper thread (`php_offload_run()`, at most
+  `worker.max_helper_threads` threads, 4 by default, started on first use inside the child) while the request is suspended.
 - **blocks**: nothing hooks it; every request of the child waits.
 
 | Call | How | Notes |
