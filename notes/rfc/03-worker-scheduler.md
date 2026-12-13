@@ -4,9 +4,39 @@ DRAFT. Not posted, not sent. Written 2026-12-13 from `topic/worker-scheduler`
 (`main/php_scheduler.c` 619 lines, `main/php_scheduler.h` 199 lines; merges
 `topic/io-hook` and `topic/request-state`).
 
-Tags: **[verified: where]** read at the named source (re-check before posting); **[code]**
-true of the branch tip; **[test: name]** backed by a test in the branch; **PENDING** not
-final. Claims about other projects that are not **[verified]** are not in the body.
+Tags: **verified** = confirmed by reading a public source or by a recorded run on the
+date given; **code** = true of the code at the named tip; **test** = covered by a named test
+that passed in the run named; **pending** = not done or not known. In the body the same
+tags appear inline as [verified: where], [code], [test: name], PENDING. Claims about
+another project that are not verified are not in the body; they are collected under
+"Unverified, do not use". See `REVIEW-GUIDE.md`.
+
+## Verified against
+
+Date: 2026-12-13. Base `a994c624f0` (php-src master when the work began; later master commits are not merged in).
+Branch `topic/worker-scheduler` tip 60158c572a (pushed; it merges `review/sched-base`, which
+holds `topic/io-hook` and `topic/request-state`; 6 files, +855/-1 against that base).
+Consumer and tests: `topic/fpm-worker` dbeb2fd7fb; integration `fpm-async` c4758cff73.
+Not in the pushed tips (local commits, not pushed): `bd23809ffe` (zend_test builds on
+Windows without the POSIX-only hook), `62162031a3` (C11 atomics instead of GCC builtins for the
+lazy fiber page size, which the pushed patch writes with `__atomic_*`), `5815703a30` (macOS
+environment access in `proc_open`). Statements about Windows and macOS rest on reading, not
+on a build.
+
+| # | Claim | Tag | Basis |
+|---|---|---|---|
+| 1 | `main/php_scheduler.c` is 619 lines and `php_scheduler.h` 199 | code | `wc -l` at 60158c572a |
+| 2 | The branch builds alone (debug NTS) and its suites pass with no failure beyond the known ones | verified | `Zend/tests`, `ext/zend_test`, `general_functions`: 6,218 run, 6,215 pass, 2 known failures; `sapi/fpm/tests` 149 of 149 pass; run 2026-12-13 |
+| 3 | The branch has no consumer and no test of its own | code | nothing in it calls `php_scheduler_init()` |
+| 4 | Behaviour of the scheduler (isolation, timeouts, hook ownership, unwinding, userland fiber) | test | the `worker-async-*.phpt` files of the FPM series; on the integration tip all pass except the reproduction of a known defect in the process-manager accounting (see `04`) |
+| 5 | A bailout (fatal error, timeout) in one of several suspended request fibers works | test | `worker-async-fatal-error.phpt`, `worker-async-timeouts.phpt`: under ThreadSanitizer they aborted with "can't find longjmp buf" until TSAN was told about fiber stack switches (annotation patch, `fe7ddc82ae`, in `topic/fpm-threads`); the cause was TSAN's bookkeeping and the same code passes under ASAN and in non-sanitizer builds |
+| 6 | No data race in the scheduler or its slot structures under ThreadSanitizer | verified (partial) | TSAN triage of 124 worker tests: no report involves `php_scheduler.c`; every report is in opcache, JIT, the fiber page size or the ext-parallel mutex. Run on 43d299b208 plus patches, not on c4758cff73 |
+| 7 | `max_execution_time` is counted per slice | code | `php_scheduler.c`; behaviour test in the FPM series |
+| 8 | Works under JIT | verified (partial) | worker tests with `opcache.jit` tracing and function: no new failure on NTS debug at c4758cff73; ZTS JIT not run |
+| 9 | Cost of the unused path | pending | the file compiles in; whole series is within noise (`BENCHMARKS.md`), this piece alone is not measured |
+| 10 | Whether it can run on the Scheduler ABI, or beside it | pending | not tried |
+| 11 | macOS, BSD builds; Windows (compiles to nothing) | pending | not built |
+| 12 | A second consumer | pending | none written |
 
 ## Kind of proposal, and the main problem
 
@@ -87,17 +117,37 @@ Released versions are unaffected. Next minor only (8.7 at the time of writing).
 - **SAPIs:** inert until a SAPI calls it. FPM is the first user. A second in-tree user does
   not exist; a port of an out-of-tree SAPI exists as a prototype that is not reviewable
   here [unverified for anyone else; do not cite in the post].
-- **Opcache/JIT:** none known; not tested **PENDING**.
+- **Opcache/JIT:** none known. The FPM worker tests passed with `opcache.jit` set to
+  tracing and to function on an NTS debug build of the integration tip (no new failure);
+  ZTS with JIT was not run **PENDING**.
 - **Platforms:** Linux aarch64, NTS and ZTS built and tested. Uses `zend_hrtime()`, `poll()`
   through `php_poll2()`, fibers and `ZEND_TLS`; no atomics or pthread calls. macOS and BSD:
   not built. Windows: compiles to nothing.
-- **Performance:** unused path **PENDING** (a SAPI that does not call it pays nothing at
-  runtime; the file is compiled in). Used path: see `04-fpm-worker-mode.md` (**PENDING**).
+- **Performance:** a SAPI that does not call it pays nothing at runtime; the file is
+  compiled in. The integrated series is within noise on the unused path (`BENCHMARKS.md`:
+  `Zend/bench.php` -0.6 % (-2.1 to +0.9) and +0.5 % (-0.9 to +1.9), Symfony page in classic
+  FPM -1.0 % on the median, binary +0.08 % to +0.29 %); this piece alone and ZTS are not
+  measured. Used path: `04-fpm-worker-mode.md` and `BENCHMARKS.md` (async rows); the cost of
+  one switch is not isolated.
 - **Security:** one process serves the requests of a thread; see `04` threat model.
 - **Maintenance:** 818 lines. It is the one place where "what happens at a wait" lives
   once the hook is installed.
 
-## Open Issues
+## Relationship to Io\Poll and the Scheduler ABI RFC
+
+- **Io\Poll.** The scheduler waits with `php_poll2()`, a thin wrapper over `poll(2)` from
+  `main/php_network.h`, not with `php_poll_*` (`main/php_scheduler.c`, `php_scheduler_io_wait()`
+  and the main loop) [code]. It does not use the Polling API's backends. Moving its wait
+  to the poll context API is part of open question 1 of `01-io-wait-hook.md`.
+- **Scheduler ABI RFC and php-src PR 22561** [verified: draft v0.9, PR open, 2026-12-12].
+  The ABI lets one extension register a scheduler through engine notification points. This
+  scheduler is a C module for SAPIs: it creates its own fiber contexts and does not register
+  with the ABI. Overlap: both decide who runs next. Difference: this one also owns the
+  FastCGI-side steps listed above. Open: could this module be a scheduler registered through
+  the ABI, and could both be loaded (the hook has one owner, `php_scheduler` today). A comparison of
+  the two is the first thing to do after the private contact.
+
+## Open Questions during discussion (to be empty at the vote)
 
 1. No second consumer in tree (see above).
 2. Could this scheduler be written on top of the Scheduler ABI, and could both be active in
@@ -119,6 +169,16 @@ Per-thread schedulers sharing one run queue; a scheduler built on the Scheduler 
 
 Only if posted as its own RFC: primary Yes/No/Abstain, 2/3. If folded into `04`, it is one
 vote with that RFC.
+
+## Rejected Features
+
+None yet. Not included: a PHP-visible fiber or coroutine API; preemption; a scheduler that
+shares one run queue across threads.
+
+## Changelog
+
+* 2026-12-13 0.1: Initial draft (not published). Counts and results re-verified against
+  tip 60158c572a.
 
 ---
 

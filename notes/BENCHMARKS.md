@@ -423,8 +423,54 @@ The classic and worker rows use the ZTS build with `worker.threads` unset, the
 rows of the first tables use the NTS build; do not mix the two tables. The
 "OS threads" count of a pool includes the helper threads of each child.
 
-## Not measured
+## Unused path: the results as they stand (2026-12-13)
 
-Worker mode on a CPU-bound page (all rows are equal there), tail latency under
-overload, a ReactPHP setup with its own worker supervisor, and any application
-that is not this one page.
+Release NTS `-O2`, the integrated series (`fpm-async`, built before the three commits of
+2026-12-13 listed below) against upstream `a994c624f0`, one 14-core container, alternating
+runs, paired ratio ours / base with the 95 % interval:
+
+| measurement | ours / base | 95 % interval | distinguishable from noise |
+|---|---:|---|---|
+| `Zend/bench.php`, two sets, 60 runs each | -0.6 %, +0.5 % | -2.1 to +0.9, -0.9 to +1.9 | no |
+| `Zend/micro_bench.php`, two sets, 40 runs each | -2.0 %, +1.2 % | -4.8 to +0.9, -3.5 to +6.0 | no |
+| `file_get_contents`, `fread`, `fwrite`, `flock`, `usleep(0)` | -1.3 % to +0.2 % | each contains 0 | no |
+| numeric `gethostbyname()`, first build | +5.9 % | +4.4 to +7.5 | yes, 27 ns per call; fixed |
+| numeric `gethostbyname()`, after the fix, 24 pairs | +0.1 % | -0.6 to +0.9 | no |
+| Symfony page, nginx and FPM, classic mode, 5 rounds | -1.0 % (median) | spread 7 % between rounds | resolves about 4 % |
+| `php -n -r ''` start-up | +0.8 % (median) | spread 3 % between blocks | no |
+| binary size, `php` / `php-fpm` | +0.29 % / +0.08 % (file) | | text +0.42 % / +0.56 % |
+
+Limits: one container, a timer with two speed modes, one compiler, one extension set; the
+results are not split per piece of the series.
+
+## What has not been measured
+
+- **The unused path on ZTS.** Every number above is NTS. The ZTS rows elsewhere in this file
+  are worker rows, not a comparison with the base.
+- **The tips after the benchmark build.** Three commits landed afterwards and were not
+  re-measured: the ThreadSanitizer annotation in `Zend/zend_fibers.c` (compiled only under
+  `__SANITIZE_THREAD__`), the relaxed-atomic lazy page size in the same file (executes once
+  per fiber creation), and the relaxed-atomic read of the `preadv2` flag in
+  `plain_wrapper.c` (on the plain file read path). All three are expected to be small; none
+  is measured.
+- **Isolation cost under load.** The price of suspending and resuming a request (the loop
+  over the registry entries at every switch) is not isolated: not per switch, not as a
+  function of the number of registered entries, not with many requests in flight. The
+  throughput rows include it but do not separate it.
+- **Threads under load.** `worker.threads` was measured on one IO-bound page only (the
+  `worker.threads` section above). Not measured: a CPU-bound page, overload and tail latency,
+  the cost of every thread of every child polling one listening socket (the wake-up on a new
+  connection), thread counts beyond one 14-core machine, ThreadSanitizer or JIT under real
+  load.
+- Worker mode on a CPU-bound page (all rows are equal there), a hello-world request, and any
+  application that is not this one page.
+- JIT: the worker tests ran with `opcache.jit` tracing and function on an NTS debug build, a
+  correctness run; no JIT benchmark.
+- macOS, BSD, Windows; musl.
+- Third-party extensions (xdebug, New Relic, pcov, Swoole) loaded.
+- A ReactPHP setup with its own worker supervisor.
+- Known defect that affects a measurement: with `worker.concurrency` above 1, `pm = ondemand`
+  and `pm = dynamic` do not reap or trim idle children (see `rfc/04-fpm-worker-mode.md`). The
+  `worker.threads` rows use `pm = static` and are not affected; the process manager setting
+  of the other tables is not recorded in this file, so whether they are affected is not
+  stated.

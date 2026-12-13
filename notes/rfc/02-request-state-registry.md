@@ -1,14 +1,41 @@
 # Piece 2: Request state registry and worker lifecycle API
 
 DRAFT. Not posted, not sent. Written 2026-12-13 from `topic/request-state`
-(66 files, about +4,830/-4 against the merge base; `main/php_request_context.c` 880
+(67 files, +4,830/-4 against the merge base; `main/php_request_context.c` 880
 lines, `main/php_request_context.h` 218, `main/php_worker.c` 231, `main/php_worker.h`
 119, about 27 extension source files, 7 phpt files).
 
-Tags: **[verified: where]** read at the named source (re-check before posting);
-**[code]** true of the branch tip; **[test: name]** backed by a test in the branch;
-**PENDING** not final. Claims about other projects that are not **[verified]** are not in
-the body; see "Unverified, do not use".
+Tags: **verified** = confirmed by reading a public source or by a recorded run on the
+date given; **code** = true of the code at the named tip; **test** = covered by a named test
+that passed in the run named; **pending** = not done or not known. In the body the same
+tags appear inline as [verified: where], [code], [test: name], PENDING. Claims about
+another project that are not verified are not in the body; they are collected under
+"Unverified, do not use". See `REVIEW-GUIDE.md`.
+
+## Verified against
+
+Date: 2026-12-13. Base `a994c624f0` (php-src master when the work began; later master commits are not merged in).
+Branch `topic/request-state` tip 06e1eb6f4c (pushed; the tests below ran on this tip). The
+integration branch `fpm-async` c4758cff73 contains it. Not in the pushed tips (local commits, not pushed): `bd23809ffe` (zend_test builds on
+Windows without the POSIX-only hook), `62162031a3` (C11 atomics instead of GCC builtins for the
+lazy fiber page size, which the pushed patch writes with `__atomic_*`), `5815703a30` (macOS
+environment access in `proc_open`). Statements about Windows and macOS rest on reading, not
+on a build.
+
+| # | Claim | Tag | Basis |
+|---|---|---|---|
+| 1 | The branch builds alone and its suites pass with no failure beyond the known four | verified | debug NTS, 17,714 tests run, 17,698 pass, 4 known failures (the base has the same); suites: Zend, tests/, zend_test, standard, mbstring, session, sockets, zlib, pgsql, pdo_pgsql, spl, pcre, date, json, intl, openssl, opcache, mysqli, soap, gmp, filter, phar, posix, libxml, tidy, odbc, gettext. Run 2026-12-13 |
+| 2 | One conformance case per registry entry; an entry without `scope` is `E_CORE_ERROR` | test | `request_state_conformance.phpt`, `request_state_scope_required.phpt` (passed in that run) |
+| 3 | `arginfo_zpp_mismatch` tests do not call the no-argument `zend_test_request_idle_pair` | code | the skip list in `arginfo_zpp_mismatch.inc` (06e1eb6f4c); this was a real failure found on the combined tree and fixed |
+| 4 | `ZEND_MODULE_API_NO` and the `Zend/` headers are unchanged by the branch | code | `git diff upstream-base topic/request-state -- Zend/zend_modules.h` is empty; no struct member is added; whether policy still expects a bump: pending |
+| 5 | ZTS: the registry works on ZTS builds | verified | the worker and thread suites on ZTS (`04`, `05`) pass using it; the branch alone on ZTS was not run: pending |
+| 6 | Cost of the unused path | verified (partial) | the integrated series is indistinguishable from noise (`BENCHMARKS.md`); the registry alone is not measured: pending |
+| 7 | Cost of one suspend/resume pair and its growth with the number of entries | pending | not measured (isolation cost under load is a listed gap) |
+| 8 | 21 of 68 bundled extensions needed a change, 19 more work with a stated limit | code | `EXTENSION-STATUS.md` counted 2026-12-13; reviewed by reading, exercised only where a test is named |
+| 9 | Thread-local boot state of every entry under ZTS | pending | only `spl` checked |
+| 10 | Windows, macOS, BSD builds | pending | not built |
+| 11 | php-src CI matrix | pending | CI has never run on the fork |
+| 12 | Objections of the True Async threads and the Scheduler ABI draft as summarised | verified | pages read 2026-12-12; re-read before posting |
 
 ## Kind of proposal
 
@@ -192,8 +219,9 @@ The next minor (8.7 at the time of writing). No claim for any earlier version.
 ## Unaffected PHP Versions
 
 Released versions are unaffected. The change is source-compatible for extensions built
-against the current ABI except for the ZEND_MODULE_API_NO bump that any new struct member
-in `main/` would bring [unverified: check whether the module API number changes].
+against the current ABI: the branch adds no struct member and does not change
+`ZEND_MODULE_API_NO` [code: `Zend/zend_modules.h` is not in the diff]. Whether the project
+expects a bump for new `main/` API is **pending**.
 
 ## RFC Impact
 
@@ -230,11 +258,19 @@ thread-local boot state; the other entries with boot state are not all checked
 
 ### Performance
 
-- Unused path: **PENDING** (planned: `Zend/bench.php`, `micro_bench.php`, a Symfony page,
-  NTS and ZTS, alternating runs). The unused cost is the registration in MINIT and one
-  startup/shutdown call; nothing runs per request unless a SAPI calls it.
+- Unused path: the cost is the registration in MINIT and one startup/shutdown call; nothing
+  runs per request unless a SAPI calls it. Measured on the whole integrated series, not on
+  this branch alone (release NTS, alternating runs, paired ratio ours / base, 95 %
+  interval): `Zend/bench.php` -0.6 % (-2.1 to +0.9) and +0.5 % (-0.9 to +1.9);
+  `Zend/micro_bench.php` -2.0 % (-4.8 to +0.9) and +1.2 % (-3.5 to +6.0); Symfony page in
+  classic FPM -1.0 % on the median (the test resolves about 4 %); CLI start-up +0.8 % on the
+  median within a 3 % spread; binary +0.29 % (`php`), +0.08 % (`php-fpm`) in file size
+  (`BENCHMARKS.md`). Not measured: ZTS, this branch alone, the tips after the benchmark
+  build.
 - Used path: the save and restore is a loop over the registry per switch.
-  **PENDING:** per-switch cost not measured.
+  **Not measured:** the cost of one switch, and how it grows with the number of registered
+  entries or with many requests in flight. The throughput rows in `BENCHMARKS.md` include
+  it (one switch per wait) but do not isolate it.
 
 ### Security and threat model
 
@@ -248,7 +284,21 @@ request can use all the CPU, exhaust `memory_limit` for the others, or crash eve
 New files: about 1,450 lines. Future core or extension changes that add request state must
 add an entry; the conformance test and the debug audit make a missing one visible.
 
-## Open Issues
+## Relationship to Io\Poll and the Scheduler ABI RFC
+
+- **Io\Poll.** Unrelated layer: the registry does not wait for anything. The poll backends
+  register one `shared` entry so that they are listed [code].
+- **Scheduler ABI RFC and php-src PR 22561** [verified: RFC draft v0.9, PR open, read
+  2026-12-12]. Its per-coroutine storage moves values that an extension chooses to store
+  per coroutine. The registry describes the state of a request that core and extensions
+  already hold, including module globals, and moves it as a whole. They address different
+  layers; a scheduler written on the ABI could call `php_request_context_suspend()` and
+  `_resume()` at its switch points, but nobody has tried it.
+- **Request lifecycle hooks for worker SAPIs** (a separate proposal, from another project,
+  seen as a draft) overlaps the lifecycle half of this RFC (`php_worker_*`) [unverified: not
+  read in detail; see "Unverified, do not use"].
+
+## Open Questions during discussion (to be empty at the vote)
 
 1. Whether `reset` should align with request lifecycle hooks proposed elsewhere
    [unverified: a lifecycle-hook proposal for worker SAPIs exists outside php-src; not read].
@@ -279,8 +329,9 @@ Branch `topic/request-state` <PR URL>. Tests: `request_state_conformance.phpt` (
 entry; fails for an entry without a case and lists modules with `RSHUTDOWN` and no entry),
 `request_state_scope_required.phpt`, `request_idle_pair.phpt`,
 `request_release_superglobals.phpt`, `request_state_reset_{mbregex,phar,snmp}.phpt`.
-Results of these on the branch alone: **PENDING** (last full run was on the integrated
-tree: no failures in them). CI matrix: **PENDING**.
+Results of these on the branch alone (debug NTS, 2026-12-13): no failure in them; 17,714
+tests run in total, 4 known failures that the base also has (see "Verified against"). ZTS
+on the branch alone: **PENDING**. CI matrix: **PENDING** (CI has never run on the fork).
 
 ## References
 
@@ -289,11 +340,14 @@ working notes (`notes/rfc-material/REQUEST-CONTEXT.md`, `ISOLATION.md`, `EXTENSI
 
 ## Rejected Features
 
-None yet.
+None yet. Considered while writing and not included: a registry that changes behaviour
+by `scope` (kept report-only, see the table above); per-extension reset functions called
+by name from the SAPI.
 
 ## Changelog
 
-0.1 draft.
+* 2026-12-13 0.1: Initial draft (not published). Counts and results re-verified against
+  tip 06e1eb6f4c.
 
 ---
 
@@ -323,4 +377,7 @@ None yet.
   [unverified].
 - That any named framework passes its own tests in a worker with this registry
   [unverified: only the measurement above and the FPM tests exist].
-- Module API number impact (see "Unaffected PHP Versions") [unverified].
+- Whether policy expects a module API number bump for new `main/` API (see "Unaffected PHP
+  Versions") [unverified].
+- The shape and status of the request lifecycle hooks proposal for worker SAPIs from another
+  project [unverified].

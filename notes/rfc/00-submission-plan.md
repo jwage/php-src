@@ -1,105 +1,194 @@
 # Submission plan
 
-DRAFT, 2026-12-13. Nothing here has been posted or sent. All contact text is a draft for
-the author to edit and send himself. Roles are used instead of names.
+DRAFT, updated 2026-12-13. Nothing here has been posted or sent. All contact text is a draft
+for the author to edit and send. Roles are used instead of names.
 
-Tags as in the other files: **[verified: where]**, **[code]**, **[test]**, **PENDING**.
+Tags: **verified** = read at a public source or recorded in a run, date given; **code**;
+**test**; **pending**. Inline: [verified: where], [code], [test: name], PENDING. See
+`REVIEW-GUIDE.md` for what they mean.
 
-## Order and dependencies
+## Process facts that set the calendar
+
+Source: the feature proposals policy of the PHP project (`php/policies`,
+`feature-proposals.rst`), fetched 2026-12-13 [verified]; the voting policy and the 2025
+RFCs on discussion and voting, read 2026-12-12 [verified]. Re-read all of them on the day
+of posting; they changed in 2025 and may change again.
+
+| Rule | Value | Tag |
+|---|---|---|
+| Announcement | the RFC is announced on the internals list by an author, with an `[RFC]` subject prefix; the clock starts at the list post, not at the wiki edit | verified |
+| Cooldown period | 14 days after a Major change to the text, 7 days after a Minor change, none for editorial changes. Whether the first announcement counts as a Major change is read from the wording, not stated | verified / reading |
+| Intent to vote | announced 2 to 7 days before the vote opens | verified |
+| Vote length | 14 to 28 days | verified |
+| Blackout | a vote must not start or end between 2026-12-17 00:00 UTC and 2027-01-10 00:00 UTC | verified |
+| Majority | primary vote 2/3 of Yes and No, Abstain ignored; secondary votes by plurality | verified |
+| After the vote opens | no Major or Minor text change | verified |
+| Rejected proposals | wait 6 months or need a substantial change | verified |
+| Who votes | php.net VCS account holders who contributed code, plus community representatives they choose | verified |
+| RFC page and wiki account | needs a wiki account; whether RFC karma is already granted to the author's account is not known | pending |
+| When a plain pull request suffices | the feature proposals policy says nothing. The 2025 release-process RFC says a feature may be proposed as a GitHub PR unless a core developer objects, and that user-facing language changes always need an RFC. Whether that RFC is in effect in practice is not verified | pending |
+| Feature freeze of the next release | not looked up; the RFC how-to mentioned a mid-August cut-off | pending |
+
+Weekdays: 2026-12-13 is a Sunday; 2027-01-10 is a Sunday.
+
+## Earliest feasible dates, given today is 2026-12-13
+
+Counting only the rules above and assuming the drafts are posted without any later Major
+change (one Major change restarts a 14-day cooldown, a Minor change a 7-day one):
+
+| Step | Theoretical earliest | Recommended earliest | Why |
+|---|---|---|---|
+| Private contact (drafts below, sent by the author) | 2026-12-14 | 2026-12-14 to 2026-12-20 | needs no calendar; answers are the input to everything else |
+| Discussion start (post on internals) | 2026-12-14 | 2027-01-12 (Tuesday) | the checklist is not done (CI never ran, unused-path ZTS, renames, Windows build, the defect in `04`); a post just before the holidays gets less reading |
+| End of cooldown | 2026-12-28 | 2027-01-26 | 14 days after the start |
+| Intent to vote mail | 2027-01-03 to 2027-01-08 (for a vote on 2027-01-10) | from 2027-01-26 | 2 to 7 days before the vote; not before the cooldown ends |
+| Vote opens | 2027-01-10 00:00 UTC (the first instant after the blackout, as the wording reads) | 2027-01-28 at the earliest | cannot start in the blackout; a vote that started before 2026-12-17 would have had to end before it, impossible with 14 days |
+| Vote closes | 2027-01-24 to 2027-02-07 | 2027-02-11 at the earliest | 14 to 28 days |
+
+These are lower bounds. Comparable proposals took much longer: the Polling API thread ran
+from 2025-10-30 to a vote opening 2026-05-20, about 6.5 months; the URL parsing API about a
+year [verified: RFC pages and threads, read 2026-12-12]. Plan for months per piece and for
+text changes during the discussion; each Major one costs 14 days. A vote that does not
+reach a clear 2/3 is not repeated for 6 months without substantial change, so count the
+likely votes before calling one (a 54 % result failed in the past).
+
+Suggested order in time (all dates are targets, not promises):
+
+1. 2026-12-14 to 2026-12-20: private contacts; fix the defect and finish the checklist for
+   piece 1 on the branches.
+2. 2027-01-12 or later: piece 1 post (PR plus internals note; RFC text ready, see below).
+3. About 4 to 6 weeks later: piece 2 as an RFC, once the questions on piece 1 are settled.
+4. After pieces 1 and 2 have been discussed for at least a month, and preferably after piece
+   1 is decided: piece 4 (with the scheduler as a section) as an RFC.
+5. After piece 4's vote: piece 5.
+6. Small independent fixes (below) whenever they are ready.
+
+## Pieces: form, order, dependencies
 
 | # | Piece | Branch | Depends on | Form | Draft |
 |---|---|---|---|---|---|
-| 1 | IO wait hook and helper pool, call sites | io-hook, io-streams, io-standard, io-extensions, io-pgsql | none | PR plus internals post (RFC if asked) | `01-io-wait-hook.md` |
-| 2 | Request state registry, worker lifecycle | request-state | none (independent of 1) | RFC (PR text also given) | `02-request-state-registry.md` |
-| 3 | SAPI-neutral scheduler | worker-scheduler | 1, 2 | not alone: section of 4, or with a zend_test consumer | `03-worker-scheduler.md` |
-| 4 | FPM worker mode and async worker mode | fpm-worker | 1, 2, 3 | RFC | `04-fpm-worker-mode.md` |
-| 5 | `worker.threads` | fpm-threads | 4 | RFC, own vote | `05-fpm-threads.md` |
-| 6 | Foreign-thread fix and tests | parallel-compat | 5 | commit in 5 plus a php-src-runnable test | `06-parallel-compat.md` |
+| 1 | IO wait hook and helper pool, call sites | io-hook, io-streams, io-standard, io-extensions, io-pgsql | none | PR plus internals post; RFC text ready (`01` Part D) because about 30 extension files will draw a request for one | `01-io-wait-hook.md` |
+| 2 | Request state registry, worker lifecycle | request-state | none (independent of 1) | RFC (C API only, so a PR is allowed by the unverified 2025 policy, but 27 extensions change and it needs a sponsor) | `02-request-state-registry.md` |
+| 3 | SAPI-neutral scheduler | worker-scheduler | 1, 2 | not alone; a section of 4 | `03-worker-scheduler.md` |
+| 4 | FPM worker mode and async worker mode | fpm-worker | 1, 2, 3 | RFC (new PHP function in FPM, new pool directives: user-facing) | `04-fpm-worker-mode.md` |
+| 5 | `worker.threads` | fpm-threads | 4 | RFC with its own primary vote (or a secondary vote in 4) | `05-fpm-threads.md` |
+| 6 | Foreign-thread fix and tests | parallel-compat | 5 | plain PR as a commit of 5, with a test that needs no ext-parallel | `06-parallel-compat.md` |
+
+Which piece is eligible for a plain pull request under the 2025 release-process policy
+(unverified in practice): 1 (C API only, no PHP symbol); 6 (a bug fix); the two Zend
+commits `fe7ddc82ae` (TSAN fiber annotations) and `5228502b7c` (race-free fiber page size),
+which stand alone and help upstream under ThreadSanitizer. Pieces that need an RFC: 4 and 5
+(user-facing function and directives); 2 is C API only but large and is better as an RFC;
+3 is not submitted alone. Whichever the policy says, ask on internals first which form
+the maintainers want; a core developer may ask for an RFC for piece 1 as well.
 
 Pieces 1 and 2 can go in either order or in parallel; post 1 first because it is the least
 visible and is the base of the rest. Each later piece quotes the earlier ones as merged or
-as under discussion, never as given.
+as under discussion, never as given. Present the whole plan once, before piece 1, so
+reviewers see where it goes.
 
-## Decisions needed from the author before anything is posted
+## Decisions still open (author)
 
-1. Real name, email and wiki account for the RFC author line (the RFC process requires a
-   wiki account and karma [verified: wiki.php.net RFC how-to, as read for `RFC-LESSONS.md`]).
-2. Whether piece 1 is posted as a PR first or as an RFC first.
-3. Whether piece 3 is folded into 4 (recommended) or gets a zend_test consumer.
-4. Whether piece 6 is folded into 5 (recommended).
-5. Whether to name the in-progress upstream work in the posts (see "Contacts").
-6. Timing: not between about 20 December and 6 January; discussion of at least two weeks
-   before a vote.
+1. Real name, email and wiki account for the RFC author line; whether RFC karma exists for
+   that account (the user can already vote).
+2. Piece 1: PR first or RFC first (see the table above).
+3. `struct pollfd` or `php_poll_*` as the signature of the hook (`01`, open question 1).
+   Ask the Polling API author before posting.
+4. Fold the scheduler (3) into the FPM RFC (4) (recommended) or give it a `zend_test`
+   consumer.
+5. Fold the foreign-thread fix (6) into the threads RFC (5) (recommended).
+6. History: the topic branches are merge-heavy (syncs, review bases). A PR to php-src wants
+   a clean series. Decide whether to rebuild linear branches on a new base and, only on the
+   fork, force-push; no rewrite of any pushed branch without a separate decision. New
+   branches are needed for php/php-src in any case.
+7. Contact with the Polling API author, the Fibers authors and the Scheduler ABI RFC
+   author: drafts below; the author sends them.
+8. Whether to name the in-progress upstream work (Scheduler ABI, PR 22538, IO hooks said to
+   exist in other work) in the posts.
+9. What goes on the branches before posting: the idle accounting fix and the `worker-gap-*`
+   tests (`04`); the three local portability commits; the reconciliation of the page-size
+   atomic (GCC builtins pushed, C11 atomics local).
+10. Target version (8.7 as read from master today, or later) and the answer to the
+    global-state-under-suspension objection (opt-in per pool).
+11. Whether the notes branch and PR #13 stay public.
 
 ## Before each piece
 
 ### All pieces
 - Rebase or merge on current upstream master; re-run the full relevant suites; keep logs.
-- Re-verify every **[verified]** claim against its source on the day of posting; update dates.
-- Check the PHP version targeted (master's version at the time) and the PHP release schedule
-  for feature freeze [verified: wiki.php.net release process page, to be re-read].
+- Re-verify every **verified** claim against its source on the day of posting; update dates.
+- Read the live policy again: cooldown, intent to vote, blackout.
+- Check the target version and the release schedule for feature freeze.
 - `git diff --check`, no references to files that are not in the tree, no personal names.
-- Remove the **PENDING** markers only by filling in measured numbers with their logs.
+- Remove a **PENDING** marker only by filling in a measured number with its log.
+- Get CI to run: it has never run on the fork. Without it the Windows, macOS, 32-bit, ASAN
+  and ZTS jobs of php-src are unknown.
 
 ### Piece 1
-- Benchmark the unused path (`Zend/bench.php`, `micro_bench.php`, one framework page; NTS and
-  ZTS; alternating runs). Needed for the "no change" claim.
+- Unused path: measured on NTS release (within noise except one fixed path). Missing: ZTS,
+  and a re-measure on the tip that will be posted.
 - Write the two missing tests: `php_offload_run()` and curl with an early-returning handler.
-- CI of the series alone (branches in order); at least Linux NTS/ZTS, ASAN if possible.
-- Build on macOS and a BSD if available; Windows build of the stubs.
-- Decide `struct pollfd` against `php_poll_*` signature.
-- Private contact (draft below) with the owner of the Polling API and the author of the
-  Scheduler ABI PR, before posting.
+- CI of the series alone (branches in order).
+- Build on macOS and a BSD if available; Windows build of the stubs and of the atomics.
+- Decide `struct pollfd` against `php_poll_*`.
+- Read the IO hooks that other core developers are said to have implemented before posting.
+- Private contact (drafts below).
 
 ### Piece 2
-- Unused-path benchmark; per-switch cost measurement.
+- Per-switch cost measurement; unused-path number for the branch alone.
 - List which entries need `ZEND_TLS` boot state under ZTS (only `spl` checked).
-- Module API number question (see 02) answered.
+- Module API number: the branch does not touch it; confirm what policy expects.
 - Maintainer heads-up for the ~27 extensions, sent as one message listing the entries.
 
 ### Piece 3 / 4
-- Re-run the benchmark table on a quiet machine with a script that is committed somewhere
-  reproducible; add hello-world and CPU-bound rows.
-- Explain or fix the opcache-restart test flakiness (3 to 7% under load).
+- Re-run the headline benchmark table with the committed scripts; add hello-world and
+  CPU-bound rows.
+- Put the idle accounting fix and its test on the branch.
+- Decide whether the `worker-gap-*` tests (failure cases, FastCGI input) go on the branch.
+- Explain the opcache-restart test flake (3 to 7 % under load, not reproduced in three runs).
 - Search public code for an existing `php_worker_handle_request` symbol.
 - Re-read the early-bootstrap FPM pull request and write the answer to its concerns.
-- Locate the sanitizer and fuzzing reports, or drop the claim (the draft already does).
 - Test matrix with commonly used extensions (xdebug, newrelic, pcov), or state "untested".
-- FPM maintainer heads-up before the RFC (see draft below).
+- FPM maintainer heads-up before the RFC.
 
 ### Piece 5
-- A CPU-bound benchmark of threads against processes; TSAN re-run on the branch alone.
+- CPU-bound benchmark of threads against processes; TSAN re-run on c4758cff73 and on the
+  branch alone.
 - Decide the vote form (separate RFC or secondary vote).
 
 ### Piece 6
-- A test that does not need ext-parallel; TSAN shutdown failure diagnosed or documented.
+- A test that does not need ext-parallel.
 
 ## Contacts (drafts, never sent)
 
 Contact is private and only about the shape, not to ask for votes. The drafts are text for
-the author to edit; the recipients' roles are given, names are not.
+the author to edit; the recipients' roles are given, names are not. A private reply is
+never quoted as an endorsement. Summarise any substantive answer on the list or in the
+Changelog so the record is public.
 
-**To the author of the Scheduler ABI RFC / PR (role: engine-level scheduler proposer)**
+**To the author of the Scheduler ABI RFC (role: engine-level scheduler proposer).** The opening is the overlap in purpose and the wish to avoid surprising them.
 
-> Hi, I have been working on a separate set of changes in the same area and would like to
-> avoid surprising you. I plan to propose (1) an IO wait hook, a function pointer with poll()
-> semantics that a SAPI or one extension can claim, and (2) a registry of per-request state
-> so a SAPI can set a request aside, then an FPM worker mode built on both. None adds PHP
-> symbols. I read your RFC and PR: as I understand it your ABI provides the engine
-> notification points and leaves IO blocking, so the hook looks complementary, but I may be
-> wrong about how a scheduler on your ABI would want to be told about waits. Could we
-> compare the two for ten minutes, by mail or call? I would rather change my proposal than
-> have two incompatible ones. Thanks.
+> Hi, thank you for the note that your scheduler RFC is separate and that you are open to
+> collaborating. I have been working on a separate set of changes in the same area and would
+> like to avoid surprising you. I plan to propose (1) an IO wait hook, a function pointer
+> with poll() semantics that a SAPI or one extension can claim, and (2) a registry of
+> per-request state so a SAPI can set a request aside, then an FPM worker mode built on both.
+> None adds PHP symbols other than one function in FPM. I read your RFC and PR: as I
+> understand it your ABI provides the engine notification points and leaves IO blocking, so
+> the hook looks complementary, but I may be wrong about how a scheduler on your ABI would
+> want to be told about waits. Could we compare the two for ten minutes, by mail or call? I
+> would rather change my proposal than have two incompatible ones.
 
-**To the author of the IO-hooks pull request that is a prerequisite for the above (role:
-author of PR 22538)**
+**To the authors of any existing IO hook work (roles: the Polling API author and a Fibers
+author; whether such work exists is not known).**
 
-> Hi, I saw your pull request about signal handlers around restarted syscalls and the note
-> that IO hooks are in progress. I have a hook with poll() semantics (draft attached/linked).
-> Is yours in the same space? If so I would like to look at yours before posting so the two
-> do not collide, and I am happy to drop mine if yours covers it.
+> Hi, I saw php-src PR 22538 about signal handlers around restarted syscalls with a note
+> that IO hooks are in progress. I have a hook with poll() semantics (draft linked). Is
+> there work in the same space? If so I would like to read it before posting so the two do
+> not collide, and I am happy to drop mine if it covers the same ground.
 
-**To the FPM maintainers (role: sapi/fpm maintainer)**
+**To the FPM maintainers (role: sapi/fpm maintainer; may be the same person as the Polling
+API author).**
 
 > Hi, I would like to propose an opt-in FPM mode: a pool with worker.script runs a script once
 > per child and hands it requests through php_worker_handle_request(), optionally several
@@ -110,7 +199,7 @@ author of PR 22538)**
 > useful.
 
 **To the maintainer of the Polling API (role: Polling API author)**: one paragraph asking
-whether the hook should be expressed through `php_poll_*` (open issue 1 of piece 1).
+whether the hook should be expressed through `php_poll_*` (open question 1 of piece 1).
 
 **To the ext-parallel maintainer (role: extension maintainer)**: only if piece 6 is posted;
 tell them the rule and ask whether the extension should pass a flag instead of copying
@@ -119,23 +208,36 @@ tell them the rule and ask whether the extension should pass a flag instead of c
 ## Pre-flight checklist for each posting (copy per piece)
 
 - [ ] Draft re-read as a stranger: every term defined, every claim has a test, a source or a
-      PENDING marker.
+      PENDING marker; the "Verified against" block is current for the tip being posted.
 - [ ] No claim about another project that is not tagged and re-verified today.
 - [ ] Non-goals state: no new userland async API.
-- [ ] BC, performance, security, unaffected versions, open issues, future scope present.
-- [ ] Prior discussion section reflects the current state of the Scheduler ABI PR, PR 22538
-      and the Polling API.
-- [ ] Branch builds and passes in CI on its own, in order.
+- [ ] BC, performance (including cost when unused), security, impact on extensions, SAPIs,
+      Opcache and JIT, ZTS and platforms, Open Questions, Rejected Features, Future Scope,
+      Changelog, voting wording present.
+- [ ] Relationship to `Io\Poll` and the Scheduler ABI RFC reflects the current state of the
+      RFC, PR 22561, PR 22538 and the Polling API (re-read them).
+- [ ] Branch builds and passes in CI on its own, in order. (Never run yet.)
 - [ ] UPGRADING, UPGRADING.INTERNALS and NEWS in the branch describe exactly this piece.
-- [ ] Author line, wiki account, discussion thread plan; a second person has read it.
-- [ ] Not within two weeks of the freeze or the year end; "intent to vote" mail drafted.
+- [ ] Author line, wiki account, RFC karma, discussion thread plan; a second person has read it.
+- [ ] Subject line starts with `[RFC]`; announced by an author on internals; the clock starts
+      at that post.
+- [ ] Cooldown: 14 days after a Major change, 7 after a Minor one; a text change restarts it.
+- [ ] Intent to vote mail drafted; sent 2 to 7 days before the vote.
+- [ ] Vote dates: 14 to 28 days; does not start or end between 2026-12-17 and 2027-01-10;
+      not near the feature freeze.
+- [ ] Likely votes counted; the secondary votes (names) fixed before the vote opens.
+- [ ] Open Questions section empty; no text change after the vote opens.
+- [ ] Discussion and vote archive links added to the RFC.
 - [ ] Private contacts sent by the author (not by an agent) and answered or waited on.
+- [ ] Nothing from `TRADERSPOST-OVERLAP-SCAN.md` or any private analysis in the text.
 
 ## Facts to keep straight
 
 - True Async RFC: canceled; 1.6 vote started 2025-11-19 and stopped 2025-11-23; 1.7 never
   voted [verified: wiki page and externals.io, 2026-12-12].
-- Scheduler ABI RFC: draft; PR 22561 open [verified, 2026-12-12].
+- Scheduler ABI RFC: draft v0.9; PR 22561 open, created 2026-07-02 [verified, 2026-12-12].
 - PR 22538 (signal handlers before syscall restart): open draft [verified, 2026-12-12].
 - Polling API: accepted and in the base [verified].
+- CI has never run on the fork; the public fork branches are the only copy of the work
+  that is visible.
 - Everything about other servers' internals: [unverified], not in the bodies.

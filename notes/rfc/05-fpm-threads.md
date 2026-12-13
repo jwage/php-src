@@ -1,13 +1,42 @@
 # Piece 5: `worker.threads`, several PHP threads per FPM child (ZTS only)
 
 DRAFT. Not posted, not sent. Written 2026-12-13 from `topic/fpm-threads`
-(about +2,590/-43 on top of `topic/fpm-worker` in 43 files; `fpm_worker.c` +409 lines,
-`fpm_request.c` +278; 21 `worker-threads-*.phpt` files).
+(+2,625/-51 on top of `topic/fpm-worker` in 44 files; `fpm_worker.c` +409 lines,
+`fpm_request.c` +278; 21 `worker-threads-*.phpt` files; the branch also carries two small
+`Zend/zend_fibers.c` commits for ThreadSanitizer and the lazy page size, see below).
 
-Tags: **[verified: where]** read at the named source (re-check before posting);
-**[code]** true of the branch tip; **[test: name]** backed by a test in the branch;
-**PENDING** not final. Claims about other projects that are not **[verified]** are not in
-the body.
+Tags: **verified** = confirmed by reading a public source or by a recorded run on the
+date given; **code** = true of the code at the named tip; **test** = covered by a named test
+that passed in the run named; **pending** = not done or not known. In the body the same
+tags appear inline as [verified: where], [code], [test: name], PENDING. Claims about
+another project that are not verified are not in the body; they are collected under
+"Unverified, do not use". See `REVIEW-GUIDE.md`.
+
+## Verified against
+
+Date: 2026-12-13. Base `a994c624f0` (php-src master when the work began; later master commits are not merged in).
+Branch `topic/fpm-threads` tip 5228502b7c (pushed): `topic/fpm-worker` plus the
+`worker.threads` commits plus `fe7ddc82ae` (tell ThreadSanitizer about fiber stack switches)
+and `5228502b7c` (lazy fiber page size with relaxed atomics). Integration `fpm-async`
+c4758cff73. Per-branch results ran at the earlier tip b2b43d4401, before those two commits.
+Not in the pushed tips (local commits, not pushed): `bd23809ffe` (zend_test builds on
+Windows without the POSIX-only hook), `62162031a3` (C11 atomics instead of GCC builtins for the
+lazy fiber page size, which the pushed patch writes with `__atomic_*`), `5815703a30` (macOS
+environment access in `proc_open`). Statements about Windows and macOS rest on reading, not
+on a build.
+
+| # | Claim | Tag | Basis |
+|---|---|---|---|
+| 1 | The branch builds alone on NTS and ZTS and passes: `sapi/fpm/tests` NTS 237 of 237, ZTS 255 of 255; `ext/zend_test` 177 of 178 on both (the failure is the known `system_id_reinitialization`) | verified | per-branch run 2026-12-13, debug builds |
+| 2 | On c4758cff73: `sapi/fpm/tests` as a normal user ZTS 245 pass / 0 fail / 39 skip; `Zend/tests/fibers` ZTS 122 of 122 | verified | fresh debug build 2026-12-13 |
+| 3 | A value of `worker.threads` above 1 on NTS is a startup error | test | `worker-threads-nts.phpt` (passes as a normal user; as root it fails for path reasons) |
+| 4 | The 21 `worker-threads-*.phpt` tests pass under ThreadSanitizer with the suppression file and the two Zend patches | verified | 39 worker tests (threads, io, parallel-sync, async-fatal-error): zero TSAN reports; 4 failures that are not product defects (parallel-sync and two PostgreSQL timing tests under TSAN; one leftover port bind). Run on 43d299b208 with the patches applied as files; **not re-run on c4758cff73** |
+| 5 | Every TSAN race report is in code this series does not own, except one fixed here | verified | triage of 20 report files (124 worker tests): opcache statistics counters and interned strings, `zend_jit_deactivate`, `zend_fiber_get_page_size` (upstream, made reachable by threads; fixed by `5228502b7c`), ext-parallel `Sync` recursive mutex (documented limit), and `php_stdio_nowait_unsupported` (this series; fixed by `b79f2ed6bd` in piece 1). None involves `php_scheduler.c`, the fiber slot structures or the FPM thread state |
+| 6 | `worker.threads` beats processes for CPU-bound requests | pending | no CPU-bound benchmark exists; on the IO-bound benchmark page threads do not beat fibers (see Performance) |
+| 7 | Behaviour under load with `worker.threads` above 1 beyond the tests | pending | not measured; TSAN not run under real load; JIT with threads not run |
+| 8 | musl, macOS, BSD | pending | not built (musl handled by the 8 MiB stack rule, untested) |
+| 9 | php-src CI matrix | pending | CI has never run on the fork |
+| 10 | Lock-free page size compiles with MSVC | pending | the pushed patch uses `__atomic_*`; an unpushed commit uses C11 atomics; the two have to be reconciled |
 
 ## Kind of proposal
 
@@ -48,8 +77,8 @@ error. The default of 1 changes nothing.
 Fibers overlap waiting but run one thread of PHP code at a time. Threads let CPU-bound
 requests run in parallel inside one process, sharing one opcache and the code loaded by the
 engine, instead of one process per core. Whether this pays against more processes depends on
-the workload; it is not measured here (**PENDING**: needs a CPU-bound workload; see
-Performance).
+the workload. On the IO-bound benchmark page threads did not beat fibers (see Performance);
+a CPU-bound workload is not measured (**PENDING**).
 
 ### Non-goals
 
@@ -143,12 +172,22 @@ Released versions, NTS builds, and pools that do not set `worker.threads` are un
   NTS and ZTS) [code: working notes' `STATUS.md`].
 - **SAPIs:** FPM only.
 - **Opcache/JIT:** an opcache restart needs every thread to end its script, so every thread
-  boots the application again. JIT: not tested **PENDING**.
+  boots the application again. JIT: the worker tests ran under JIT on an NTS build only; ZTS
+  with JIT and TSAN with JIT were not run **PENDING**. The TSAN reports of opcache and JIT
+  statistics are in upstream code and are suppressed in the notes' suppression file.
 - **Platforms:** Linux aarch64 ZTS built and tested. Needs `max_execution_timers` so that
   `max_execution_time` is per thread; a build without it refuses the setting. macOS, BSD:
   not built.
-- **Performance:** **PENDING.** No CPU-bound benchmark of threads against processes exists
-  yet.
+- **Performance:** one IO-bound page (`pg_sleep` 20 ms, `wrk -t4 -c128`, ZTS release,
+  three rounds per row, `BENCHMARKS.md`): 16 workers reach 752 requests/s as processes and
+  754 as threads, with 302 and 213 MB; 4 x 1 x 32 (four children, fibers only) 6,110 and
+  4 x 4 x 8 6,120, 1 x 16 x 8 6,112, all at the limit of the shared machine, the first with
+  109 MB and the others 196 to 223 MB. Threads therefore saved memory against processes and
+  added nothing over fibers on this page. 1 x 64 x 8 (512 in flight, 128 connections) was 5 %
+  slower with a higher p99, cause not investigated. **Not measured:** a CPU-bound page,
+  overload, thread counts beyond one machine of 14 cores, the cost of the shared-socket
+  wake-up, and `worker.threads` with the unused path (NTS builds refuse it; the ZTS
+  unused path against the base is not measured).
 - **Security:** everything in piece 4 applies to the whole child, now across threads.
   Threads isolate PHP's own state; they do not isolate memory. A crash ends every thread; a
   bug in a non-thread-safe extension can corrupt another thread's data. A request that uses
@@ -159,20 +198,53 @@ Released versions, NTS builds, and pools that do not set `worker.threads` are un
 
 ## Tests, sanitizers
 
-21 `worker-threads-*.phpt` files [test]. Under ThreadSanitizer, on the integrated tree, the
-`worker-threads-*` tests ran with 19 passed, 2 skipped and no reports after one IPv6-probe
-race was fixed (piece 1) [code: working notes' `STATUS.md`; **PENDING**: re-run on this
-branch alone and keep the log]. The `worker-parallel-*` tests fail under ThreadSanitizer at
-shutdown (the exit takes 10 s); not diagnosed (see `06-parallel-compat.md`).
+21 `worker-threads-*.phpt` files [test]. ThreadSanitizer (ZTS, ext-parallel built with
+TSAN), 2026-12-13, on 43d299b208 with the patches below applied:
 
-## Open Issues
+- **Longjmp aborts.** Eight tests (`worker-async-fatal-error`, `-terminate-once`, `-timeouts`,
+  `worker-io-pg-timeouts`, `-copy`, `-abort`, `worker-parallel-terminate`, `-execution-time`)
+  aborted with "can't find longjmp buf". Cause: ThreadSanitizer keeps one list of `setjmp`
+  buffers per thread and Zend does not tell it about fiber stack switches, so with two or
+  more suspended request fibers the first bailout discards the others' buffers. A pure C
+  reproduction with two `ucontext` contexts aborts the same way and passes once
+  `__tsan_create_fiber` and `__tsan_switch_to_fiber` are used. The commit `fe7ddc82ae`
+  (27 lines, `Zend/zend_fibers.c`, under `__SANITIZE_THREAD__` only) does that; with it the
+  worker tests of that build passed (63 pass, 0 fail, 14 skip) with no longjmp report. It
+  affects no non-TSAN build.
+- **Shutdown failures of 15 `worker-parallel-*` tests.** Not a product defect: the FPM
+  master's SIGTERM reaches a child whose disposition is the default, which Zend signals
+  perform by `sigaction(SIG_DFL)` and `raise()`; under TSAN the `raise()` does not end the
+  process, so the child lives until the master's SIGKILL after `process_control_timeout`
+  (10 s in `worker-parallel.inc`) while the tester waits 3 s. With the timeout at 1 s, 13 of
+  the 15 pass; the setting was not committed.
+- **Data races.** Triage in "Verified against", claim 5. Suppressions:
+  `notes/tools/worker-threads-tsan.supp` (opcache statistics and interned strings, the JIT
+  profile counter, the ext-parallel `Sync` mutex; the entry for `zend_fiber_get_page_size`
+  is no longer needed after `5228502b7c`).
+- **Result.** 124 worker tests: 102 pass, 15 fail (13 shutdown timing above, 2 PostgreSQL
+  timing under TSAN), 0 longjmp reports. With the suppression file and both patches, 39
+  selected worker tests: zero TSAN reports.
+- **Not covered:** TSAN on `c4758cff73` itself, with JIT, with `worker.threads` above 1
+  under real load, and reports outside `sapi/fpm/tests/worker-*`.
+
+## Relationship to Io\Poll and the Scheduler ABI RFC
+
+Not directly relevant: this piece changes how many PHP threads a child runs, not how a
+request waits. The hook is installed once for the process before the threads start
+(`01-io-wait-hook.md`, claim of ownership), and each thread has its own scheduler
+(`03-worker-scheduler.md`). The Scheduler ABI RFC [verified: draft v0.9, PR 22561 open,
+read 2026-12-12] does not mention a per-thread SAPI model that was found; whether a scheduler
+on it would run per thread is not known.
+
+## Open Questions during discussion (to be empty at the vote)
 
 1. `setlocale()` / `putenv()` with threads: documented, not fixed.
 2. Scoreboard and process-manager decisions at 1/N load (every child counts as busy).
 3. `request_slowlog_timeout` unsupported.
 4. Wake-up cost of all threads on one socket: unmeasured.
 5. musl and macOS: untested.
-6. A benchmark that shows when threads beat processes.
+6. A benchmark that shows when threads beat processes (the IO-bound page does not).
+7. Which atomic form to use for the lazy page size so that it compiles everywhere.
 
 ## Future Scope
 
@@ -185,16 +257,23 @@ majority; its own vote, after piece 4's.
 
 ## Patches and Tests
 
-Branch `topic/fpm-threads` <PR URL>. Tests above. CI matrix **PENDING**.
+Branch `topic/fpm-threads` <PR URL>. Tests above. CI matrix **PENDING** (CI has never run on
+the fork).
 
 ## References
 
 Working notes: `notes/rfc-material/{README,THREAT-MODEL,ISOLATION}.md`,
 `notes/tools/check-zts-statics.php`, `notes/tools/worker-threads-tsan.supp`.
 
+## Rejected Features
+
+None yet. Considered and not included: per-thread locale; refusing `setlocale()` with threads
+(see "Design decisions" above); one listening socket per thread.
+
 ## Changelog
 
-0.1 draft.
+* 2026-12-13 0.1: Initial draft (not published). ThreadSanitizer results and the two Zend
+  commits added; line counts re-measured.
 
 ---
 

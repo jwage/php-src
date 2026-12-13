@@ -4,6 +4,22 @@ Result of reading each bundled extension for three things: state that outlives a
 blocking IO that would hold a child in async worker mode, and state two overlapping requests would corrupt.
 *Reviewed* means read, not exercised: only the extensions with a test named below have one.
 
+Verification state, 2026-12-13 (integration tip c4758cff73 and the per-branch runs of the
+topic branches): the suites of the extensions below ran with no failure beyond the four that
+also fail on the base build (`Zend/tests/stack_limit/gh16041_002` without phpdbg,
+`ext/zend_test` `system_id_reinitialization`, two `ext/mysqli` tests): standard, sockets,
+session, zlib, curl, mbstring, pgsql, pdo_pgsql, mysqli, mysqlnd, openssl, bz2, ftp, pdo,
+spl, pcre, date, json, intl, opcache, soap, gmp, filter, phar, posix, libxml, tidy, odbc,
+gettext. `Zend/tests/fibers` passes 122 of 122 on NTS and ZTS. The worker tests passed with
+`opcache.jit` set to tracing and to function (NTS debug; ZTS with JIT not run). ThreadSanitizer
+over the worker tests shows races only in opcache statistics and interned strings, the JIT
+profile counter, the lazy fiber page size (fixed) and the ext-parallel mutex (documented);
+none in an extension row below. ASAN and UBSAN over the worker tests: no report. No status
+below changed because of these runs. Still untested: loaded third-party extensions (xdebug,
+New Relic, pcov, Swoole), macOS, BSD, Windows, ZTS ASAN, loaded JIT on ZTS. The
+`worker-opcache-restart-siblings` flake (3 to 7 % under load) was not reproduced in three
+full suite runs and is unexplained.
+
 Status: **fixed** = changed on this branch; **ok** = nothing to change; **limit** = works, with the limit stated; **open** = known gap.
 
 | Extension | Status | Blocking IO | Notes |

@@ -125,6 +125,20 @@ registry with suspend, resume and reset per entry (`main/php_request_context.h`)
 the ABI offers a per-coroutine storage keyed by id. How they would meet is not
 designed.
 
+## Notes of 2026-12-13
+
+- **php-src PR 22561 is the Scheduler ABI.** The pull request "Zend async Scheduler ABI",
+  created 2026-07-02, open when read, belongs to the RFC "Concurrency Support in the PHP
+  Engine" [source: the PR page and the RFC page, read 2026-12-12]. Its file count and size
+  are as stated by those pages on the day read (100 and 142 files in two readings) and are
+  not re-measured here.
+- **PR 22538** ("Execute signal handlers before restarting syscalls", open draft when read)
+  [source, read 2026-12-12]. Its description is the only public statement about IO hooks
+  that was found; this work did not read its code.
+- **PR 23997** was given to this work as a related number without a description; it has not
+  been read and nothing is said about it here [unknown].
+- Whether other IO hook work exists beyond what is public is not known to this work [unknown]. It feeds the contacts in `rfc/00-submission-plan.md` and the "Relationship" sections of the drafts.
+
 ## True Async
 
 The True Async RFC is marked canceled on its wiki page (version 1.7, voting not
@@ -136,6 +150,76 @@ objections raised against it that concern shared global state while a request is
 suspended do apply here; the answer given is `ISOLATION.md` (what is switched,
 what is shared, generated from the registry) and `THREAT-MODEL.md`, and the
 explicit list in `SUSPENSION-POINTS.md`.
+
+### TrueAsync, built and run (2026-12-13)
+
+Built and run on macOS (arm64, NTS debug, no io_uring), small scripts, not benchmarks. Labels:
+[ran] executed here, [read] read in source only, [unverified] not checked.
+
+**Builds and tests**
+
+- The core branch `async-core-io` (`834811f2d8`, 2026-10-01) builds and passes its 61 scheduler
+  ABI tests, but the extension at `main` (`4dabad8778`) does not compile against it. The
+  extension pins `async-core-io-2026-10-13-9` (`0cea21ffd4`); everything else used that
+  core [ran].
+- Pinned core: `ext/test_scheduler` 115 of 115 pass; core IO hook and poll tests 143 pass,
+  1 fail (`poll_signal_handle_exec.phpt`, not investigated), 38 skip [ran].
+- Extension suite: 2020 pass, 93 fail, 109 skip, 4 xfail of 2226. 60 failures are
+  `fs_watcher` (unsupported on macOS), the rest are Poll-queue versus Ring differences
+  (mostly "Concurrent access to a stream", which its README lists as a limit). None is in
+  scheduler, await, scope, channel, gc or context [ran]. Not the CI configuration (Linux,
+  ZTS, io_uring).
+
+**Which waits overlap inside one script** (a ticker coroutine shows overlapped or blocked) [ran]
+
+| Overlaps | Blocks everything |
+|---|---|
+| delay, sleep, usleep, socket reads, curl, `file_get_contents` over http, `exec`, `shell_exec`, `proc_open`, `popen`, `stream_select`, mysqli, pdo_mysql | `gethostbyname` (serial), `flock`, regular-file read and write, sqlite busy timeout, CPU loops |
+
+DNS and regular files are what its Ring is meant to take on Linux; that was not checked
+without the Ring [unverified].
+
+**State between coroutines.** Coroutines of one script share the output-buffer stack,
+`ini_set` values, error handlers, rng, cwd, `$_SERVER`, `$_GET`, `error_get_last()`,
+`$GLOBALS` and statics [ran]. This work isolates per request instead. They are different
+layers: coroutines inside one request against requests inside one process.
+
+**Server use.** No FPM, FastCGI or worker integration exists in the extension. Under
+`php -S`, three 200 ms waits inside one request overlap (about 205 ms) but four concurrent
+requests took 0.87 s, served one at a time [ran].
+
+**As an ABI provider.** A 278-line throwaway provider (10 of 22 slots; a fiber per
+coroutine, a poll loop shaped like `php_scheduler.c`, per-coroutine state swap) ran five
+overlapping 100 ms waits in 101 ms and woke an fd wait [ran]. It does not use
+`php_io_wait_claim()` (our hook API and their ABI header are on different branches), would
+not pass the core's 115 tests and leaves a 16-byte debug-build leak. A provider passing
+those tests is about the size of the reference (about 2,200 lines) [read].
+
+Mapping of the six notifications [read]: launch to the worker script as main coroutine;
+enqueue to slot start and poll ready; suspend to `php_scheduler_io_wait`; foreign fiber
+declined; defer is new code (no microtask queue here); shutdown to ending one request.
+Kept in such a layering: the poll loop, slots, SAPI ops, the request-state registry swapped
+at the provider's switch points. Changed: the engine behaves differently while a provider
+is active (GC runs in a coroutine, `pcntl_fork` throws), one provider per process (so not
+together with `true_async`), our `zend_bailout` unwind would become graceful cancellation.
+
+Conclusion for this work: possible as a mechanism, not worth replacing `php_scheduler.c`.
+If the ABI lands, a thin provider in front of the same loop, slots and registry is the
+route.
+
+**IO hooks compared** [read; ran where noted]. Theirs: typed completion operations (poll,
+read, write, getaddrinfo, waitpid, fsync and others) with queues and a Ring, and an
+edge/level registration layer; a second user of one stream gets an Error. Ours: a
+`poll()`-shaped readiness handler, a named owner claim, an offload thread pool, polling
+for `flock` and `waitpid`; it also covers pgsql, ftp and FastCGI, which theirs does not
+[read]. They use different APIs at the same call sites, each allows one owner per process
+with different objects, and readiness differs from completion. The only merge path found
+is making our handler a provider of their hook, which would make this work depend on that
+hook PR as well as the ABI PR.
+
+**Not verified:** everything on Linux, with ZTS or with the Ring; pgsql, TLS and ftp under
+the extension; FPM with the extension; a provider linked against our real hook API; our own
+rows in the comparison were taken from these notes and not re-run.
 
 ## ext-parallel
 

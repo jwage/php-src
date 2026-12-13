@@ -18,6 +18,9 @@ documentation that belongs in php-src (`NEWS`, `UPGRADING`,
 | `ECOSYSTEM-COMPATIBILITY.md` | Experiments with Revolt, Amp, ReactPHP and Symfony |
 | `LANGUAGE-PRECEDENTS.md` | How other languages make blocking code cooperative (claims marked verified, unverified or inferred) |
 | `reactphp-experiment/` | Experiment code |
+| `rfc/00-submission-plan.md` | Process rules (cooldown, intent to vote, vote window, holiday blackout), earliest feasible dates, form and order per piece, open decisions, contact drafts, pre-posting checklist |
+| `rfc/01-io-wait-hook.md` to `rfc/06-parallel-compat.md` | Drafts of the six proposals. Each has a "Verified against" block (tip, date, tagged claims), Relationship to Io\Poll and the Scheduler ABI RFC, Impact, BC, cost when unused, Open Questions, Rejected Features, Future Scope and Changelog. Not posted |
+| `rfc/REVIEW-GUIDE.md` | How to comment on the drafts, how claims are tagged, what is decided and what is open |
 | `rfc-material/IO-HOOK.md` | Specification of the IO wait hook, including who owns a wait |
 | `rfc-material/REQUEST-CONTEXT.md` | Request context design, rules for SAPI and module authors, portability |
 | `rfc-material/EXTENSION-AUTHORS.md` | Guide for extension authors: request-state safety and the blocking-IO check |
@@ -37,4 +40,4 @@ to themselves. To run one, copy it back to that directory of a checkout
 `ISOLATION_MD`). Their comments still use the old `sapi/fpm/...` paths.
 
 Claims marked unverified in these files have not been checked against a
-primary source.
+primary source. Nothing in `rfc/` has been posted or sent; the drafts are for review.

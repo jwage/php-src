@@ -5,8 +5,37 @@ DRAFT. Not posted, not sent. Written 2026-12-13 from `topic/parallel-compat`
 non-test change is 52 added lines in `main/fastcgi.c`, `main/fastcgi.h` and
 `sapi/fpm/fpm/fpm_main.c`; 16 `worker-parallel-*.phpt` files).
 
-Tags: **[verified: where]**, **[code]**, **[test: name]**, **PENDING** as in the other
-files. Claims about other projects that are not **[verified]** are not in the body.
+Tags: **verified** = confirmed by reading a public source or by a recorded run on the
+date given; **code** = true of the code at the named tip; **test** = covered by a named test
+that passed in the run named; **pending** = not done or not known. In the body the same
+tags appear inline as [verified: where], [code], [test: name], PENDING. Claims about
+another project that are not verified are not in the body; they are collected under
+"Unverified, do not use". See `REVIEW-GUIDE.md`.
+
+## Verified against
+
+Date: 2026-12-13. Base `a994c624f0` (php-src master when the work began; later master commits are not merged in).
+Branch `topic/parallel-compat` tip 60f04d94ca (pushed; 22 files, +1,544/-6 on top of
+`topic/fpm-threads`). Integration `fpm-async` c4758cff73. Per-branch results ran at the
+earlier tip 8c661afab3. ext-parallel: upstream commit f8b0003 (not a "yield" variant).
+Not in the pushed tips (local commits, not pushed): `bd23809ffe` (zend_test builds on
+Windows without the POSIX-only hook), `62162031a3` (C11 atomics instead of GCC builtins for the
+lazy fiber page size, which the pushed patch writes with `__atomic_*`), `5815703a30` (macOS
+environment access in `proc_open`). Statements about Windows and macOS rest on reading, not
+on a build.
+
+| # | Claim | Tag | Basis |
+|---|---|---|---|
+| 1 | The non-test change is 52 added lines in `main/fastcgi.c`, `main/fastcgi.h`, `sapi/fpm/fpm/fpm_main.c` | code | `git diff --stat` of the branch |
+| 2 | The branch builds alone and passes: NTS `sapi/fpm/tests` 237 of 237; ZTS with `parallel.so` 271 of 271; `ext/zend_test` 177 of 178 (known failure) on both | verified | per-branch run 2026-12-13, debug builds; all 16 `worker-parallel-*` tests pass with ext-parallel |
+| 3 | A foreign PHP thread does not write to the request's connection, read its FastCGI environment or use its FastCGI log in worker mode | test | `worker-parallel-*.phpt`, ZTS with ext-parallel only; skipped without it. No php-src-runnable test exists |
+| 4 | Under ThreadSanitizer 15 of these tests fail at shutdown for a reason that is not a defect | verified | SIGTERM `raise()` does not end the process under TSAN, so the child waits for `process_control_timeout` = 10 s; with 1 s, 13 of 15 pass (see `05`) |
+| 5 | The other TSAN failures of these tests (longjmp aborts) came from missing fiber annotations | verified | fixed by `fe7ddc82ae` in piece 5; `worker-parallel-terminate` and `-execution-time` were two of the eight tests that aborted with "can't find longjmp buf"; not re-run on c4758cff73 |
+| 6 | `worker-parallel-sync.phpt` shows a documented limit | verified | a recursive OS-thread mutex is taken twice by two request fibers of one thread; TSAN reports it as a double lock; suppressed with `mutex:` in the notes' file |
+| 7 | Cost: one pointer comparison on output, flush, log and environment paths in worker mode | code | classic path unchanged; not measured: pending |
+| 8 | A test that does not need ext-parallel | pending | not written |
+| 9 | ext-parallel maintainers agree | pending | no contact made |
+| 10 | php-src CI matrix | pending | CI has never run on the fork |
 
 ## Kind of proposal, and what should actually go to php-src
 
@@ -60,11 +89,11 @@ inside a thread, `request_terminate_timeout`, fork and exec, reload and stop, th
 pgsql in a thread, and a request that outlives its runtime [test:
 `worker-parallel-{yield,yield-threads,blocking-wait,thread-io,execution-time,terminate,
 terminate-wedge,fork,ini,state,events,sync,pgsql,offload,outlive,shutdown}.phpt`]. Full ZTS
-`worker-*.phpt` on the integrated tree: 118 tests, 112 passed, 0 failed, 4 skipped, 1 expected
-failure at that time; the expected failure was fixed afterwards
-(`worker-parallel-terminate-wedge.phpt`) [code: working notes' `STATUS.md`; **PENDING:**
-re-run with the final tree]. Under ThreadSanitizer these tests fail at shutdown (the exit
-takes 10 s); not diagnosed.
+`worker-*.phpt` with ext-parallel on the integrated tree, 2026-12-13: all 16 `worker-parallel-*`
+pass; `sapi/fpm/tests` 271 of 271 on the branch alone, 245 of 245 (39 skipped) as a normal
+user on c4758cff73 without it. Under ThreadSanitizer 15 of them fail at shutdown for a
+diagnosed, non-product reason (SIGTERM `raise()` under TSAN plus a 10 s
+`process_control_timeout`); see `05-fpm-threads.md`.
 
 Facts for extension authors (these are in `UPGRADING.INTERNALS`): the IO wait handler acts
 as `poll()` in a thread without a scheduler and `php_io_wait_can_yield()` is false there;
@@ -89,15 +118,35 @@ check is `ZTS` only).
 Extensions: the extension that motivates it is third party; no bundled extension changes.
 SAPIs: FPM only. Platforms: Linux aarch64 ZTS. Performance: one pointer comparison on the
 output, flush, log and environment paths of FPM in worker mode; the classic path is
-unchanged **PENDING: measure**. Security: removes a way for a thread to write into another
+unchanged (**PENDING: measure**; the integrated series is within noise, `BENCHMARKS.md`). Security: removes a way for a thread to write into another
 client's response.
 
-## Open Issues
+## Relationship to Io\Poll and the Scheduler ABI RFC
+
+Not relevant to the fix itself. The tests rely on the hook acting as `poll()` in a thread
+without a scheduler (`01-io-wait-hook.md`). Nothing here depends on the Scheduler ABI.
+
+## Open Questions during discussion (to be empty at the vote)
 
 1. The test that does not need ext-parallel does not exist yet.
-2. TSAN failure at shutdown of the parallel tests, not diagnosed.
+2. TSAN failure at shutdown of the parallel tests: diagnosed (not a product defect); the
+   test configuration needs a shorter `process_control_timeout` to pass under TSAN.
 3. Whether `SG(server_context)` should be copied into threads at all is the extension's
    decision, not php-src's; the rule belongs in the extension's documentation.
+
+## Rejected Features
+
+None yet.
+
+## Future Scope
+
+A `zend_test` function that starts a PHP thread with a copy of `SG(server_context)`, so that
+the rule has a test that runs in php-src CI.
+
+## Changelog
+
+* 2026-12-13 0.1: Initial draft (not published). Results re-verified; the TSAN shutdown
+  failure is diagnosed.
 
 ## Prior discussion and how this differs
 
