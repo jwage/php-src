@@ -196,10 +196,16 @@ or a long CPU burst in one request affects every request of the child
 
 ## Not known
 
-1. A hooked call made from inside a userland `Fiber` that the request created: the
-   scheduler switches from whatever fiber is current back to its loop
-   (`php_scheduler_io_wait()` switches from `EG(current_fiber_context)`). No test
-   starts a userland fiber [unknown].
+1. A hooked call made from inside a userland `Fiber` that the request created:
+   the scheduler switches from whatever fiber is current back to its loop
+   (`php_scheduler_io_wait()` switches from `EG(current_fiber_context)`).
+   Checked on 2026-12-13: 4 requests, each waiting 300 ms inside a `Fiber`, a
+   `Fiber` in a `Fiber`, and a `Fiber` that suspends itself after its wait, all
+   overlapped (`worker-async-userland-fiber.phpt`, `ECOSYSTEM-COMPATIBILITY.md`).
+   A `Fiber` parked in a hooked call cannot be resumed by another request
+   (`FiberError`). What is not checked: a wait in a `Fiber` while the request is
+   unwound (the client abort and `request_terminate_timeout` were run by hand,
+   not in a test).
 2. A call made from a destructor, a shutdown function, an output handler or an
    error handler: they run in the request's context, so the same rules should
    apply; tests cover the isolation of handlers and shutdown functions
@@ -209,7 +215,10 @@ or a long CPU burst in one request affects every request of the child
    request, or is refused, was not checked [unknown]. The FPM debug message says a
    fiber switch is not allowed "in a destructor or the garbage collector", but the
    only places in the tree that block switching are tick functions, pcntl signal
-   handlers and fiber shutdown [code]; the two statements do not agree.
+   handlers and fiber shutdown [code]; the two statements do not agree. Seen by
+   hand on 2026-12-13: a destructor that waits, run by `gc_collect_cycles()` in
+   one request, waited inside that request and held it up (4 requests with three
+   150 ms destructors each took 1840 ms, not about 450 ms) [run, no test].
 3. PHP signal handlers (pcntl) while a request is parked [unknown].
 4. TLS, ftp, curl, pgsql and mysqli query waits: documented, no test on this branch
    (see the table). Whether the tests on `topic/io-pgsql` fully cover pgsql after
