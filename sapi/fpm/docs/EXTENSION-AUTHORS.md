@@ -28,3 +28,25 @@ A call that waits for the network or a file should let other requests run.
 If none of these fits, say so in the extension's documentation: such a call holds
 every request of the child while it runs.
 
+## 4. The check for blocking calls
+
+`sapi/fpm/tests/check-blocking-io.php` scans `main/`, `Zend/`, `ext/*` and `sapi/`
+(not `sapi/fpm`) for calls that can wait for something outside the process
+(`read`, `write`, `connect`, `poll`, `flock`, `waitpid`, name lookups, `popen`,
+libpq, libmysqlclient and so on), and compares them with
+`sapi/fpm/tests/check-blocking-io-allowlist.php`. Every call site has a row there
+with a class and a reason:
+
+- `HOOKED`: waits through `php_io_wait()` or a helper built on it.
+- `THREAD`: runs on a helper thread (`php_offload_run[_copy]()`).
+- `CANNOT BLOCK`: cannot wait for anything outside the process.
+- `LISTED`: blocks, and `BLOCKING-IO.md` says so.
+
+Run it from the source root: `php sapi/fpm/tests/check-blocking-io.php` (add
+`--counts` for the class totals, `--dump` to list every site, `--root=DIR` to scan
+another tree). It exits 1 for a call that no row accounts for, for a row that
+matches nothing (stale), and for a row whose call count is no longer right. Run it
+on the tree with all topics merged: a branch without its siblings lacks some of the
+code the rows name. When you add an extension that does IO, make the new calls wait
+through the hook, or add rows that say why they need not; do not widen a pattern to
+silence the check.
