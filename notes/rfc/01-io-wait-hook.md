@@ -358,6 +358,13 @@ ZTS and later tips not measured.
 6. Windows, macOS, BSD builds; the php-src CI matrix.
 7. Names (`php_io_wait_*`, `php_offload_*`): `NAMING.md`; the first post is the last cheap chance.
 8. Tests for `php_offload_run()`, curl and ftp inside this series.
+9. API surface: the hook has five public entry points (handler, owner name, can-yield query,
+   claim, release). Kept as is for now (decided 2026-12-13). Revisit: one struct-based
+   registration call instead of several functions, if reviewers find five too many.
+10. Helper thread pool lifetime: the threads of `php_offload_run()` are detached and idle in a
+    condition wait; they are never stopped or joined. Left as is (decided 2026-12-13); harmless
+    at process exit. Revisit: stop and join at module shutdown, which needs a process-wide
+    design because the pool is shared by all PHP threads.
 
 ### Rejected Features
 
