@@ -175,7 +175,7 @@ PHP 8.7 INTERNALS UPGRADE NOTES
 ========================
 
 - Curl:
-  . curl_exec() and curl_multi_exec() / curl_multi_select() wait through the
+  . curl_exec() and curl_multi_select() wait through the
     IO wait hook when a handler is installed: a transfer is run on a multi
     handle and the wait on libcurl's descriptors goes through the handler.
     libcurl 8.8 and later is asked for them with curl_multi_waitfds() (any
