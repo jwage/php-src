@@ -235,6 +235,32 @@ one request at a time. A kernel per slot worked with Doctrine and with
 Not tested: Doctrine ORM unit of work with entities across a wait (the app has
 entities; the probes did not use them) [unverified]; opcache JIT.
 
+## 5. xdebug and pcov (code coverage) in worker mode
+
+Run 2026-12-13, NTS debug build, not ZTS. Neither released extension builds against
+this tree (xdebug 3.5.3, pcov 1.0.12), so both were built from their current master
+with build-only changes: the version gate raised for xdebug, a header path changed,
+and `-std=c99` removed from pcov's `config.m4` because the engine now needs C11 [run].
+New Relic was not tested.
+
+| Extension | `worker-*.phpt` result | Note |
+|---|---|---|
+| xdebug (develop, coverage, debug modes, no client connected) | 81 pass, 2 fail | one failure is `worker-io-mail`, which fails only because xdebug rewrites the warning text in the expected output; the other was the idle-accounting defect, since fixed [run] |
+| pcov (enabled) | 82 pass, 1 fail | the failure was the idle-accounting defect, since fixed [run] |
+
+Both extensions load and run in a worker child with no crash or signal [run].
+
+**Coverage is process state, not request state.** With two overlapping requests
+(`worker.concurrency` 4) the start and collect window of the first request is cut by the
+second: request a reported nothing and request b reported both functions, for xdebug and
+pcov alike [run, probe test not kept in the tree because it asserts nothing portable]. So
+code coverage and profiling with these extensions are only meaningful at
+`worker.concurrency = 1`. This belongs in the user documentation for worker mode;
+`rfc-material/FAQ.md` and `MIGRATING.md` do not say it yet [TODO].
+
+Not tested: ZTS, `worker.threads`, step debugging with a client connected, the profiler
+mode of xdebug, New Relic.
+
 ## What was found
 
 | # | Finding | Where | State |
