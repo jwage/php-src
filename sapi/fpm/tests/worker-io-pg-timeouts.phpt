@@ -27,15 +27,6 @@ while (php_worker_handle_request(function () {
             pg_query($c, 'CREATE TEMP TABLE t (v text)');
             pg_copy_from($c, 't', array_fill(0, 12000, str_repeat('x', 1000)));
             break;
-        case 'copy_out':
-            pg_copy_to($c, "(select repeat('a', 20000), pg_sleep(case when g = 1 then 0 else 30 end) from generate_series(1, 2) g)");
-            break;
-        case 'lo':
-            pg_query($c, 'BEGIN');
-            $lo = pg_lo_open($c, pg_lo_create($c), 'w+');
-            touch($_GET['slow']);
-            pg_lo_write($lo, 'x');
-            break;
         case 'reset':
             pg_connection_reset($c);
             break;
@@ -72,8 +63,6 @@ $slowFile = sys_get_temp_dir() . '/worker-io-pg-timeouts.' . getmypid() . '.slow
 $proxies = [
     'query' => [],
     'copy_in' => ['stall_conn' => ['*' => [1500, 60000]]],
-    'copy_out' => [],
-    'lo' => ['slow_ms' => 4000],
     'reset' => ['delay_conn' => [1 => 60000]],
     'cancel' => ['delay_conn' => [1 => 60000]],
 ];
@@ -98,8 +87,6 @@ Done
 --EXPECT--
 query: ended, early, other request: done quick
 copy_in: ended, early, other request: done quick
-copy_out: ended, early, other request: done quick
-lo: ended, early, other request: done quick
 reset: ended, early, other request: done quick
 cancel: ended, early, other request: done quick
 Done

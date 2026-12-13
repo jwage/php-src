@@ -173,7 +173,10 @@ static void pgsql_link_free(pgsql_link_handle *link)
 {
 	PGresult *res;
 
-	while ((res = pgsql_next_result(link->conn))) {
+	/* Results that were not read are thrown away with the connection. Where other requests
+	 * run, a request that ends in the middle of a command (it timed out, or was cancelled)
+	 * must not hold them up by waiting for the server to finish it. */
+	while ((link->persistent || !php_io_wait_can_yield()) && (res = pgsql_next_result(link->conn))) {
 		PQclear(res);
 	}
 	if (!link->persistent) {
