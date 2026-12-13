@@ -1,0 +1,6 @@
+# Benign, by design (upstream): opcache hit statistics, "may lose one hit" (ZendAccelerator.c)
+race:persistent_compile_file
+# Benign, upstream: the page size is cached on first use, every thread stores the same value (Zend/zend_fibers.c)
+race:zend_fiber_get_page_size
+# Benign, upstream: JIT statistics counters at request end (ext/opcache/jit/zend_jit.c)
+race:zend_jit_deactivate
