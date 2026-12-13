@@ -196,6 +196,32 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . The MYSQLND_STATS_LOCK() and MYSQLND_STATS_UNLOCK() macros were removed.
     MYSQLND_STATS_UPDATE_VALUE() is now an expression instead of a block.
 
+- PgSQL and PDO_PgSQL:
+  . Calls into libpq that wait for the server go through the IO wait hook
+    (php_io_wait()) or run on a helper thread (php_offload_run()) when a
+    handler is installed, so that a SAPI that runs several requests in one
+    process can run another request meanwhile. This covers connecting,
+    resetting and cancelling (the connection attempt honours connect_timeout),
+    sending commands and reading their results in non-blocking mode, COPY, the
+    pg_send_query*() flush loops, pg_set_client_encoding() and the large
+    object functions (called with a binary query instead of libpq's lo_*(),
+    which use the blocking PQfn()). Without a handler the libpq calls are the
+    ones of before.
+  . ext/pgsql/php_pgsql_async.h is a new header, internal to the two
+    extensions, with the inline helpers they share (pgsql_next_result(),
+    pgsql_drain_results(), the COPY and large object wrappers).
+  . pg_pconnect() and persistent PDO connections are opened as normal
+    connections while php_io_wait_can_yield() is true: two requests that run
+    side by side must not share a connection. A command that is still running
+    on a connection that another request shares makes the next one wait for it
+    to finish (about 30 seconds at most) instead of failing in libpq.
+  . Independent of a handler: a request that was cut off in the middle of a
+    command (max_execution_time, a fatal error) no longer waits for the
+    server to finish it when its connection is closed, a persistent
+    connection that is busy or in the middle of a COPY is reset instead of
+    reused, and the loop that reads the results of a connection in the middle
+    of a COPY stops instead of spinning.
+
 - Session:
   . The module_number member of php_ps_globals was removed.
 
