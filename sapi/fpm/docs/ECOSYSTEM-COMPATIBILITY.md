@@ -122,9 +122,11 @@ at a time. [run: sequential requests for each mode, no errors]
 ### Concurrency 16
 
 `mix.sh 50105 "m=wait&s=1.0&id=amp" "m=usleep&id=b1" ...` (one Amp request and
-15 blocking ones at once): the 15 blocking requests finished in about 650 ms
-(500 ms of waiting plus the others' work), the Amp one is the one the exact
-failure of section 1 depends on. Unmodified blocking code overlapped: PASS. [run]
+15 blocking ones at once, `worker.concurrency = 16`): the 15 blocking requests
+ended in 640 to 657 ms (500 ms of waiting, plus the burst), a few at about 320 ms
+(requests that ran after others had ended). Unmodified blocking code overlapped:
+PASS. The Amp request in that run failed with the D1 defect below, not with a loop
+error. [run]
 
 ### Defect found on the way: "Class not found" (D1)
 
