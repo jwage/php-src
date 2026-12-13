@@ -74,14 +74,12 @@ PHPAPI void php_io_wait_set_can_yield_query(php_io_wait_can_yield_func query)
 	__atomic_store_n(&php_io_wait_can_yield_query, query, __ATOMIC_RELEASE);
 }
 
-PHPAPI void php_io_wait_set_handler(php_io_wait_func handler)
-{
-	if (php_io_wait_handler == handler) {
-		/* installed again by another thread (or the same loop): not a write, so a
-		 * thread that is waiting through it is not raced */
-		return;
-	}
+/* Who holds the hook, by name, for the message of a refusal. NULL when the
+ * handler was installed with php_io_wait_set_handler(), which names nobody. */
+static const char *php_io_wait_owner_name = NULL;
 
+static void php_io_wait_install(php_io_wait_func handler)
+{
 #if ZEND_DEBUG && defined(ZTS)
 	/* process wide: a second thread that installs another handler is a bug in the embedder */
 	if (handler && php_io_wait_handler && php_io_wait_handler != handler && php_io_wait_installed) {
@@ -95,7 +93,69 @@ PHPAPI void php_io_wait_set_handler(php_io_wait_func handler)
 #endif
 	php_io_wait_handler = handler;
 }
-#endif
+
+PHPAPI const char *php_io_wait_owner(void)
+{
+	if (!php_io_wait_handler) {
+		return NULL;
+	}
+	const char *owner = __atomic_load_n(&php_io_wait_owner_name, __ATOMIC_ACQUIRE);
+
+	return owner ? owner : "an unnamed handler";
+}
+
+PHPAPI bool php_io_wait_claim(const char *owner, php_io_wait_func handler, php_io_wait_can_yield_func can_yield)
+{
+	ZEND_ASSERT(owner && handler);
+
+	if (php_io_wait_handler && php_io_wait_handler != handler) {
+		/* somebody else owns it: the hook is one pointer for the process, and
+		 * two owners would each suspend the same request their own way */
+		return false;
+	}
+
+	/* the query belongs to the owner: a claim sets it, a release takes it away */
+	php_io_wait_set_can_yield_query(can_yield);
+	__atomic_store_n(&php_io_wait_owner_name, owner, __ATOMIC_RELEASE);
+	if (php_io_wait_handler != handler) {
+		php_io_wait_install(handler);
+	}
+	return true;
+}
+
+PHPAPI void php_io_wait_release(php_io_wait_func handler)
+{
+	if (!handler || php_io_wait_handler != handler) {
+		/* not the owner: nothing to give back */
+		return;
+	}
+	php_io_wait_install(NULL);
+	__atomic_store_n(&php_io_wait_owner_name, NULL, __ATOMIC_RELEASE);
+	php_io_wait_set_can_yield_query(NULL);
+}
+
+PHPAPI bool php_io_wait_set_handler(php_io_wait_func handler)
+{
+	if (php_io_wait_handler == handler) {
+		/* installed again by another thread (or the same loop): not a write, so a
+		 * thread that is waiting through it is not raced */
+		return true;
+	}
+
+	if (handler && php_io_wait_handler && __atomic_load_n(&php_io_wait_owner_name, __ATOMIC_ACQUIRE)) {
+		/* it was claimed by name (php_io_wait_claim()): this caller names nobody and
+		 * does not take it from its owner */
+		zend_error(E_CORE_WARNING, "The IO wait hook is owned by %s: a handler installed with"
+			" php_io_wait_set_handler() does not replace it", php_io_wait_owner());
+		return false;
+	}
+
+	php_io_wait_install(handler);
+	if (!handler) {
+		__atomic_store_n(&php_io_wait_owner_name, NULL, __ATOMIC_RELEASE);
+	}
+	return true;
+}
 
 PHPAPI bool php_io_wait_can_yield(void)
 {

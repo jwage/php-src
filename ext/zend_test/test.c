@@ -152,6 +152,96 @@ static ZEND_FUNCTION(zend_test_offload_sleep)
 	php_offload_run(zend_test_offload_nap, &value);
 }
 
+/* two handlers that only poll(), to tell who owns the hook */
+static int zend_test_io_wait_a(struct pollfd *fds, unsigned int nfds, int timeout_ms)
+{
+	return poll(fds, nfds, timeout_ms);
+}
+
+static int zend_test_io_wait_b(struct pollfd *fds, unsigned int nfds, int timeout_ms)
+{
+	return poll(fds, nfds, timeout_ms);
+}
+
+static php_io_wait_func zend_test_io_wait_by_name(const zend_string *name)
+{
+	if (zend_string_equals_literal(name, "a")) {
+		return zend_test_io_wait_a;
+	}
+	return zend_string_equals_literal(name, "b") ? zend_test_io_wait_b : NULL;
+}
+
+static ZEND_FUNCTION(zend_test_io_wait_claim)
+{
+	zend_string *owner, *handler = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_STR(owner)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_STR(handler)
+	ZEND_PARSE_PARAMETERS_END();
+
+	php_io_wait_func func = zend_test_io_wait_by_name(handler ? handler : ZSTR_CHAR('a'));
+	if (!func) {
+		zend_argument_value_error(2, "must be \"a\" or \"b\"");
+		RETURN_THROWS();
+	}
+	/* the hook keeps the name: it must outlive the call */
+	static char name[64];
+	snprintf(name, sizeof(name), "%s", ZSTR_VAL(owner));
+	RETURN_BOOL(php_io_wait_claim(name, func, NULL));
+}
+
+static ZEND_FUNCTION(zend_test_io_wait_release)
+{
+	zend_string *handler = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(0, 1)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_STR(handler)
+	ZEND_PARSE_PARAMETERS_END();
+
+	php_io_wait_release(zend_test_io_wait_by_name(handler ? handler : ZSTR_CHAR('a')));
+}
+
+static ZEND_FUNCTION(zend_test_io_wait_set)
+{
+	zend_string *handler;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(handler)
+	ZEND_PARSE_PARAMETERS_END();
+
+	RETURN_BOOL(php_io_wait_set_handler(zend_test_io_wait_by_name(handler)));
+}
+
+static ZEND_FUNCTION(zend_test_io_wait_owner)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	const char *owner = php_io_wait_owner();
+	if (!owner) {
+		RETURN_NULL();
+	}
+	RETURN_STRING(owner);
+}
+
+static ZEND_FUNCTION(zend_test_io_wait_installed)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	if (php_io_wait_handler == zend_test_io_wait_a) {
+		RETURN_STRING("a");
+	}
+	if (php_io_wait_handler == zend_test_io_wait_b) {
+		RETURN_STRING("b");
+	}
+	if (php_io_wait_handler) {
+		RETURN_STRING("other");
+	}
+	RETURN_NULL();
+}
+
 static ZEND_FUNCTION(zend_test_void_return)
 {
 	/* dummy */
