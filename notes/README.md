@@ -15,6 +15,7 @@ documentation that belongs in php-src (`NEWS`, `UPGRADING`,
 | `EXTENSION-STATUS.md` | Review log of every bundled extension for per-request state |
 | `BENCHMARKS.md` | Benchmarks, method and caveats |
 | `RELATION-TO-OTHER-WORK.md` | Relation to Io\Poll, the Scheduler ABI work, True Async, ext-parallel, Fibers and other runtimes |
+| `PR23997-COMPARISON.md` | Code-level comparison of php-src PR 23997 (IO hooks, Poll API and Ring, draft) with the IO wait hook of this work: APIs, call-site table, gaps, rebase assessment, questions |
 | `ECOSYSTEM-COMPATIBILITY.md` | Experiments with Revolt, Amp, ReactPHP and Symfony |
 | `LANGUAGE-PRECEDENTS.md` | How other languages make blocking code cooperative (claims marked verified, unverified or inferred) |
 | `reactphp-experiment/` | Experiment code |
