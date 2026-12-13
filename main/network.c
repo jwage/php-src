@@ -156,6 +156,7 @@ PHPAPI bool php_io_wait_set_handler(php_io_wait_func handler)
 	}
 	return true;
 }
+#endif
 
 PHPAPI bool php_io_wait_can_yield(void)
 {
