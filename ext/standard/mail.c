@@ -434,7 +434,8 @@ static int php_mail_detect_multiple_crlf(const char *hdr) {
 }
 
 
-#ifdef PHP_EXEC_SPAWN
+#ifndef PHP_WIN32
+# ifdef PHP_EXEC_SPAWN
 /* With an IO wait handler (requests that run side by side) the message goes to
  * sendmail through a pipe that is written when it is ready, and the exit of
  * sendmail is waited for by polling: other requests run meanwhile, and no helper
@@ -471,6 +472,24 @@ static int php_mail_deliver_yielding(const char *cmd, const char *data, size_t l
 	}
 	return 0;
 }
+# else
+/* Without posix_spawn() sendmail is started with popen(): the process id is not
+ * known, and pclose() cannot be polled, so it runs on a helper thread (one for as
+ * long as sendmail takes). The message is still written when the pipe is ready. */
+typedef struct {
+	FILE *file;
+	int ret;
+	int err;
+} php_mail_pclose_args;
+
+static void php_mail_pclose_run(void *arg)
+{
+	php_mail_pclose_args *args = arg;
+
+	args->ret = pclose(args->file);
+	args->err = errno;
+}
+# endif
 
 /* the result of mail() for the wait status of sendmail (as pclose() returns it) */
 static bool php_mail_wait_status_ok(int wstatus)
@@ -728,6 +747,33 @@ PHPAPI bool php_mail(const char *to, const char *subject, const char *message, c
 #endif
 			MAIL_RET(false);
 		}
+# ifndef PHP_EXEC_SPAWN
+		if (php_io_wait_can_yield()) {
+			/* fprintf() on a pipe that sendmail does not read blocks the process:
+			 * the stream layer writes it when the pipe is writable */
+			smart_str payload = {0};
+			php_mail_pclose_args args = {.file = sendmail};
+			php_stream *out = php_stream_fopen_from_fd(fileno(sendmail), "wb", NULL);
+
+			php_mail_build_message(&payload, to, subject, message, hdr, line_sep, cr_lf_mode);
+			if (out) {
+				if (payload.s) {
+					php_stream_write(out, ZSTR_VAL(payload.s), ZSTR_LEN(payload.s));
+				}
+				/* the descriptor belongs to the FILE */
+				php_stream_free(out, PHP_STREAM_FREE_CLOSE | PHP_STREAM_FREE_PRESERVE_HANDLE);
+			}
+			smart_str_free(&payload);
+			php_offload_run_copy(php_mail_pclose_run, &args, sizeof(args), NULL);
+			errno = args.err;
+#  if PHP_SIGCHILD
+			if (sig_handler) {
+				signal(SIGCHLD, sig_handler);
+			}
+#  endif
+			MAIL_RET(php_mail_wait_status_ok(args.ret));
+		}
+# endif
 #endif
 		fprintf(sendmail, "To: %s%s", to, line_sep);
 		fprintf(sendmail, "Subject: %s%s", subject, line_sep);
