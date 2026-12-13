@@ -1,5 +1,5 @@
 /* This is a generated file, edit test.stub.php instead.
- * Stub hash: 4cd78963164741d397273b97cebb6629f0b65930
+ * Stub hash: 9a5927fdd7c4169f393ec920cd6644d04283dd91
  * Has decl header: yes */
 
 #include "zend_constants.h"
@@ -22,6 +22,10 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_offload_sleep, 0, 0, 1)
 	ZEND_ARG_INFO(0, milliseconds)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_io_wait_handler, 0, 0, 1)
+	ZEND_ARG_INFO(0, chunk_ms)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_io_wait_claim, 0, 0, 1)
@@ -424,6 +428,7 @@ static ZEND_FUNCTION(zend_test_array_return);
 static ZEND_FUNCTION(zend_test_nullable_array_return);
 static ZEND_FUNCTION(zend_test_void_return);
 static ZEND_FUNCTION(zend_test_offload_sleep);
+static ZEND_FUNCTION(zend_test_io_wait_handler);
 static ZEND_FUNCTION(zend_test_io_wait_claim);
 static ZEND_FUNCTION(zend_test_io_wait_release);
 static ZEND_FUNCTION(zend_test_io_wait_set);
@@ -577,6 +582,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_FE(zend_test_nullable_array_return, arginfo_zend_test_nullable_array_return)
 	ZEND_FE(zend_test_void_return, arginfo_zend_test_void_return)
 	ZEND_FE(zend_test_offload_sleep, arginfo_zend_test_offload_sleep)
+	ZEND_FE(zend_test_io_wait_handler, arginfo_zend_test_io_wait_handler)
 	ZEND_FE(zend_test_io_wait_claim, arginfo_zend_test_io_wait_claim)
 	ZEND_FE(zend_test_io_wait_release, arginfo_zend_test_io_wait_release)
 	ZEND_FE(zend_test_io_wait_set, arginfo_zend_test_io_wait_set)
