@@ -1622,11 +1622,16 @@ PHPAPI int php_poll2(php_pollfd *ufds, unsigned int nfds, int timeout)
 #endif
 
 #if defined(HAVE_GETHOSTBYNAME_R)
+/* The reentrant lookups report the failure reason (HOST_NOT_FOUND, TRY_AGAIN, ...)
+ * through an argument and leave h_errno alone. */
+# ifndef NETDB_INTERNAL
+#  define NETDB_INTERNAL (-1)
+# endif
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_6
-static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen)
+static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen,int *herr_out)
 {
 	struct hostent *hp;
-	int herr,res;
+	int herr = NETDB_INTERNAL,res;
 
 	if (*hstbuflen == 0) {
 		*hstbuflen = 1024;
@@ -1641,6 +1646,7 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 		*tmphstbuf = (char *)perealloc(*tmphstbuf, *hstbuflen, true);
 	}
 
+	*herr_out = herr;
 	if (res != 0) {
 		return NULL;
 	}
@@ -1649,10 +1655,10 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 }
 #endif
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_5
-static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen)
+static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen,int *herr_out)
 {
 	struct hostent *hp;
-	int herr;
+	int herr = NETDB_INTERNAL;
 
 	if (*hstbuflen == 0) {
 		*hstbuflen = 1024;
@@ -1666,11 +1672,12 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 		*hstbuflen *= 2;
 		*tmphstbuf = (char *)perealloc(*tmphstbuf, *hstbuflen, true);
 	}
+	*herr_out = herr;
 	return hp;
 }
 #endif
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_3
-static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen)
+static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen,int *herr_out)
 {
 	if (*hstbuflen == 0) {
 		*hstbuflen = sizeof(struct hostent_data);
@@ -1684,6 +1691,7 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 	memset((void *)(*tmphstbuf),0,*hstbuflen);
 
 	if (0 != gethostbyname_r(host,hostbuf,(struct hostent_data *)*tmphstbuf)) {
+		*herr_out = h_errno;
 		return NULL;
 	}
 
@@ -1701,13 +1709,14 @@ typedef struct {
 	char *buf;
 	size_t buf_len;
 	struct hostent *ret;
+	int herr; /* why the lookup failed, for h_errno of the thread that asked */
 } php_ghbn_args;
 
 static void php_ghbn_run(void *arg)
 {
 	php_ghbn_args *args = arg;
 
-	args->ret = gethostname_re(args->name, &args->info, &args->buf, &args->buf_len);
+	args->ret = gethostname_re(args->name, &args->info, &args->buf, &args->buf_len, &args->herr);
 }
 
 /* the thread's result is released if nobody is left to take it */
@@ -1729,6 +1738,7 @@ PHPAPI struct hostent*	php_network_gethostbyname(const char *name) {
 
 	memset(&args, 0, sizeof(args));
 	if (strlen(name) >= sizeof(args.name)) {
+		h_errno = HOST_NOT_FOUND;
 		return NULL;
 	}
 	strcpy(args.name, name);
@@ -1742,6 +1752,9 @@ PHPAPI struct hostent*	php_network_gethostbyname(const char *name) {
 	FG(tmp_host_buf) = args.buf;
 	FG(tmp_host_buf_len) = args.buf_len;
 	if (!args.ret) {
+		/* the lookup may have run on another thread, and h_errno belongs to the
+		 * one that asked: callers (ext/sockets) report it as the error code */
+		h_errno = args.herr;
 		return NULL;
 	}
 	FG(tmp_host_info) = args.info;
