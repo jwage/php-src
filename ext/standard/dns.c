@@ -438,6 +438,77 @@ static int php_dns_search_offloaded(struct __res_state *handle, const char *name
 	return ret;
 }
 # define PHP_DNS_SEARCH(handle, name, type, answer, anslen) php_dns_search_offloaded(handle, name, type, answer, anslen)
+#elif defined(HAVE_DNS_SEARCH)
+/* The same where dns_search() of libinfo is used (macOS). The handle is the one
+ * the caller opened: the job owns it from the moment it is queued until the caller
+ * has its result back, and releases it when the request is torn down meanwhile
+ * (the caller frees it after a normal return, as it does for an inline lookup).
+ * h_errno is the one of the thread that ran the search, see php_dns_errno().
+ * Not built or run on macOS here. */
+typedef struct {
+	dns_handle_t handle;
+	char name[MAXHOSTNAMELEN];
+	int type;
+	int anslen;
+	int ret;
+	int herr;
+	struct sockaddr_storage from;
+	uint32_t fromsize;
+	uint8_t answer[sizeof(querybuf)];
+} php_dns_search_args;
+
+static void php_dns_search_run(void *arg)
+{
+	php_dns_search_args *args = arg;
+
+	args->fromsize = sizeof(args->from);
+	args->ret = (int) dns_search(args->handle, args->name, C_IN, args->type, (char *) args->answer,
+		args->anslen, (struct sockaddr *) &args->from, &args->fromsize);
+	args->herr = h_errno;
+}
+
+static void php_dns_search_abandon(void *arg)
+{
+	php_dns_search_args *args = arg;
+
+	dns_free(args->handle);
+}
+
+static int php_dns_search_offloaded(dns_handle_t handle, const char *name, int type, uint8_t *answer, int anslen)
+{
+	php_dns_search_args *args;
+	int ret;
+
+	if (!php_io_wait_can_yield()) {
+		struct sockaddr_storage from;
+		uint32_t fromsize = sizeof(from);
+
+		return php_dns_search(handle, name, C_IN, type, answer, anslen);
+	}
+	if (strlen(name) >= sizeof(args->name) || anslen > (int) sizeof(args->answer)) {
+		return -1;
+	}
+
+	args = emalloc(sizeof(*args));
+	args->handle = handle;
+	strcpy(args->name, name);
+	args->type = type;
+	args->anslen = anslen;
+	args->ret = -1;
+	args->herr = 0;
+	php_offload_run_copy(php_dns_search_run, args, sizeof(*args), php_dns_search_abandon);
+	ret = args->ret;
+	if (ret > 0) {
+		memcpy(answer, args->answer, MIN(ret, anslen));
+	} else {
+		h_errno = args->herr;
+	}
+	efree(args);
+	return ret;
+}
+/* the callers' from and fromsize are not used any more: the search keeps its own */
+# define PHP_DNS_SEARCH(handle, name, type, answer, anslen) \
+	((void) &from, (void) &fromsize, php_dns_search_offloaded(handle, name, type, answer, anslen))
 #else
 # define PHP_DNS_SEARCH(handle, name, type, answer, anslen) php_dns_search(handle, name, C_IN, type, answer, anslen)
 #endif
