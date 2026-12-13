@@ -199,6 +199,14 @@ PHP 8.7 INTERNALS UPGRADE NOTES
 - Session:
   . The module_number member of php_ps_globals was removed.
 
+- Sockets:
+  . socket_write(), socket_send(), socket_sendto(), socket_sendmsg(),
+    socket_recvmsg(), socket_select() and the IPv6 name lookups wait through
+    the IO wait hook (php_io_wait()) when a handler is installed. php_sockets.h
+    declares the helpers php_sock_wait(), php_sock_send_yielding() and
+    php_sock_getaddrinfo() for this; they are internal to the extension.
+    Without a handler nothing changes.
+
 - Standard:
   . php_explode() now takes a HashTable* instead of a zval* to store the
     resulting parts. It already expected the zval* to be IS_ARRAY.
@@ -209,6 +217,29 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . Added php_next_utf8_char_fast() to ext/standard/html.h. It has the same
     contract as php_next_utf8_char() and decodes valid UTF-8 at the call
     site.
+  . The functions of ext/standard that wait for something outside the process
+    wait through the IO wait hook when a handler is installed (the hook is
+    described under "Internal API changes"), and do what they did before when
+    there is none: sleep(), usleep(), time_nanosleep(), time_sleep_until() and
+    stream_select() (a handler that returns early is followed by another wait
+    until the deadline), exec(), shell_exec(), system(), passthru(), popen(),
+    proc_open() and mail() (the command is started with posix_spawn() where
+    posix_spawn_file_actions_addchdir() exists and with popen() otherwise;
+    -DPHP_EXEC_NO_SPAWN forces the popen() path; writes to the command's pipe
+    and the wait for its exit use no helper thread), gethostbyname(),
+    gethostbyaddr() and the dns_*() functions (lookups run on a helper thread
+    on a private copy of their arguments, also the dns_search() path of
+    libinfo), and pfsockopen() and STREAM_CLIENT_PERSISTENT (no connection is
+    shared between requests while a handler is installed).
+  . Io\Poll\Context::wait() and the poll backends: the epoll, poll, kqueue and
+    event port backends hand their wait to the IO wait handler
+    (php_poll_yield_wait() in php_poll_internal.h). The kqueue and event port backends have only been
+    compiled with stand-in headers, not run.
+
+- Session, Mysqlnd:
+  . The files session handler's garbage collection walks the directory on a
+    helper thread, and mysqli_poll() waits through the IO wait handler, when a
+    handler is installed.
 
 ========================
 4. OpCode changes

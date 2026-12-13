@@ -131,6 +131,8 @@ PHP                                                                        NEWS
     was killed. (Kamil Tekiela)
 
 - MySQLnd:
+  . mysqli_poll() waits through the IO wait hook when a SAPI has installed a
+    handler.
   . Fixed field_count not resetting on OK packet. (Kamil Tekiela)
   . Fixed bug GH-24609 (OK packets without an info message rejected on x32
     builds). (lazerg)
@@ -199,6 +201,8 @@ PHP                                                                        NEWS
     set to an empty string. (Ilia Alshanetsky)
 
 - Session:
+  . The garbage collection of the files session handler no longer holds up
+    other requests when a SAPI has installed an IO wait handler.
   . Fixed php_serialize session data with a non-array top-level value being
     accepted as $_SESSION. (jorgsowa)
   . Fixed session_start() continuing after a failed create_sid() when
@@ -219,6 +223,9 @@ PHP                                                                        NEWS
     (Ilia Alshanetsky)
 
 - Sockets:
+  . socket_write(), socket_send(), socket_sendto(), socket_sendmsg(),
+    socket_recvmsg(), socket_select() and name lookups wait through the IO
+    wait hook when a SAPI has installed a handler.
   . Fixed socket_accept() storing its error on the discarded socket instead of
     the listening one. (lacatoire)
   . Fixed socket_recvmsg() not recording the error on the Socket and warning
@@ -242,6 +249,11 @@ PHP                                                                        NEWS
     rmdir(), touch(), chmod() or stat(). (Ilia Alshanetsky)
 
 - Standard:
+  . sleep(), usleep(), time_nanosleep(), time_sleep_until(), stream_select(),
+    exec() and the other program execution functions, mail(), proc_open(),
+    gethostbyname(), the dns_*() functions and the poll API wait through the
+    IO wait hook when a SAPI has installed a handler. Nothing changes without
+    one.
   . Made extension names in ini_get_all() case-insensitive. (Weilin Du)
   . Fixed bug GH-25387 (Uploaded files leak in request_parse_body()).
     (Kévin Dunglas)
