@@ -22,6 +22,8 @@ PHP                                                                        NEWS
     while PHP waits for IO. Nothing changes unless a SAPI installs a handler.
 
 - Curl:
+  . curl_exec(), curl_multi_exec() and curl_multi_select() wait through the IO
+    wait hook when a SAPI has installed a handler. Nothing changes without one.
   . Negative values for CURLOPT_POSTREDIR are now rejected, causing
     curl_setopt() to return false. (Sjoerd Langkemper)
   . Fixed curl_reset() retaining CURLOPT_PRIVATE after reset. (lacatoire)
@@ -153,6 +155,8 @@ PHP                                                                        NEWS
   . Added AES-GCM-SIV support. (Rakdos8)
 
 - PDO:
+  . Persistent connections are not shared between requests that run side by
+    side when a SAPI has installed an IO wait handler.
   . Fixed PDOStatement::getColumnMeta() reading out of bounds for an invalid
     column index. (Ilia Alshanetsky)
   . Fixed PDOStatement::bindColumn() registering a binding for a column name

@@ -174,6 +174,27 @@ PHP 8.7 INTERNALS UPGRADE NOTES
 3. Module changes
 ========================
 
+- Curl:
+  . curl_exec() and curl_multi_exec() / curl_multi_select() wait through the
+    IO wait hook when a handler is installed: a transfer is run on a multi
+    handle and the wait on libcurl's descriptors goes through the handler.
+    libcurl 8.8 and later is asked for them with curl_multi_waitfds() (any
+    descriptor number, any count); older versions use curl_multi_fdset().
+    Without a handler curl_exec() calls curl_easy_perform() as before.
+    curl_private.h declares php_curl_multi_wait_yielding() for the extension's
+    own use.
+
+- FTP:
+  . The waits of ftp_*() use php_io_wait() instead of php_pollfd_for_ms(), so
+    they go through the IO wait hook when a handler is installed and poll()
+    otherwise.
+
+- PDO:
+  . A persistent connection (PDO::ATTR_PERSISTENT) is opened as a normal one
+    when php_io_wait_can_yield() is true: requests that run side by side must
+    not share a connection, which would run one request inside the other's
+    transaction and settings. Nothing changes without a handler.
+
 - Date:
   . Added php_date_time_duration_create() to create Time\Duration objects
     without going through the userland API.
