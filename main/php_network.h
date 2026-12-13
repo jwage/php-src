@@ -583,7 +583,7 @@ extern PHPAPI php_io_wait_func php_io_wait_handler;
  *    through a thread-local pointer. It gets no context argument.
  *  - the offload helper pool (php_offload_run(), php_offload_set_max_threads())
  *    is process wide as well and shared by all threads. */
-PHPAPI void php_io_wait_set_handler(php_io_wait_func handler);
+PHPAPI bool php_io_wait_set_handler(php_io_wait_func handler);
 
 /* Whether the calling thread can give way while it waits. The handler is process
  * wide, but only the threads that run requests through the runtime that installed
@@ -595,6 +595,24 @@ PHPAPI void php_io_wait_set_handler(php_io_wait_func handler);
  * does so itself. It is called often and must be cheap and thread safe. */
 typedef bool (*php_io_wait_can_yield_func)(void);
 PHPAPI void php_io_wait_set_can_yield_query(php_io_wait_can_yield_func query);
+
+/* Who owns the hook (see sapi/fpm/docs/IO-HOOK.md, "Who owns a wait"). There is
+ * one handler for the process, so a runtime that wants to own it says so by name,
+ * and a second one is told no instead of replacing the first:
+ *  - php_io_wait_claim() installs handler (and its can_yield query, NULL for
+ *    "every thread") when nobody holds the hook, or when the same handler does;
+ *    it returns false, and changes nothing, when another handler is installed.
+ *    The caller then must not run requests side by side: report php_io_wait_owner()
+ *    and do without, or fail at startup.
+ *  - php_io_wait_release() gives it back; it does nothing for a handler that is not
+ *    the installed one.
+ *  - php_io_wait_owner() names the holder, NULL when there is none.
+ * php_io_wait_set_handler() keeps working for an embedder that installs its handler
+ * once at startup: it names nobody, it never takes the hook from an owner that
+ * claimed it by name (it warns and returns false), and NULL always clears it. */
+PHPAPI bool php_io_wait_claim(const char *owner, php_io_wait_func handler, php_io_wait_can_yield_func can_yield);
+PHPAPI void php_io_wait_release(php_io_wait_func handler);
+PHPAPI const char *php_io_wait_owner(void);
 #endif
 
 /* Waits for fd, like php_pollfd_for_ms(), but a SAPI running several requests
