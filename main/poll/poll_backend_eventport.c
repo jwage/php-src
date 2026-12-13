@@ -17,6 +17,7 @@
 #ifdef HAVE_EVENT_PORTS
 
 #include <port.h>
+#include <poll.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -268,7 +269,12 @@ static int eventport_backend_wait(
 	if (fd_count == 0) {
 		/* No fds to monitor, but we still need to respect timeout */
 		if (timeout != NULL && (timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
-			nanosleep(timeout, NULL);
+			if (php_io_wait_can_yield()) {
+				/* other requests run while this one sleeps */
+				php_poll_yield_wait(NULL, 0, php_poll_timespec_to_ms(timeout));
+			} else {
+				nanosleep(timeout, NULL);
+			}
 		}
 		return 0;
 	}
@@ -300,6 +306,18 @@ static int eventport_backend_wait(
 	 * may modify the timeout. */
 	struct timespec ts_copy;
 	struct timespec *tsp = NULL;
+
+	/* With an IO wait handler the wait is made through it, on the descriptor of the
+	 * port (readable while events are pending, see port_create(3C)): other requests
+	 * run meanwhile, and what is pending is then fetched without waiting. Not built
+	 * or run on illumos or Solaris here. */
+	static const struct timespec no_wait = {0, 0};
+	if (php_io_wait_can_yield() && (!timeout || timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
+		struct pollfd pfd = {.fd = backend_data->port_fd, .events = POLLIN};
+
+		php_poll_yield_wait(&pfd, 1, php_poll_timespec_to_ms(timeout));
+		timeout = &no_wait;
+	}
 	if (timeout != NULL) {
 		ts_copy = *timeout;
 		tsp = &ts_copy;

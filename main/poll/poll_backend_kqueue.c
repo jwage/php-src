@@ -18,6 +18,7 @@
 
 #include <sys/types.h>
 #include <sys/event.h>
+#include <poll.h>
 #include <sys/time.h>
 
 /* Flags for tracking FD state in single hash table */
@@ -308,6 +309,18 @@ static int kqueue_backend_wait(
 		}
 		backend_data->events = new_events;
 		backend_data->events_capacity = max_events;
+	}
+
+	/* With an IO wait handler the wait is made through it, on the descriptor of the
+	 * kqueue (readable while events are pending, which poll() and select() report on
+	 * FreeBSD and macOS): other requests run meanwhile, and what is pending is then
+	 * fetched without waiting. Not built or run on a BSD or macOS here. */
+	static const struct timespec no_wait = {0, 0};
+	if (php_io_wait_can_yield() && (!timeout || timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
+		struct pollfd pfd = {.fd = backend_data->kqueue_fd, .events = POLLIN};
+
+		php_poll_yield_wait(&pfd, 1, php_poll_timespec_to_ms(timeout));
+		timeout = &no_wait;
 	}
 
 	if (ctx->raw_events) {
