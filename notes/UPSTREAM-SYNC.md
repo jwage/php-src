@@ -36,3 +36,10 @@ the pinned commit in the commit message. Nothing is taken without saying so.
   decision.
 - Claims about what the pull request covers are checked against the pinned head, not recalled.
   An earlier claim that its `exec()` family stays blocking was wrong and has been corrected.
+
+## Decisions about differing from, or following, their design (2026-12-13)
+
+| Question | Decision | Why |
+|---|---|---|
+| Their default path makes sockets non-blocking even with no provider installed (a compatibility note in their RFC) | **We differ.** With no provider, nothing changes, consistently across every converted site, even though their version does change it | Compatibility for code that never opts in is the property our series promises; we do not want to inherit a behaviour change for everyone. Kept as an open question for the authors. |
+| How an aborted request unwinds out of a wait | **We follow them.** A wait that is cut short returns FAILURE with an exception pending, not `zend_bailout()` | Their frame bookkeeping (stream in use, operations in flight) is only undone on the exception path; a bailout skips it. Open point to verify: the abort must not be catchable by the request's own `catch` blocks (an unwind-exit style exception, as `exit()` uses). |
