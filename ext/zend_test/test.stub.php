@@ -270,6 +270,9 @@ namespace {
     /** Waits on a helper thread for the given time, as a blocking system call would. */
     function zend_test_offload_sleep(int $milliseconds): void {}
 
+    /** Installs an IO wait handler that returns early (with 0) after at most $chunk_ms when it is asked to sleep; null removes it. */
+    function zend_test_io_wait_handler(?int $chunk_ms): void {}
+
     /** Takes the IO wait hook as $owner with handler "a" or "b" (two handlers that poll()). */
     function zend_test_io_wait_claim(string $owner, string $handler = "a"): bool {}
 

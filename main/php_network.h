@@ -596,9 +596,9 @@ PHPAPI bool php_io_wait_set_handler(php_io_wait_func handler);
 typedef bool (*php_io_wait_can_yield_func)(void);
 PHPAPI void php_io_wait_set_can_yield_query(php_io_wait_can_yield_func query);
 
-/* Who owns the hook. There is
- * one handler for the process, so a runtime that wants to own it says so by name,
- * and a second one is told no instead of replacing the first:
+/* Who owns the hook. There is one handler for the process, so a runtime that
+ * wants to own it says so by name, and a second one is told no instead of
+ * replacing the first:
  *  - php_io_wait_claim() installs handler (and its can_yield query, NULL for
  *    "every thread") when nobody holds the hook, or when the same handler does;
  *    it returns false, and changes nothing, when another handler is installed.

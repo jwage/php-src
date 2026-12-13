@@ -21,19 +21,6 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     request starts or during an active request. Initialize it with a designated
     initializer such as `.child_init_func = callback` after
     STANDARD_MODULE_PROPERTIES_EX.
-  . Added php_io_wait_handler, php_io_wait(), php_io_wait_can_yield() and
-    php_pollfd_for_yielding() (main/php_network.h): a SAPI can install a handler
-    that runs other requests while one waits for a file descriptor. Waits in
-    ext/standard, openssl, curl, pgsql, sockets and others go through it.
-    Without a handler they poll() as before. The handler is process wide; with
-    ZTS it must be able to tell which thread's request is waiting.
-  . Added php_offload_run() (main/php_offload.h): runs a blocking call on a
-    helper thread while other requests run, used for DNS lookups and pipe
-    writes when requests are interleaved. A call that is not interleaved runs
-    inline. php_flock_yielding() and php_waitpid_yielding() are flock() and
-    waitpid() that poll with a pause through the IO wait handler and use no
-    helper thread.
-    IO wait handler is process wide and is installed once.
   . Function pointer signature for interface_gets_implemented has been made
     void. Implementations are expected to use zend_error_noreturn upon failure.
   . Redefined ZEND_NORETURN to make use of the [[noreturn]] attribute for C++
@@ -122,6 +109,49 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . php_post_entries is now exposed as a symbol. Anything replacing POST
     handlers should use this when switching back to PHP's defaults, rather
     than having a copy of it.
+  . Added the IO wait hook (main/php_network.h, not available on Windows). It
+    lets whoever runs PHP, a SAPI or an embedding application, run something
+    else while PHP code waits for a file descriptor, instead of blocking in
+    poll(). php_io_wait_handler is a process wide function pointer, NULL by
+    default, with the semantics of poll(fds, nfds, timeout_ms): it returns the
+    number of ready descriptors, 0 on timeout (it may return 0 early, callers
+    loop until their own deadline) and -1 on error, and nfds == 0 is a sleep.
+    A handler runs on the stack of the waiting code and returns when it is
+    ready. Without a handler every call site polls as before.
+    * php_io_wait_claim(owner, handler, can_yield) installs the handler, and
+      fails without changing anything when another handler is installed.
+      php_io_wait_release() gives it back and php_io_wait_owner() names the
+      holder. php_io_wait_set_handler() installs a handler that names no
+      owner; it never replaces one that was claimed (E_CORE_WARNING, returns
+      false) and NULL clears it.
+    * Code that waits calls php_io_wait(fd, events, timeout_ms) or
+      php_pollfd_for_yielding(), which poll when there is no handler.
+      php_io_wait_can_yield() says whether the calling thread can give way
+      here, so that a client library is driven through its non-blocking
+      interface only when that pays.
+    * Under ZTS the handler is called from every PHP thread and receives no
+      context argument: it has to find the calling thread's own state, and it
+      must behave like poll() in a thread it has no state for (for example a
+      thread of an extension that runs PHP code on its own).
+      php_io_wait_can_yield() answers per thread through the can_yield
+      function given to the claim, or to php_io_wait_set_can_yield_query().
+      Install the handler once, before the PHP threads start; a debug ZTS
+      build asserts when a thread installs a different one.
+  . Added php_offload_run() and php_offload_run_copy() (main/php_offload.h).
+    They run a call that cannot be polled, such as a name lookup or a write to
+    a pipe, on a thread of a process wide helper pool while the calling code
+    is suspended through the IO wait hook. Where php_io_wait_can_yield() is
+    false the call simply runs in the caller. The function must use plain C
+    only: no Zend allocator, no PHP errors, no engine or extension globals.
+    php_offload_run_copy() works on a private copy of its argument, so that
+    tearing a request down never waits for the helper thread; use it for calls
+    that can take long. php_offload_set_max_threads() sets the pool size (the
+    default is 4). php_flock_yielding() and php_waitpid_yielding() are flock()
+    and waitpid() that poll without blocking and pause through the hook; they
+    use no helper thread. The pool needs POSIX threads, so configure now links
+    libpthread when it is found, also in NTS builds.
+  . The result of the IPv6 probe in php_network_getaddresses() is now an atomic
+    variable.
 
 - Deprecated:
   . ZEND_LONG_INT_OVFL(), ZEND_LONG_INT_UDFL(), ZEND_LONG_EXCEEDS_INT(),
