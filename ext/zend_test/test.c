@@ -152,6 +152,39 @@ static ZEND_FUNCTION(zend_test_offload_sleep)
 	php_offload_run(zend_test_offload_nap, &value);
 }
 
+/* a handler that, like one that has other work to do, wakes up early (with 0)
+ * and leaves the rest of the wait to its caller */
+static int zend_test_io_chunk_ms = 10;
+
+static int zend_test_io_wait_early(struct pollfd *fds, unsigned int nfds, int timeout_ms)
+{
+	if (nfds == 0) {
+		int ms = timeout_ms < 0 || timeout_ms > zend_test_io_chunk_ms ? zend_test_io_chunk_ms : timeout_ms;
+		struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
+
+		while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+		return 0;
+	}
+	return poll(fds, nfds, timeout_ms);
+}
+
+static ZEND_FUNCTION(zend_test_io_wait_handler)
+{
+	zend_long chunk_ms;
+	bool chunk_is_null;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_LONG_OR_NULL(chunk_ms, chunk_is_null)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (chunk_is_null) {
+		php_io_wait_set_handler(NULL);
+		return;
+	}
+	zend_test_io_chunk_ms = (int) chunk_ms;
+	php_io_wait_set_handler(zend_test_io_wait_early);
+}
+
 /* two handlers that only poll(), to tell who owns the hook */
 static int zend_test_io_wait_a(struct pollfd *fds, unsigned int nfds, int timeout_ms)
 {
