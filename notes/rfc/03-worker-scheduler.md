@@ -167,8 +167,8 @@ Per-thread schedulers sharing one run queue; a scheduler built on the Scheduler 
 
 ## Voting
 
-Only if posted as its own RFC: primary Yes/No/Abstain, 2/3. If folded into `04`, it is one
-vote with that RFC.
+Posted as its own piece (decided 2026-12-13): primary Yes/No/Abstain, 2/3. If a later decision
+folds it into `04`, it becomes one vote with that RFC.
 
 ## Rejected Features
 

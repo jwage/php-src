@@ -94,9 +94,11 @@ reviewers see where it goes.
 2. Piece 1: PR first or RFC first (see the table above).
 3. `struct pollfd` or `php_poll_*` as the signature of the hook (`01`, open question 1).
    Ask the Polling API author before posting.
-4. Fold the scheduler (3) into the FPM RFC (4) (recommended) or give it a `zend_test`
-   consumer.
-5. Fold the foreign-thread fix (6) into the threads RFC (5) (recommended).
+4. Scheduler (3): decided 2026-12-13 to keep it a separate, small piece. The question "who
+   uses it?" is answered in its description (the FPM piece, 4) or by a `zend_test` consumer.
+   Whether it shares RFC text with 4 is decided later, only if reviewers ask for a consumer.
+5. Foreign-thread fix (6): decided 2026-12-13 to keep it separate (a fix plus a test, a
+   plain-PR candidate). Smaller pieces review and merge more easily.
 6. History: the topic branches are merge-heavy (syncs, review bases). A PR to php-src wants
    a clean series. Decide whether to rebuild linear branches on a new base and, only on the
    fork, force-push; no rewrite of any pushed branch without a separate decision. New
