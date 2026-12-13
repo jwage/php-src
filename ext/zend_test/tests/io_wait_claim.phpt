@@ -68,7 +68,8 @@ bool(true)
 bool(false)
 after claim b: installed='a' owner='runtime-a'
 -- an embedder that names nobody does not take it from a named owner
-%sWarning: The IO wait hook is owned by runtime-a: a handler installed with php_io_wait_set_handler() does not replace it in %s on line %d
+
+Warning: The IO wait hook is owned by runtime-a: a handler installed with php_io_wait_set_handler() does not replace it in Unknown on line 0
 bool(false)
 after set b: installed='a' owner='runtime-a'
 bool(true)
