@@ -33,6 +33,8 @@ below for persistent connections).
 
 ## How to read it
 
+**Direction, not exact figures.** The rows were measured in different runs, at different times, on a machine that was not always quiet, so they are not strictly apples to apples: the FPM and FrankenPHP tables in particular came from separate runs, and differences of a few percent are noise. The exact values are not the point at this stage. What the tables are meant to show is that changing the execution model, so that one process handles several requests at once and switches to another while a request waits for IO, gives a large gain in throughput over serving one request at a time.
+
 - A process that waits on IO serves one request at a time (classic, FPM
   worker, FrankenPHP worker): throughput is processes / 22 ms, so it grows only
   with more processes and more memory. FPM worker and FrankenPHP worker match
