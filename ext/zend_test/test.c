@@ -186,10 +186,9 @@ static ZEND_FUNCTION(zend_test_io_wait_claim)
 		zend_argument_value_error(2, "must be \"a\" or \"b\"");
 		RETURN_THROWS();
 	}
-	/* the hook keeps the name: it must outlive the call */
-	static char name[64];
-	snprintf(name, sizeof(name), "%s", ZSTR_VAL(owner));
-	RETURN_BOOL(php_io_wait_claim(name, func, NULL));
+	/* the hook keeps the name for as long as the claim lasts: it must outlive the call
+	 * (a test helper, so it is never freed) */
+	RETURN_BOOL(php_io_wait_claim(strdup(ZSTR_VAL(owner)), func, NULL));
 }
 
 static ZEND_FUNCTION(zend_test_io_wait_release)

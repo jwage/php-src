@@ -80,8 +80,10 @@ list and what to do about each.
 
 1. Decide what a "request" is for your runtime: a fiber, a coroutine, another
    thread's stack.
-2. Install the handler with `php_io_wait_set_handler()`. In it: if not inside a request context, call
-   `poll()`; otherwise register the descriptors and timeout with your event
+2. Take the hook with `php_io_wait_claim("your-name", handler, can_yield)`; if it
+   returns false another runtime owns it, and yours must not run requests side by
+   side (see "Who owns a wait"). In the handler: if not inside a request context,
+   call `poll()`; otherwise register the descriptors and timeout with your event
    loop, suspend the context, and return the events when the loop resumes it.
 3. Separate per-request engine state: one `php_request_context` per request in
    flight (see REQUEST-CONTEXT.md and EXTENSION-AUTHORS.md). Without that,
@@ -137,6 +139,104 @@ engine. Such a thread has no scheduler and no request to suspend. The rules:
 - Installing the same handler again is not a write. A runtime that installs the
   handler itself while its loop runs must not take it away again under ZTS: another
   thread may be about to call it (the scheduler leaves it installed under ZTS).
+
+## Who owns a wait
+
+There is one hook for the process, and a wait starts wherever PHP code happens to
+be running: in a request's own fiber, in a userland `Fiber` a request created, in
+an event loop's callback, in a thread that no scheduler knows. This section says
+who decides what happens to each of them. The evidence for it, with the commands,
+is in ECOSYSTEM-COMPATIBILITY.md; what was not run is marked there.
+
+### 1. One owner of the hook, by name
+
+A runtime that wants to suspend callers takes the hook with
+`php_io_wait_claim(owner, handler, can_yield)` and gives it back with
+`php_io_wait_release(handler)`. `php_io_wait_owner()` names the holder.
+
+- The claim succeeds when nobody holds the hook, or when the same handler does.
+- It returns `false` and changes nothing when another handler is installed. The
+  caller then does not run requests side by side and says who holds the hook: the
+  scheduler of `main/php_scheduler.c` throws an `Error` from
+  `php_worker_handle_request()` ("Requests cannot run side by side: the IO wait hook
+  is owned by ..."), so a pool with `worker.concurrency` above 1 fails at the first
+  request of the script instead of running with two handlers.
+- The `can_yield` query is part of the claim. It belongs to the handler it was
+  claimed with and goes away with it.
+- `php_io_wait_set_handler()` still works for an embedder that installs one handler
+  once at startup. It names nobody, replaces another unnamed handler as before,
+  but never takes the hook from an owner that claimed it by name: it raises an
+  `E_CORE_WARNING` and returns `false`. `php_io_wait_set_handler(NULL)` clears it.
+- Writing `php_io_wait_handler` directly (the extension in `reactphp-experiment/`
+  does) bypasses all of this and is not supported next to another owner.
+
+The Scheduler ABI of php-src PR 22561 has the same shape: one scheduler per
+process, and a second `zend_async_scheduler_register()` gets a warning naming the
+first and returns `false`. If it lands, the module that registers the ABI
+scheduler is the owner of the hook too, and its handler suspends through the ABI.
+Do not split the two between modules: the engine would switch a coroutine while
+the other owner parks a fiber. The PR was not built for this document, so this is
+read from its source (`Zend/zend_async_API.c`) and not run.
+
+### 2. What the owner does with each caller
+
+The handler gets no context argument. The scheduler decides from the state of
+the calling thread:
+
+| Where the wait starts | What happens | Test |
+|---|---|---|
+| a request's own fiber, in a thread with a scheduler | the request is set aside, others run; it continues when its descriptors are ready or its timeout has passed | `worker-async-overlap.phpt` |
+| a userland `Fiber` (or a Fiber in a Fiber) created by a request | the same: the whole chain under the request's fiber is set aside as one unit, and continues inside the `Fiber`. The Fiber stays `running` for the engine meanwhile, so another request that calls `resume()` on it gets a `FiberError`. Fibers of one request do not wait side by side: the request is the unit | `worker-async-userland-fiber.phpt` |
+| an event loop that runs inside a request (Revolt, ReactPHP) | its waits (`stream_select()`, the Poll API, curl) reach the hook like any other and set the request aside. Only one request per thread can be inside such a loop at a time (see ECOSYSTEM-COMPATIBILITY.md) | experiments 1 and 2 there |
+| the script outside a request (boot, between two requests, shutdown) | `poll()` | [no test of a wait there] |
+| a thread without a scheduler (ext-parallel, a helper thread) | `poll()`; `php_io_wait_can_yield()` is false there | `worker-parallel-*.phpt` |
+| fiber switching is blocked (tick functions, pcntl signal handlers, fiber shutdown) | `poll()`; the debug log says so once per request (`wait_not_yielding`) | [no test of a wait there] |
+| a request that is being unwound (client gone, `request_terminate_timeout`) | `poll()` | `worker-async-client-abort.phpt`, `worker-async-terminate-once.phpt` (a Fiber parked in a hooked call at that moment: experiment 2 in ECOSYSTEM-COMPATIBILITY.md, no test) |
+| another owner holds the hook | the scheduler does not start; nothing is overlapped | `worker-async-hook-owner.phpt`, `ext/zend_test/tests/io_wait_claim.phpt` |
+
+### 3. A second runtime in the same process
+
+A second runtime cannot take the hook. It has three honest choices:
+
+1. Run in a thread that has no scheduler. The hook is `poll()` there and nothing
+   else is needed.
+2. Run on stacks the engine does not know (coroutines with their own stacks, as
+   Swoole and Swow have) inside `zend_fiber_switch_block()` /
+   `zend_fiber_switch_unblock()`. The scheduler checks
+   `zend_fiber_switch_blocked()` and polls instead of switching; the engine uses the
+   same switch for tick functions and signal handlers. Without it a wait on such a
+   stack would save `EG(current_fiber_context)`, which that runtime does not
+   maintain, and resume the wrong stack. Read from the code
+   (`php_scheduler_io_wait()`); not run with ext-swoole or ext-swow.
+3. Own the hook instead (claim it), and not run the FPM scheduler.
+
+Swoole and Swow replace function and stream handlers and switch their own stacks;
+they do not call `php_io_wait_handler`, so the two do not meet at the hook, they
+meet at the process (see above for the stacks) [unverified].
+
+### 4. What is guaranteed
+
+- Every call site that waits has the semantics of `poll()` and works with no
+  handler at all. A handler can always answer with `poll()`'s result, and may
+  return early with 0.
+- A thread or context the owner cannot suspend gets `poll()`; it is never
+  suspended by a handler that does not own it.
+- A wait set aside by the scheduler is resumed on the same stack, and the request's
+  engine state (including `EG(active_fiber)` and the VM stack of a userland Fiber)
+  is the one it left.
+- One owner at a time: a second claim fails with the owner's name; a release by
+  a non-owner does nothing.
+
+### 5. What is not guaranteed
+
+- That an application is safe for overlapping requests, or that a library that
+  keeps one process wide state (a `{main}` suspension, a connection, a loop)
+  behaves with two requests inside it. Revolt and Amp do not: a second request
+  that suspends while another is inside the loop fails with an `Error`.
+- That a loop leaves nothing behind. Callbacks registered by one request run in
+  the next one that waits (ECOSYSTEM-COMPATIBILITY.md, experiment 2).
+- That a waiting request is not made to run other requests' work by the engine:
+  the garbage collector and its roots are shared by the requests of a thread.
 
 ## What the hook does not do
 
