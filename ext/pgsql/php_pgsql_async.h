@@ -10,6 +10,9 @@
 #include "php_offload.h"
 #include "php_streams.h"
 #include <libpq-fe.h>
+#ifdef HAVE_LANGINFO_H
+# include <langinfo.h>
+#endif
 
 /* The next result of a command sent with PQsend*(), or NULL when there are none. */
 static inline PGresult *pgsql_next_result(PGconn *conn)
@@ -530,12 +533,31 @@ static inline int pgsql_cancel(PGconn *conn, char *errbuf, int errbufsize)
 
 /* PQsetClientEncoding() sends a query and waits for its answer. The answer to SET
  * changes the encoding libpq escapes in as well, so the command is sent the same
- * way as any other. ("auto" is worked out by libpq from the locale, which it does not
- * offer to anyone else: that one stays as it is.) */
+ * way as any other. "auto" is worked out by libpq from the locale's character set
+ * (which it does not offer to anyone else) before it sends that query: the same
+ * name is worked out here, from the same place, so that "auto" is sent like any
+ * other name. A character set that PostgreSQL does not know by that name (libpq
+ * also keeps a table of the system's own spellings) is left to libpq, which waits
+ * for its one round trip. */
 static inline int pgsql_set_client_encoding(PGconn *conn, const char *encoding)
 {
-	if (!php_io_wait_can_yield() || strcasecmp(encoding, "auto") == 0) {
+	if (!php_io_wait_can_yield()) {
 		return PQsetClientEncoding(conn, encoding);
+	}
+
+	if (strcasecmp(encoding, "auto") == 0) {
+		int id = -1;
+#ifdef HAVE_LANGINFO_H
+		const char *codeset = nl_langinfo(CODESET);
+
+		if (codeset && *codeset) {
+			id = pg_char_to_encoding(codeset);
+		}
+#endif
+		if (id < 0) {
+			return PQsetClientEncoding(conn, encoding);
+		}
+		encoding = pg_encoding_to_char(id);
 	}
 
 	const char *values[1] = {encoding};

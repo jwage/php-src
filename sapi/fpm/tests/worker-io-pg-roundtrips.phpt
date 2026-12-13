@@ -31,6 +31,15 @@ switch ($how) {
         touch($slow);
         echo pg_set_client_encoding($c, 'LATIN1') === 0 && pg_client_encoding($c) === 'LATIN1' ? '' : 'Error: encoding ';
         break;
+    case 'set_client_encoding_auto':
+        /* "auto" is the locale's character set: no round trip of its own that blocks */
+        setlocale(LC_CTYPE, 'C.UTF-8');
+        $c = pg_connect($dsn);
+        pg_set_client_encoding($c, 'LATIN1');
+        touch($slow);
+        echo pg_set_client_encoding($c, 'auto') === 0 && pg_client_encoding($c) === 'UTF8' ? '' : 'Error: encoding auto ';
+        setlocale(LC_CTYPE, 'C');
+        break;
     case 'close_stmt':
         $c = pg_connect($dsn);
         pg_prepare($c, 's1', 'select 1');
@@ -77,7 +86,7 @@ switch ($how) {
 PHP;
 
 pgio_run('worker-io-pg-roundtrips', $handler, [
-    'lo_read', 'lo_create', 'set_client_encoding', 'close_stmt', 'pdo_lob_read', 'pdo_close_stmt', 'socket_poll', 'get_result', 'pdo_notify',
+    'lo_read', 'lo_create', 'set_client_encoding', 'set_client_encoding_auto', 'close_stmt', 'pdo_lob_read', 'pdo_close_stmt', 'socket_poll', 'get_result', 'pdo_notify',
 ]);
 
 ?>
@@ -86,6 +95,7 @@ Done
 lo_read: the quick request was served meanwhile: yes
 lo_create: the quick request was served meanwhile: yes
 set_client_encoding: the quick request was served meanwhile: yes
+set_client_encoding_auto: the quick request was served meanwhile: yes
 close_stmt: the quick request was served meanwhile: yes
 pdo_lob_read: the quick request was served meanwhile: yes
 pdo_close_stmt: the quick request was served meanwhile: yes
