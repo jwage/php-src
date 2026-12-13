@@ -59,6 +59,9 @@ between requests. The usual culprits:
   `register_tick_function()` or `mb_regex_set_options()` and expects it to stay put:
   these belong to the process and are shared by the requests in flight (`chdir()` is
   kept per request, see ISOLATION.md)
+- code coverage or profiling with xdebug or pcov: these keep their state in the process,
+  so with overlapping requests the results of one request are cut short by the next;
+  collect coverage with `worker.concurrency = 1`
 
 Then measure. The gain comes from requests that wait: database queries, HTTP calls
 to other services, slow clients. A request that only computes gains nothing and

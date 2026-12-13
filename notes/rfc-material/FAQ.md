@@ -33,7 +33,11 @@ application in an unknown state (`worker-async-terminate-once.phpt`).
 **Does it work with opcache, JIT, xdebug, New Relic and other extensions?**
 See [EXTENSION-STATUS.md](EXTENSION-STATUS.md) for the review of bundled extensions. Third
 party extensions that keep request state in globals need the same care as in any
-long-lived process.
+long-lived process. Code coverage and profiling with xdebug or pcov are process state,
+not request state: with overlapping requests the windows of one request are cut by
+the next, so use `worker.concurrency = 1` when collecting coverage. The extensions
+load and run in worker mode without crashing, but this was tested on NTS only (see
+[ECOSYSTEM-COMPATIBILITY.md](../ECOSYSTEM-COMPATIBILITY.md)).
 
 **Which platforms?** Linux, macOS and BSD, NTS and ZTS. FPM does not exist on
 Windows.
@@ -45,7 +49,9 @@ are covered by `worker-async-pm-dynamic.phpt` and `worker-async-pm-ondemand.phpt
 a burst of more requests than one child holds is answered in full and in parallel, a
 child that goes idle while a long request is still in flight does not lose it
 (the process manager's idle kill is a graceful quit, which drains), and the pool
-serves on after the number of children changed.
+serves on after the number of children changed. A child with nothing in flight counts
+as idle again, so `pm = dynamic` trims above `pm.max_spare_servers` and
+`pm = ondemand` reaps after `pm.process_idle_timeout` (`worker-async-pm-idle.phpt`).
 
 ## Known limits (decided, not fixed)
 
