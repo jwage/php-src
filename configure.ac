@@ -576,6 +576,7 @@ AC_CHECK_FUNCS([
   setitimer
   shutdown
   sigprocmask
+  sigtimedwait
   splice
   statfs
   statvfs
@@ -610,6 +611,8 @@ AC_FUNC_STRERROR_R
 
 dnl Check for functions inside their belonging headers.
 AC_CHECK_HEADER([sys/prctl.h], [AC_CHECK_FUNCS([prctl])])
+AC_CHECK_HEADERS([sys/signalfd.h sys/pidfd.h])
+AC_CHECK_FUNCS([pidfd_open signalfd pipe2])
 AC_CHECK_HEADER([sys/procctl.h], [AC_CHECK_FUNCS([procctl])])
 
 AX_FUNC_WHICH_GETHOSTBYNAME_R
@@ -1703,6 +1706,9 @@ PHP_ADD_SOURCES([main/io], m4_normalize([
     php_io_copy_freebsd.c
     php_io_copy_solaris.c
     php_io_copy_macos.c
+    php_io_hooks.c
+    php_io_pipe.c
+    php_io_queue_poll.c
   ]),
   [-DZEND_ENABLE_STATIC_TSRMLS_CACHE=1])
 
@@ -1714,6 +1720,7 @@ PHP_ADD_SOURCES([main/poll], m4_normalize([
     poll_core.c
     poll_fd_table.c
     poll_handle.c
+    poll_source.c
   ]),
   [-DZEND_ENABLE_STATIC_TSRMLS_CACHE=1])
 

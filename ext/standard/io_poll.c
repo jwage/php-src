@@ -1016,6 +1016,126 @@ PHP_METHOD(Io_Poll_Context, getBackend)
 	RETURN_OBJ_COPY(zend_enum_get_case_cstr(php_io_poll_backend_class_entry, backend_name));
 }
 
+/* ---- MINIMAL IMPLEMENTATION (io-ops, not lifted from php/php-src#23997) ----
+ * StreamPollWeakHandle: the object that identifies a stream to the IO hooks (php_io_op.handle,
+ * php_io_registration.handle). php/php-src#23997 also exposes it to scripts and retires userland
+ * watchers when the stream closes; neither belongs here: this one has no methods, no interface
+ * and no userland watchers, so closing only has to forget the stream. It does not hold a
+ * reference on the stream; the stream holds the one reference to the handle and releases it in
+ * php_stream_free() through php_stream_release_io(). */
+
+static zend_class_entry *php_stream_poll_weak_handle_class_entry;
+
+typedef struct php_stream_poll_weak_handle_data {
+	php_stream *stream; /* Not referenced, NULL once closed */
+} php_stream_poll_weak_handle_data;
+
+static php_socket_t php_stream_poll_weak_handle_get_fd(php_poll_handle_object *handle)
+{
+	php_stream_poll_weak_handle_data *data = handle->handle_data;
+	if (!data || !data->stream) {
+		return SOCK_ERR;
+	}
+	php_socket_t fd;
+	if (php_stream_cast(data->stream, PHP_STREAM_AS_FD_FOR_POLL | PHP_STREAM_CAST_INTERNAL,
+				(void *) &fd, 1) != SUCCESS || fd == -1) {
+		return SOCK_ERR;
+	}
+	return fd;
+}
+
+/* No liveness check: that is IO, and the handle is asked from inside the stream's operations */
+static int php_stream_poll_weak_handle_is_valid(php_poll_handle_object *handle)
+{
+	php_stream_poll_weak_handle_data *data = handle->handle_data;
+	return data && data->stream && !data->stream->eof;
+}
+
+static void php_stream_poll_weak_handle_cleanup(php_poll_handle_object *handle)
+{
+	php_stream_poll_weak_handle_data *data = handle->handle_data;
+	if (data) {
+		if (data->stream) {
+			data->stream->weak_poll_handle = NULL;
+		}
+		efree(data);
+		handle->handle_data = NULL;
+	}
+}
+
+/* Called from php_stream_free() while the fd is still open */
+PHPAPI void php_stream_poll_weak_handle_notify(zend_object *handle_obj)
+{
+	php_poll_handle_object *handle = PHP_POLL_HANDLE_OBJ_FROM_ZOBJ(handle_obj);
+	php_stream_poll_weak_handle_data *data = handle->handle_data;
+	if (data) {
+		data->stream = NULL;
+	}
+}
+
+static php_poll_handle_ops php_stream_poll_weak_handle_ops = {
+	.get_fd   = php_stream_poll_weak_handle_get_fd,
+	.is_valid = php_stream_poll_weak_handle_is_valid,
+	.cleanup  = php_stream_poll_weak_handle_cleanup,
+};
+
+static zend_object *php_stream_poll_weak_handle_create_object(zend_class_entry *ce)
+{
+	php_poll_handle_object *intern = php_poll_handle_object_create(
+			sizeof(php_poll_handle_object), ce, &php_stream_poll_weak_handle_ops);
+	return &intern->std;
+}
+
+PHPAPI zend_object *php_stream_get_poll_handle(php_stream *stream, bool expose)
+{
+	php_poll_handle_object *intern;
+
+	if (stream->weak_poll_handle) {
+		intern = PHP_POLL_HANDLE_OBJ_FROM_ZOBJ(stream->weak_poll_handle);
+	} else {
+		zval handle_zv;
+		object_init_ex(&handle_zv, php_stream_poll_weak_handle_class_entry);
+		intern = PHP_POLL_HANDLE_OBJ_FROM_ZV(&handle_zv);
+
+		php_stream_poll_weak_handle_data *data = emalloc(sizeof(php_stream_poll_weak_handle_data));
+		data->stream = stream;
+		intern->handle_data = data;
+
+		/* The reference is the stream's */
+		stream->weak_poll_handle = Z_OBJ(handle_zv);
+	}
+	if (expose) {
+		intern->flags |= PHP_POLL_HANDLE_F_EXPOSED;
+	}
+	return &intern->std;
+}
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_php_stream_poll_weak_handle_ctor, 0, 0, 0)
+ZEND_END_ARG_INFO()
+
+static ZEND_NAMED_FUNCTION(php_stream_poll_weak_handle_ctor)
+{
+	zend_throw_error(NULL, "Direct instantiation of %s is not allowed", ZSTR_VAL(Z_OBJCE_P(ZEND_THIS)->name));
+}
+
+static const zend_function_entry php_stream_poll_weak_handle_methods[] = {
+	ZEND_RAW_FENTRY("__construct", php_stream_poll_weak_handle_ctor,
+			arginfo_php_stream_poll_weak_handle_ctor, ZEND_ACC_PRIVATE, NULL, NULL)
+	ZEND_FE_END
+};
+
+static void php_stream_poll_weak_handle_register_class(void)
+{
+	zend_class_entry ce;
+	INIT_CLASS_ENTRY(ce, "StreamPollWeakHandle", php_stream_poll_weak_handle_methods);
+	php_stream_poll_weak_handle_class_entry = zend_register_internal_class_ex(&ce, NULL);
+	php_stream_poll_weak_handle_class_entry->ce_flags |=
+		ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	php_stream_poll_weak_handle_class_entry->create_object = php_stream_poll_weak_handle_create_object;
+	php_stream_poll_weak_handle_class_entry->default_object_handlers = &php_io_poll_handle_object_handlers;
+}
+/* ---- end of the minimal implementation ---- */
+
 /* Initialize the stream poll classes - add to PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(poll)
 {
@@ -1039,6 +1159,8 @@ PHP_MINIT_FUNCTION(poll)
 	php_io_poll_handle_object_handlers.free_obj = php_poll_handle_object_free;
 	php_io_poll_handle_object_handlers.clone_obj = NULL;
 	php_stream_poll_handle_class_entry->default_object_handlers = &php_io_poll_handle_object_handlers;
+
+	php_stream_poll_weak_handle_register_class();
 
 	/* Register Watcher class */
 	php_io_poll_watcher_class_entry = register_class_Io_Poll_Watcher();
