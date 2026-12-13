@@ -1,0 +1,218 @@
+# Relation to other work
+
+This page says how the FPM worker mode, the scheduler and the IO wait hook
+relate to work that already exists in php-src or around it, and what this work
+deliberately does not do. It is written for reviewers who ask "does this overlap
+with X?".
+
+How to read the claims. Each one is one of:
+
+- **[code]** checked in this tree (paths are relative to the repository root and
+  resolve on the `fpm-async` branch; this branch holds documents only).
+- **[source]** read on the linked public page or pull request on 2026-12-12. These
+  pages change; check the link before relying on a state or a number.
+- **[unknown]** not checked, not tested, or not decided. Listed again at the end.
+
+Links to other pages in this directory (`IO-HOOK.md`, `ISOLATION.md`, ...) resolve
+on `fpm-async`, not on this branch.
+
+## Summary
+
+| Work | What it is | Overlap with this work | What this work does about it |
+|---|---|---|---|
+| `Io\Poll` and `main/poll/` (Polling API RFC) | Readiness polling: epoll, kqueue, event ports, WSAPoll, poll backends, internal C API and a userland API | Both wait for descriptors. The hook's handler has the shape of `poll()`; `Io\Poll` is a backend API | Does not replace it. Makes `Io\Poll\Context::wait()` yield under the hook for two backends (below) |
+| php-src PR 22538, signal handlers before restarting syscalls | Engine change so PHP signal handlers run before an interrupted syscall is restarted | A runtime that suspends in IO needs signals handled at the wait | Not used, not required by the code here. Interaction with signals during waits is [unknown] |
+| Upstream "IO hooks" work | Announced on the mailing list; no RFC page found | Same problem as `php_io_wait_handler` | Shape upstream is [unknown]. This branch's hook is one function pointer; see below |
+| Scheduler ABI RFC and php-src PR 22561 | Engine notification points so an extension can register a scheduler for coroutines | Both put a scheduler between the engine and IO | `main/php_scheduler.c` is a separate, SAPI-neutral scheduler that does not use that ABI. Whether they can share code is [unknown] |
+| True Async RFC (canceled) and its engine API RFC | Userland coroutines, scopes, cancellation, reactor | Overlap only in goal (many requests per process) | No userland API, so none of its API questions apply here |
+| ext-parallel | Threads with their own engine, ZTS | Different mechanism (threads, not fibers) | Tested alongside: a request can hand blocking work to a thread and poll for it |
+| Fibers | Engine fibers (PHP 8.1) | The scheduler runs each request in a fiber context | Uses the engine's fiber switch from C; adds no PHP-visible fiber API |
+| FrankenPHP | Go server embedding PHP, worker mode | Same worker idea; a port of the hook exists outside this repository | Documented in `FAQ.md` and `BENCHMARKS.md`; the port is not part of this tree |
+| Swoole | PHP extension with its own coroutine runtime | Same goal of overlapping waits | Not compared here [unknown]; see the end |
+
+## Io\Poll and the Polling API
+
+What exists. The base of this work (`a994c624f0`) already contains
+`main/poll/` with the backends `epoll`, `kqueue`, `eventport`, `poll` and
+`wsapoll`, and `ext/standard/io_poll.c` with `Io\Poll\Context` [code]. It is the
+accepted Polling API RFC, [wiki.php.net/rfc/poll_api](https://wiki.php.net/rfc/poll_api) [source];
+the implementation was proposed as php-src PR 19572 ("Streams Poll API"), which
+GitHub reports as closed and not merged, so the code in the tree may have
+arrived another way [source, unknown].
+
+What this work does not do: it does not build on it. The scheduler waits with
+`php_poll2()`, a thin wrapper over `poll(2)` declared in `main/php_network.h`
+(`main/php_scheduler.c`, in `php_scheduler_io_wait()` and in the main loop) [code].
+Nothing under `main/php_scheduler.c`, `main/offload.c` or `sapi/fpm/fpm/` calls the
+`php_poll_*` context API [code, checked by search]. The reasons are not written
+down by the original author of the code [unknown]; one visible difference is that
+the hook passes plain `struct pollfd` arrays and the request is suspended while it
+waits, which `Io\Poll`'s context object (add, modify, wait on a set that lives
+across calls) does not do.
+
+What this work changes in it (4 files, 54 lines added, 2 removed against the base
+[code]): when a handler is installed and the caller can give way
+(`php_io_wait_can_yield()`), `Io\Poll\Context::wait()` with a non-zero timeout waits through
+the handler instead of blocking the child.
+
+- **epoll backend**: the wait is made on the epoll descriptor itself (readable when
+  events are pending) through the handler, then the pending events are fetched
+  without waiting (`main/poll/poll_backend_epoll.c`).
+- **poll backend**: waits through `php_poll_yield_wait()`; with no descriptors it
+  sleeps through the handler instead of `nanosleep()` (`main/poll/poll_backend_poll.c`).
+- `php_poll_yield_wait()` (`main/poll/poll_core.c`) repeats the handler call until
+  the deadline when the handler returns early. Not available on Windows (`#ifndef PHP_WIN32`).
+- **kqueue, event ports, WSAPoll**: not changed, so they still block the whole
+  child. Untested here [code, BLOCKING-IO.md].
+- Test: `sapi/fpm/tests/worker-io-io-poll.phpt` (epoll and poll backends, an event
+  and a timeout, other request served meanwhile; Linux only).
+
+Open question for review: whether the hook should be expressed with the poll
+context API rather than `struct pollfd`. Not decided [unknown].
+
+## The IO hooks work and signals (php-src PR 22538)
+
+What is public [source]: the mailing-list thread "Concurrency Support in the PHP
+Engine" mentions IO hooks work in progress, with TLS-related changes and
+php-src PR 22538 ("Execute signal handlers before restarting syscalls", open as a
+draft on 2026-12-12) named as a prerequisite. No RFC page for IO hooks was found.
+The details of that design are [unknown] to this work, so nothing here claims
+compatibility with it.
+
+What this branch has [code]: one process-wide pointer, `php_io_wait_handler`
+(`main/php_network.h`), with `poll()` semantics, installed through
+`php_io_wait_set_handler()`; helper functions `php_io_wait()`,
+`php_pollfd_for_yielding()`, `php_io_wait_can_yield()`; and a helper-thread pool
+(`php_offload_run()`, `php_offload_run_copy()`) for calls that cannot be polled.
+With no handler installed each call falls back to the call it replaced. The
+contract is in `IO-HOOK.md`; the list of places that use it is
+`SUSPENSION-POINTS.md`.
+
+Signals: the scheduler's own wait ignores `EINTR` and goes on
+(`main/php_scheduler.c`, main loop). Whether a PHP signal handler (pcntl) runs on
+time while a request is parked is not tested by any test in `sapi/fpm/tests/`
+[code, checked by search] and is [unknown]. A change like PR 22538 would be needed
+to say anything stronger.
+
+## The Scheduler ABI RFC and php-src PR 22561
+
+What is public [source]: the RFC "Concurrency Support in the PHP Engine"
+([wiki.php.net/rfc/async_scheduler_abi](https://wiki.php.net/rfc/async_scheduler_abi), draft v0.9 when read)
+and php-src PR 22561 ("Zend async Scheduler ABI", open on 2026-12-12). It adds engine
+notification points so one extension can register a scheduler; it adds no PHP
+classes, functions or syntax, and leaves IO blocking. Its changed-file count
+differed between readings (100 files in earlier notes, 142 on 2026-12-12), so treat
+the size as moving.
+
+How the two differ [code, source]:
+
+- The scheduler here (`main/php_scheduler.c`, 593 lines) is a plain C module. A SAPI
+  supplies `php_scheduler_ops` and calls `php_scheduler_init()`,
+  `php_scheduler_handle_request()` and `php_scheduler_abort()`. It does not register
+  with, or require, anything in the ABI.
+- It runs one request per fiber context it creates itself and switches with
+  `zend_fiber_switch_context()`; it sets `EG(active_fiber)` to NULL in the request
+  (`php_scheduler_execute()`).
+- It also handles things the ABI RFC does not claim: the FastCGI read of the
+  request inside the fiber, `max_execution_time` per slice, the response flush,
+  unwinding requests when the script ends.
+
+What is not known [unknown]: whether this scheduler could be written as a scheduler
+registered through the ABI; whether both could be active in one process (no test
+tries); which of the two should own the "switch on IO wait" step if the ABI
+lands. Per-request state is a related but different mechanism: this work uses a
+registry with suspend, resume and reset per entry (`main/php_request_context.h`);
+the ABI offers a per-coroutine storage keyed by id. How they would meet is not
+designed.
+
+## True Async
+
+The True Async RFC is marked canceled on its wiki page (version 1.7, voting not
+held) [source: [wiki.php.net/rfc/true_async](https://wiki.php.net/rfc/true_async)]. Its separate engine API RFC and php-src
+PR 19142 were not merged [source]. This work shares the goal that several requests
+make progress in one process, and shares none of its proposed userland surface
+(coroutines, scopes, cancellation, awaitables, new keywords or functions). The
+objections raised against it that concern shared global state while a request is
+suspended do apply here; the answer given is `ISOLATION.md` (what is switched,
+what is shared, generated from the registry) and `THREAT-MODEL.md`, and the
+explicit list in `SUSPENSION-POINTS.md`.
+
+## ext-parallel
+
+ext-parallel (third party, ZTS only) runs a closure in a thread with its own
+engine. It is a different tool from fibers: it runs PHP in parallel, it does not
+make waits overlap. The two compose: a request that must run blocking code
+(`ldap`, `password_hash()`) can hand it to a thread and poll `$future->done()`
+with `usleep()`, which yields through the hook. This is tested with ext-parallel
+master `f8b0003` in nine `sapi/fpm/tests/worker-parallel-*.phpt` tests [code];
+`BLOCKING-IO.md` ("Running blocking code in parallel threads") has the rules and the
+measured cost. `Future::value()`, `Channel::recv()` and a blocking
+`Events::poll()` block the whole child (test: `worker-parallel-blocking-wait.phpt`).
+
+## Fibers
+
+The scheduler uses the engine's fiber contexts from C. It adds no PHP function,
+class or ini setting for fibers [code]. Two things follow:
+
+- A fiber switch is refused while the engine has blocked switching (tick functions,
+  pcntl signal handlers, and after fiber shutdown); a wait made there does not
+  yield but waits like `poll()` (`php_scheduler_io_wait()` checks
+  `zend_fiber_switch_blocked()`) [code].
+- A request that itself uses userland `Fiber` objects and waits inside one: not
+  covered by any test in `sapi/fpm/tests/` [code, checked by search]. Whether it
+  works is [unknown]. Libraries built on fibers (Revolt, Amp, ReactPHP) inside a
+  request are likewise [unknown].
+
+## FrankenPHP
+
+`FAQ.md` states the difference: worker mode in FrankenPHP is one request at a time
+per thread, this work can overlap requests in a child. The IO hook and the scheduler
+are in `main/` and do not mention FPM (`REQUEST-CONTEXT.md`, "Porting a SAPI"). A
+port of the hook to FrankenPHP exists as a prototype outside this repository, and
+`BENCHMARKS.md` has rows measured with it; its code is not reviewable here and
+those rows describe a prototype [source: `RFC-SPLIT.md`, `BENCHMARKS.md`]. FrankenPHP's own work on
+request lifecycle hooks for worker SAPIs is a separate proposal; how it relates to
+the registry here is [unknown] to this page.
+
+## Swoole and other runtimes
+
+`README.md` lists Swoole, RoadRunner, ReactPHP, AMPHP and FrankenPHP as existing
+ways to overlap waits, all of which ask the application, stack or deployment to
+change; the aim here is a path through PHP-FPM that keeps them. Only FrankenPHP and
+ReactPHP are measured in `BENCHMARKS.md`. Swoole, RoadRunner and AMPHP were not
+measured, and no claim about their behaviour or compatibility is made here
+[unknown].
+
+## What this work does not do
+
+- No userland async API: no `async`, `await`, `spawn`, coroutine, promise, scope or
+  cancellation function or class, and no new syntax [code: the only new PHP
+  function outside tests is `php_worker_handle_request()` in
+  `sapi/fpm/fpm/fpm_main.stub.php`, available in the FPM SAPI only; the other new
+  stubs are `zend_test_*` helpers in `ext/zend_test/test.stub.php`; the new
+  settings are FPM pool directives (`worker.*`), not php.ini entries].
+- No change to behaviour when the feature is unused: with no handler installed
+  every hooked call behaves as before, and pools without `worker.script` are
+  classic FPM. The cost of the unused path has not been measured on a quiet
+  machine yet [unknown; listed as open work].
+- No preemption: CPU-bound code and libraries that do their own IO still block the
+  child (`BLOCKING-IO.md`).
+- No isolation of application state between overlapping requests: frameworks that
+  keep "the current request" in shared services are not safe as they are
+  (`ISOLATION.md`, "Frameworks"; measured, 0 of 300 requests saw their own).
+- No hosting of mutually untrusted code in one child (`THREAT-MODEL.md`).
+- No Windows support: FPM does not exist there [code]; `php_poll_yield_wait()` and
+  parts of the hook are `#ifndef PHP_WIN32` [code].
+
+## Unknowns collected
+
+1. Whether the hook should be expressed through the `php_poll_*` context API.
+2. Behaviour of kqueue, event ports and WSAPoll backends of `Io\Poll` under the hook.
+3. Timely PHP signal handling while a request is parked (PR 22538 territory).
+4. Compatibility with the shape of the upstream IO hooks design.
+5. Whether this scheduler can run on the Scheduler ABI, or alongside it.
+6. Userland `Fiber` use and fiber-based libraries inside a request.
+7. Behaviour against Swoole, RoadRunner and AMPHP in the same process or pool.
+8. The cost of the unused path (no handler) against a stock build.
+9. The exact merge state of PR 19572 and whether the Polling API code in the base
+   came from it.
