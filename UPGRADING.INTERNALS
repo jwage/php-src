@@ -183,6 +183,34 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     void php_libxml_switch_context(const zval *context, zval *oldcontext) to
     php_stream_context *php_libxml_switch_context(php_stream_context *context)
 
+- Streams:
+  . Waits in the stream layer go through the IO wait hook (see
+    php_io_wait_claim()) when a handler is installed, so that a SAPI that
+    runs several requests in one process can run another request meanwhile.
+    Without a handler the code paths are the ones of before, except where
+    noted. This covers reads and writes on plain files, pipes and terminals,
+    TCP, UDP, unix and TLS sockets (read, write, connect, accept, handshake),
+    stream_socket_recvfrom(), stream_socket_sendto(), stream_socket_accept(),
+    fwrite() on a socket without a timeout, flock() (php_flock_yielding()),
+    pclose() and host name lookups (php_network_getaddresses(),
+    php_network_gethostbyname()), which run on a helper thread.
+  . With a handler installed: a read from a pipe, terminal or device waits
+    through php_io_wait() first; a read from a regular file uses
+    preadv2(RWF_NOWAIT) on Linux and falls back to a helper thread
+    (php_offload_run()) when the data is not cached; a write to a pipe or FIFO
+    waits for POLLOUT and writes pieces of PIPE_BUF, so that it holds no helper
+    thread (other non-seekable descriptors still use one); copy(),
+    stream_copy_to_stream() and file_put_contents() with a stream source go
+    through the stream operations instead of copy_file_range(), sendfile() or
+    splice(); readfile() and fpassthru() do not mmap() the file. The bz2
+    extension reads a socket or pipe through the stream layer into a temporary
+    file instead of letting libbz2 read the descriptor.
+  . Independent of a handler: a failure of preadv2(RWF_NOWAIT) with EOPNOTSUPP
+    or EINVAL is remembered per stream, no longer for the whole process. A
+    failed host name lookup that ran on a helper thread leaves its reason in
+    h_errno of the calling thread (ext/sockets reports it), and such a lookup
+    works on a private copy of its arguments.
+
 - MySQLi:
   . Removed the reverse API. The mysqlnd_reverse_api.h header, the
     MYSQLND_REVERSE_API struct and the functions zval_to_mysqlnd(),

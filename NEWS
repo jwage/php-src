@@ -235,6 +235,9 @@ PHP                                                                        NEWS
     and SQLite3Result::finalize()). (Ilia Alshanetsky)
 
 - Streams:
+  . Reads, writes, connects, host name lookups, flock() and pclose() wait
+    through the IO wait hook when a SAPI has installed a handler, so that it
+    can run other requests meanwhile. Nothing changes without a handler.
   . Applied the so_linger, so_rcvbuf and so_sndbuf context options to unix
     sockets. (David Carlier)
   . Fixed a use-after-free when a user stream wrapper unregisters itself from
