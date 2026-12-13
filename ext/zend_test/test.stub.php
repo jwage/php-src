@@ -270,6 +270,19 @@ namespace {
     /** Waits on a helper thread for the given time, as a blocking system call would. */
     function zend_test_offload_sleep(int $milliseconds): void {}
 
+    /** Takes the IO wait hook as $owner with handler "a" or "b" (two handlers that poll()). */
+    function zend_test_io_wait_claim(string $owner, string $handler = "a"): bool {}
+
+    function zend_test_io_wait_release(string $handler = "a"): void {}
+
+    /** The hook installed the way an embedder that names nobody does: php_io_wait_set_handler(). */
+    function zend_test_io_wait_set(string $handler): bool {}
+
+    function zend_test_io_wait_owner(): ?string {}
+
+    /** Which handler is installed: "a", "b", "other" or null. */
+    function zend_test_io_wait_installed(): ?string {}
+
     function &zend_test_forward_reference(mixed &$value): mixed {}
 
     function zend_test_compile_string(string $source_string, string $filename, int $position): void {}
