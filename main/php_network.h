@@ -574,7 +574,7 @@ END_EXTERN_C()
 typedef int (*php_io_wait_func)(struct pollfd *fds, unsigned int nfds, int timeout_ms);
 extern PHPAPI php_io_wait_func php_io_wait_handler;
 
-/* The contract for whoever embeds PHP (see sapi/fpm/docs/IO-HOOK.md):
+/* The contract for whoever embeds PHP:
  *  - the handler is process wide, one for every PHP thread. Install it once,
  *    before the PHP threads start (php_io_wait_set_handler()); a debug build
  *    asserts when a second thread installs a different one.
@@ -596,7 +596,7 @@ PHPAPI bool php_io_wait_set_handler(php_io_wait_func handler);
 typedef bool (*php_io_wait_can_yield_func)(void);
 PHPAPI void php_io_wait_set_can_yield_query(php_io_wait_can_yield_func query);
 
-/* Who owns the hook (see sapi/fpm/docs/IO-HOOK.md, "Who owns a wait"). There is
+/* Who owns the hook. There is
  * one handler for the process, so a runtime that wants to own it says so by name,
  * and a second one is told no instead of replacing the first:
  *  - php_io_wait_claim() installs handler (and its can_yield query, NULL for
