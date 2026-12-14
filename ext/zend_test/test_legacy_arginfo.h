@@ -1,5 +1,5 @@
 /* This is a generated file, edit test.stub.php instead.
- * Stub hash: b3c6209d96da50e9aa0e0dbd0ee5e9926d64be4d
+ * Stub hash: 4a177b239f96defc87a503d633ea9e7f327f859f
  * Has decl header: yes */
 
 #include "zend_constants.h"
@@ -308,6 +308,26 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_zend_test_gh19792 arginfo_zend_trigger_bailout
 
+#define arginfo_zend_test_request_state_registry arginfo_zend_trigger_bailout
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_request_context_probe, 0, 0, 3)
+	ZEND_ARG_INFO(0, first)
+	ZEND_ARG_INFO(0, second)
+	ZEND_ARG_INFO(0, third)
+ZEND_END_ARG_INFO()
+
+#define arginfo_zend_test_request_context_probe_ends arginfo_zend_trigger_bailout
+
+#define arginfo_zend_test_request_idle_pair arginfo_zend_trigger_bailout
+
+#define arginfo_zend_test_request_abort_after_baseline arginfo_zend_trigger_bailout
+
+#define arginfo_zend_test_request_register_late arginfo_zend_trigger_bailout
+
+#define arginfo_zend_test_release_superglobals arginfo_zend_trigger_bailout
+
+#define arginfo_zend_test_request_state_audit arginfo_zend_trigger_bailout
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_zend_test_handle_post_data, 0, 0, 3)
 	ZEND_ARG_INFO(0, stream)
 	ZEND_ARG_INFO(0, content_type)
@@ -509,6 +529,14 @@ static ZEND_FUNCTION(zend_test_gh18756);
 static ZEND_FUNCTION(zend_test_opcache_preloading);
 static ZEND_FUNCTION(zend_test_uri_parser);
 static ZEND_FUNCTION(zend_test_gh19792);
+static ZEND_FUNCTION(zend_test_request_state_registry);
+static ZEND_FUNCTION(zend_test_request_context_probe);
+static ZEND_FUNCTION(zend_test_request_context_probe_ends);
+static ZEND_FUNCTION(zend_test_request_idle_pair);
+static ZEND_FUNCTION(zend_test_request_abort_after_baseline);
+static ZEND_FUNCTION(zend_test_request_register_late);
+static ZEND_FUNCTION(zend_test_release_superglobals);
+static ZEND_FUNCTION(zend_test_request_state_audit);
 static ZEND_FUNCTION(zend_test_handle_post_data);
 static ZEND_FUNCTION(zend_new_singleton_array);
 static ZEND_FUNCTION(zend_test_set_local_var);
@@ -670,6 +698,14 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_FE(zend_test_opcache_preloading, arginfo_zend_test_opcache_preloading)
 	ZEND_FE(zend_test_uri_parser, arginfo_zend_test_uri_parser)
 	ZEND_FE(zend_test_gh19792, arginfo_zend_test_gh19792)
+	ZEND_FE(zend_test_request_state_registry, arginfo_zend_test_request_state_registry)
+	ZEND_FE(zend_test_request_context_probe, arginfo_zend_test_request_context_probe)
+	ZEND_FE(zend_test_request_context_probe_ends, arginfo_zend_test_request_context_probe_ends)
+	ZEND_FE(zend_test_request_idle_pair, arginfo_zend_test_request_idle_pair)
+	ZEND_FE(zend_test_request_abort_after_baseline, arginfo_zend_test_request_abort_after_baseline)
+	ZEND_FE(zend_test_request_register_late, arginfo_zend_test_request_register_late)
+	ZEND_FE(zend_test_release_superglobals, arginfo_zend_test_release_superglobals)
+	ZEND_FE(zend_test_request_state_audit, arginfo_zend_test_request_state_audit)
 	ZEND_FE(zend_test_handle_post_data, arginfo_zend_test_handle_post_data)
 	ZEND_FE(zend_new_singleton_array, arginfo_zend_new_singleton_array)
 	ZEND_FE(zend_test_set_local_var, arginfo_zend_test_set_local_var)
