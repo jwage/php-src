@@ -37,10 +37,10 @@ $elapsed = (hrtime(true) - $start) / 1e6;
 var_dump($elapsed >= 290);
 var_dump(socket_last_error($sender) === SOCKET_EAGAIN);
 
-// The wait for the socket was one poll, the rest pauses of a growing length (1, 2, 4 ... 32 ms),
-// not a spin of polls
+// Linux reports the socket writable, so every attempt is a poll and a failed send, followed by a
+// pause of a growing length (1, 2, 4 ... 32 ms): some tens of rounds in 300 ms, not a spin
 $calls = zend_test_io_provider_stats()['calls'];
-var_dump($calls['poll'] <= 2, $calls['timer'] >= 5 && $calls['timer'] <= 30);
+var_dump($calls['poll'] <= $calls['timer'] + 2, $calls['timer'] >= 5 && $calls['timer'] <= 30);
 
 // The pauses are the provider's: a cancelled one fails the call
 zend_test_io_provider_reset();
