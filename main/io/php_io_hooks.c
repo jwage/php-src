@@ -2108,6 +2108,13 @@ PHPAPI pid_t php_io_waitpid(zend_object *handle, pid_t pid, int *status, int opt
 		watchable |= WCONTINUED;
 #endif
 		if (pid > 0 && !(options & watchable)) {
+			/* waitpid() on a process that is not our child, or one collected already, fails
+			 * with ECHILD at once; the process source would instead wait for any process to
+			 * exit, and a provider that watches the handle has no process to open */
+			int probed_status;
+			if (php_poll_process_exit_probe(pid, -1, &probed_status) < 0 && errno == ECHILD) {
+				return -1;
+			}
 			pidfd = php_poll_process_source_open(pid);
 		}
 
