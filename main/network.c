@@ -1562,7 +1562,98 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 #endif
 #endif
 
+#ifndef PHP_WIN32
+/* The h_errno of a lookup that getaddrinfo() failed, for callers of gethostbyname() (ext/sockets
+ * reports a failed lookup as -10000 - h_errno) */
+static int php_network_eai_to_herrno(int code)
+{
+	switch (code) {
+		case EAI_AGAIN:
+			return TRY_AGAIN;
+		case EAI_FAIL:
+			return NO_RECOVERY;
+# ifdef EAI_NODATA
+		case EAI_NODATA:
+			return NO_DATA;
+# endif
+# ifdef EAI_ADDRFAMILY
+		case EAI_ADDRFAMILY:
+			return NO_DATA;
+# endif
+		default:
+			return HOST_NOT_FOUND;
+	}
+}
+
+/* The most addresses of the hostent of php_network_gethostbyname_io() */
+# define PHP_NETWORK_HOSTENT_ADDRS 32
+
+/* gethostbyname() while an IO hooks provider is installed: the lookup is a GetAddrInfo operation
+ * of the provider (gethostbyname() has none), asked for IPv4 addresses as gethostbyname() returns
+ * only those, and the answer is a hostent in a buffer of the thread, valid until the next lookup
+ * of the thread as it always was. A failure leaves the resolver's error in h_errno; a lookup the
+ * provider cancels fails with an exception pending. */
+static struct hostent *php_network_gethostbyname_io(const char *name)
+{
+	ZEND_TLS struct {
+		struct hostent info;
+		char name[MAXFQDNLEN + 1];
+		char *aliases[1];
+		char *list[PHP_NETWORK_HOSTENT_ADDRS + 1];
+		struct in_addr addrs[PHP_NETWORK_HOSTENT_ADDRS];
+	} he;
+	struct addrinfo hints, *res = NULL, *ai;
+	php_deadline dl = php_io_deadline_infinite();
+	size_t n = 0;
+	int ret;
+
+	if (strlen(name) > MAXFQDNLEN) {
+		h_errno = HOST_NOT_FOUND;
+		return NULL;
+	}
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+
+	ret = php_io_getaddrinfo(name, NULL, &hints, &res, &dl);
+	if (ret != 0 || res == NULL) {
+		if (res) {
+			php_io_freeaddrinfo(res);
+		}
+		h_errno = ret != 0 ? php_network_eai_to_herrno(ret) : HOST_NOT_FOUND;
+		return NULL;
+	}
+	for (ai = res; ai && n < PHP_NETWORK_HOSTENT_ADDRS; ai = ai->ai_next) {
+		if (ai->ai_family == AF_INET && ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
+			he.addrs[n] = ((struct sockaddr_in *) ai->ai_addr)->sin_addr;
+			he.list[n] = (char *) &he.addrs[n];
+			n++;
+		}
+	}
+	php_io_freeaddrinfo(res);
+	if (n == 0) {
+		h_errno = NO_DATA;
+		return NULL;
+	}
+	he.list[n] = NULL;
+	he.aliases[0] = NULL;
+	memcpy(he.name, name, strlen(name) + 1);
+	memset(&he.info, 0, sizeof(he.info));
+	he.info.h_name = he.name;
+	he.info.h_aliases = he.aliases;
+	he.info.h_addrtype = AF_INET;
+	he.info.h_length = sizeof(struct in_addr);
+	he.info.h_addr_list = he.list;
+	return &he.info;
+}
+#endif
+
 PHPAPI struct hostent*	php_network_gethostbyname(const char *name) {
+#ifndef PHP_WIN32
+	if (php_io_hooks_active()) {
+		return php_network_gethostbyname_io(name);
+	}
+#endif
 #if !defined(HAVE_GETHOSTBYNAME_R)
 	return gethostbyname(name);
 #else
