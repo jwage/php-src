@@ -54,6 +54,7 @@
 #endif
 
 #include "php_network.h"
+#include "php_io_hooks.h"
 
 #if defined(PHP_WIN32) || defined(__riscos__)
 #undef AF_UNIX
@@ -136,6 +137,23 @@ PHPAPI void php_network_freeaddresses(struct sockaddr **sal)
 }
 /* }}} */
 
+#ifdef HAVE_GETADDRINFO
+/* getaddrinfo() that is a GetAddrInfo operation of the IO hooks provider while one is installed
+ * (the provider may answer from its own resolver, or leave the lookup to the library, which
+ * php_io_getaddrinfo() then does; an address that needs no lookup never reaches it). Without a
+ * provider it is the library's call as it always was. A lookup the provider cancels fails with
+ * EAI_SYSTEM and an exception pending. */
+static int php_network_getaddrinfo(const char *host, const struct addrinfo *hints, struct addrinfo **res)
+{
+	if (php_io_hooks_active()) {
+		php_deadline dl = php_io_deadline_infinite();
+
+		return php_io_getaddrinfo(host, NULL, hints, res, &dl);
+	}
+	return getaddrinfo(host, NULL, hints, res);
+}
+#endif
+
 /* {{{ php_network_getaddresses
  * Returns number of addresses, 0 for none/error
  */
@@ -185,7 +203,11 @@ PHPAPI int php_network_getaddresses(const char *host, int socktype, struct socka
 	hints.ai_family = atomic_load_explicit(&ipv6_borked, memory_order_relaxed) ? AF_INET : AF_UNSPEC;
 # endif
 
-	if ((n = getaddrinfo(host, NULL, &hints, &res))) {
+	if ((n = php_network_getaddrinfo(host, &hints, &res))) {
+		if (UNEXPECTED(EG(exception))) {
+			/* cancelled by the IO provider: the exception is the report */
+			return 0;
+		}
 # if defined(PHP_WIN32)
 		char *gai_error = php_win32_error_to_msg(n);
 # elif defined(HAVE_GAI_STRERROR)
@@ -235,7 +257,7 @@ PHPAPI int php_network_getaddresses(const char *host, int socktype, struct socka
 		sap++;
 	} while ((sai = sai->ai_next) != NULL);
 
-	freeaddrinfo(res);
+	php_io_freeaddrinfo(res);
 #else
 	if (!inet_pton(AF_INET, host, &in)) {
 		if(strlen(host) > MAXFQDNLEN) {
