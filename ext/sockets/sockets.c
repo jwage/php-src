@@ -24,6 +24,8 @@
 #include "php.h"
 
 #include "php_network.h"
+#include "php_io_hooks.h"
+#include "php_io_select.h"
 #include "ext/standard/info.h"
 #ifdef PHP_WIN32
 # include "windows_common.h"
@@ -697,6 +699,15 @@ PHP_FUNCTION(socket_select)
 		tv_p = &tv;
 	}
 
+#ifndef PHP_WIN32
+	if (php_io_hooks_active()) {
+		retval = php_select_yielding(max_fd + 1, &rfds, &wfds, &efds, tv_p);
+		if (retval == -1 && EG(exception)) {
+			/* The wait was cancelled: the exception is the report */
+			RETURN_THROWS();
+		}
+	} else
+#endif
 	retval = select(max_fd+1, &rfds, &wfds, &efds, tv_p);
 
 	if (retval == -1) {
