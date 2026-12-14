@@ -128,6 +128,23 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     and php_waitpid_yielding() poll without blocking and pause with a Timer
     operation. The pool needs POSIX threads, so configure links libpthread
     when it is found, also in NTS builds.
+  . Policies that apply only where php_io_can_yield() is true (a request that
+    can be suspended) and change nothing otherwise:
+    - Persistent connections are not shared between suspended requests, as one
+      would read the answer meant for the other or run inside its transaction.
+      pfsockopen(), stream_socket_client() with STREAM_CLIENT_PERSISTENT,
+      PDO::ATTR_PERSISTENT and pg_pconnect() open a normal connection (which is
+      closed with the request) instead; PDO::getAttribute(PDO::ATTR_PERSISTENT)
+      then returns false. An extension with persistent connections of its own
+      should do the same. mysqli ("p:" host prefix) and the other persistent
+      connections of the bundled extensions are not covered yet: a mysqli
+      persistent connection in use by a suspended request can be handed to
+      another one.
+    - A stream that an operation waits on is frozen (PHP_STREAM_FLAG_IN_USE)
+      by php_io_run() and its wrappers for the whole wait; any other access
+      throws "Concurrent access to a stream". Call sites add nothing to this.
+    - Io\Poll\Context::wait() is not made to yield: it is a blocking wait of
+      its own, and which provider operation it should use is undecided.
 
 - Deprecated:
   . ZEND_LONG_INT_OVFL(), ZEND_LONG_INT_UDFL(), ZEND_LONG_EXCEEDS_INT(),
