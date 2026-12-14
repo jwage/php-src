@@ -1493,7 +1493,7 @@ PHPAPI int php_poll2(php_pollfd *ufds, unsigned int nfds, int timeout)
 
 #if defined(HAVE_GETHOSTBYNAME_R)
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_6
-static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen)
+static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen,int *herr_out)
 {
 	struct hostent *hp;
 	int herr,res;
@@ -1511,6 +1511,7 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 		*tmphstbuf = (char *)perealloc(*tmphstbuf, *hstbuflen, true);
 	}
 
+	*herr_out = herr;
 	if (res != 0) {
 		return NULL;
 	}
@@ -1519,7 +1520,7 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 }
 #endif
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_5
-static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen)
+static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen,int *herr_out)
 {
 	struct hostent *hp;
 	int herr;
@@ -1536,11 +1537,12 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 		*hstbuflen *= 2;
 		*tmphstbuf = (char *)perealloc(*tmphstbuf, *hstbuflen, true);
 	}
+	*herr_out = herr;
 	return hp;
 }
 #endif
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_3
-static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen)
+static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen,int *herr_out)
 {
 	if (*hstbuflen == 0) {
 		*hstbuflen = sizeof(struct hostent_data);
@@ -1554,6 +1556,7 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 	memset((void *)(*tmphstbuf),0,*hstbuflen);
 
 	if (0 != gethostbyname_r(host,hostbuf,(struct hostent_data *)*tmphstbuf)) {
+		*herr_out = h_errno;
 		return NULL;
 	}
 
@@ -1666,6 +1669,13 @@ PHPAPI struct hostent*	php_network_gethostbyname(const char *name) {
 
 	memset(&FG(tmp_host_info), 0, sizeof(struct hostent));
 
-	return gethostname_re(name, &FG(tmp_host_info), &FG(tmp_host_buf), &FG(tmp_host_buf_len));
+	int herr = 0;
+	struct hostent *hp = gethostname_re(name, &FG(tmp_host_info), &FG(tmp_host_buf), &FG(tmp_host_buf_len), &herr);
+
+	if (!hp) {
+		/* the reentrant call reports the error in its argument, and callers (ext/sockets) read h_errno */
+		h_errno = herr;
+	}
+	return hp;
 #endif
 }
