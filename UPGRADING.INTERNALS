@@ -109,6 +109,14 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . php_post_entries is now exposed as a symbol. Anything replacing POST
     handlers should use this when switching back to PHP's defaults, rather
     than having a copy of it.
+  . php_select_yielding() (main/php_io_select.h, POSIX only) was added. It
+    is select() as an Any operation of Poll members and a Timer, for a
+    caller that finds an IO provider installed (php_io_hooks_active()). It
+    returns like select(); -1 with ECANCELED and EG(exception) set is a wait
+    that the provider cancelled, which the caller reports by returning, not
+    with a warning. stream_select(), socket_select() and mysqli_poll() use
+    it, and the sleep functions use php_io_sleep(); without a provider
+    they keep calling the system as before.
 
 - Deprecated:
   . ZEND_LONG_INT_OVFL(), ZEND_LONG_INT_UDFL(), ZEND_LONG_EXCEEDS_INT(),
