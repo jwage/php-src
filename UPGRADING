@@ -144,6 +144,31 @@ PHP 8.7 UPGRADE NOTES
   . The so_linger, so_rcvbuf and so_sndbuf stream socket context options are
     now also applied to unix and unix datagram sockets.
 
+- FPM:
+  . A pool with the new "worker.script" directive runs in worker mode: each
+    child runs the script once, and the script serves one request after another
+    by calling php_worker_handle_request(), so an application boots once per
+    child instead of once per request. Superglobals, headers, output buffers,
+    sessions, shutdown functions, request bodies and ini_set() changes are
+    reset between requests; objects, static variables, globals and open
+    connections are kept. Pools without the directive are unchanged.
+  . With "worker.concurrency" above 1 (async worker mode) a child serves up to
+    that many requests at once, each on a fiber. A request gives way to the
+    others only while it waits for IO that goes through the IO provider
+    (sockets, streams, sleep(), curl, PostgreSQL and the other calls listed in
+    the www.conf.in comments); CPU work and calls that block in a library
+    hold the child. Applications that keep request data in static properties,
+    singletons or globals need one instance per request in flight.
+    "worker.max_helper_threads" (default 4, at most 64) sets the helper
+    threads for calls that cannot be polled, and "worker.blocking_warning_ms"
+    (default 0, off) logs a request that runs that long without waiting
+    while others wait for it. The three directives are refused without
+    "worker.script" and for negative values, and values above the maximum are
+    lowered with a warning. request_terminate_timeout ends a request that
+    waits for too long alone; the master kills a child whose requests never
+    give way for that long, with all the requests it holds.
+    request_slowlog_timeout is not used with "worker.concurrency" above 1.
+
 ========================================
 3. Changes in SAPI modules
 ========================================
@@ -200,6 +225,13 @@ PHP 8.7 UPGRADE NOTES
   . Added grapheme_str_pad() to pad a string to a length counted in grapheme
     clusters, the grapheme counterpart of str_pad() and mb_str_pad().
     RFC: https://wiki.php.net/rfc/grapheme_str_pad
+
+- FPM:
+  . php_worker_handle_request(callable $handler): bool
+    Waits for a request and calls $handler to serve it. It returns false when
+    the child has to stop (shutdown, pm.max_requests), so the script's loop
+    ends. Only available to the script of a pool configured with
+    "worker.script".
 
 ========================================
 7. New Classes and Interfaces

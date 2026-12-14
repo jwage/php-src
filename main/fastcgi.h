@@ -95,8 +95,38 @@ void fcgi_set_allowed_clients(char *ip);
 int fcgi_accept_request(fcgi_request *req);
 int fcgi_finish_request(fcgi_request *req, int force_close);
 const char *fcgi_get_last_client_ip(void);
+/* the address of the peer of this request, NULL for a UNIX socket */
+const char *fcgi_get_client_ip(fcgi_request *req);
 void fcgi_set_in_shutdown(int new_value);
 void fcgi_request_set_keep(fcgi_request *req, int new_value);
+/* While set, fcgi_accept_request() calls "idle" now and then while it waits and
+ * returns -1 once that returns false. */
+void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void));
+/* With defer, fcgi_accept_request() returns once a client is connected and
+ * sending, and leaves the request itself to fcgi_read_accepted() */
+void fcgi_request_defer_read(fcgi_request *req, bool defer);
+int fcgi_read_accepted(fcgi_request *req);
+/* Answers a request that fcgi_accept_request() returned with defer_read set, and that
+ * cannot be run, with the given response (CGI headers and body), then closes the
+ * connection. Does not wait. */
+void fcgi_answer_unread(fcgi_request *req, const char *response, size_t len);
+/* Waits up to "timeout" milliseconds for the next request to arrive */
+bool fcgi_request_wait(fcgi_request *req, int timeout);
+/* The descriptor the next request arrives on */
+int fcgi_request_get_fd(fcgi_request *req);
+int fcgi_request_get_listen_fd(fcgi_request *req);
+/* Several requests share the process: waits for a client are bounded, a new
+ * connection is returned as -2 from fcgi_accept_request() before it is read,
+ * and closing does not wait for the client. */
+void fcgi_set_concurrent(int enable);
+/* Concurrent mode: all of the input of a request (its headers and its body) must have
+ * arrived this many seconds after its reading began, as max_input_time bounds the reading
+ * of the input of a request in the other modes; 0: no limit. Set before the request is read
+ * (read with the value then known) and again once the request's own configuration is known;
+ * 0 ends the limit when the input has been read. A read that gave up because the time had
+ * passed fails and sets fcgi_request_input_timed_out(). */
+void fcgi_request_set_input_limit(fcgi_request *req, int seconds);
+bool fcgi_request_input_timed_out(fcgi_request *req);
 
 #ifndef HAVE_ATTRIBUTE_WEAK
 typedef void (*fcgi_logger)(int type, const char *fmt, ...) ZEND_ATTRIBUTE_FORMAT(printf, 2, 3);

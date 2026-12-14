@@ -34,6 +34,8 @@ struct fpm_scoreboard_proc_s {
 	struct timeval duration;
 	time_t accepted_epoch;
 	struct timeval tv;
+	/* worker.concurrency above 1: the last time the child's request loop ran, zero while it does not */
+	struct timeval loop_tick;
 	char request_uri[512];
 	char query_string[2048];
 	char request_method[16];
