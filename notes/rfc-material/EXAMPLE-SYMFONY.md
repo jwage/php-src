@@ -103,8 +103,7 @@ the child runs another request and comes back when the wait is over.
 ## FrankenPHP
 
 The same idea with `frankenphp_handle_request()` and a Caddyfile option instead of the pool
-setting. The branch has a kernel-pool example worker at `testdata/async/kernel-pool.php`:
-[jwage/frankenphp#1](https://github.com/jwage/frankenphp/pull/1).
+setting. A prototype FrankenPHP port (outside this repository, not reviewable here) has a kernel-pool example worker at `testdata/async/kernel-pool.php`.
 
 ```caddyfile
 frankenphp {

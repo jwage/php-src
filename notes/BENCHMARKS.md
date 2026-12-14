@@ -81,7 +81,7 @@ worker 14 about 651 MB, FPM async 14 x 16 about 665 MB.
 ## The ReactPHP rows with the IO hook
 
 These run the unmodified blocking Symfony controller inside the ReactPHP loop:
-the core IO hook points at the loop and each request is a fiber. See
+the core IO hook of the earlier layout points at the loop and each request is a fiber. See
 [reactphp-experiment](reactphp-experiment/README.md).
 
 ## What the ReactPHP (async pg) row required
@@ -97,7 +97,7 @@ but a real Symfony application is not safe in async mode as it is.
 
 ## FrankenPHP rows
 
-FrankenPHP has an async worker mode built on the same IO wait hook (a
+FrankenPHP has an async worker mode built on the same earlier IO hook design (a process wide handler) (a
 `concurrency` option, one fiber per request, one booted kernel per request in
 flight). These rows were measured with the same page and `wrk -t4 -c128` (12 s
 after a 4 s warm-up), each row twice in alternating order (A then B). They were
@@ -203,7 +203,7 @@ modes.
 
 What a PHP-FPM or CLI user pays who never sets `worker.script`: the same release
 build with and without the patch set, both run in classic mode. Every hook the
-patches add (the IO wait hook, the offload calls, the request-state resets) is
+patches add (the IO hook of the earlier layout, the offload calls, the request-state resets) is
 present in the binary and takes its "no handler installed" branch.
 
 Builds (14-core container, NTS, `-O2`, `--disable-debug`, opcache built in, the
@@ -269,7 +269,7 @@ The fastest run is identical in both builds in three of the four sets
   went through a `php_ghbn_args` structure (a `NI_MAXHOST` name buffer plus a
   `hostent`, about 1.1 KB, zeroed and copied) and `php_offload_run_copy()` even when
   no handler is installed. The function now resolves in place when
-  `php_io_wait_can_yield()` is false, which is what the code did before the
+  `php_io_wait_can_yield()` (now `php_io_can_yield()`) is false, which is what the code did before the
   patches. Re-measured with `bench/ghbn.sh` (1e6 calls per run, 24 pairs, builds
   alternated, cores 6 and 7, same machine and flags): paired ours / base +0.1 %
   (95 % CI -0.6 to +0.9) for the fixed build; the build without the fix measured in

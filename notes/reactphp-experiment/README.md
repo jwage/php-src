@@ -1,6 +1,11 @@
 # Blocking code in a ReactPHP loop
 
-An experiment, not part of the FPM patch: does existing blocking code overlap
+An experiment, not part of the FPM patch, written for the earlier IO hook design (a process wide
+handler, `php_io_wait_handler`; archived on `archive/own-hook-*`). The extension and scripts here
+do not build against the current API of php-src PR 23997 (`php_io_run()`, a per-thread provider) and
+were not ported. The results below are from the earlier layout.
+
+An experiment: does existing blocking code overlap
 inside a ReactPHP event loop when PHP core's IO hook (`php_io_wait_handler`) is
 pointed at the loop?
 

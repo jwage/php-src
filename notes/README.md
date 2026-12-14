@@ -16,6 +16,7 @@ documentation that belongs in php-src (`NEWS`, `UPGRADING`,
 | `BENCHMARKS.md` | Benchmarks, method and caveats |
 | `RELATION-TO-OTHER-WORK.md` | Relation to Io\Poll, the Scheduler ABI work, True Async, ext-parallel, Fibers and other runtimes |
 | `PR23997-COMPARISON.md` | What this work lifts, adapts and adds relative to php-src PR 23997 (a factual mapping at the pinned commit) |
+| `RELATION-TO-REQUEST-LIFECYCLE-HOOKS.md` | Mapping of the public RFC "Request lifecycle hooks for SAPIs with a worker mode" onto the request state registry and worker lifecycle |
 | `ECOSYSTEM-COMPATIBILITY.md` | Experiments with Revolt, Amp, ReactPHP, Symfony, and xdebug and pcov coverage |
 | `LANGUAGE-PRECEDENTS.md` | How other languages make blocking code cooperative (claims marked verified, unverified or inferred) |
 | `reactphp-experiment/` | Experiment code |

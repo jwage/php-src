@@ -175,28 +175,30 @@ reviewers see where it goes.
 ### Piece 6
 - A test that does not need ext-parallel.
 
-## Contacts (drafts, never sent)
+## Contacts (drafts, UNSENT)
 
-Contact is private and only about the shape, not to ask for votes. The drafts are text for
-the author to edit; the recipients' roles are given, names are not. A private reply is
-never quoted as an endorsement. Summarise any substantive answer on the list or in the
-Changelog so the record is public.
+**UNSENT. None of these has been sent, to anyone.** They are text for the author to edit and send
+(or not). Contact is private and only about the shape of the work, not to ask for votes.
+Recipients are given by role, never by name. A private reply is never quoted as an endorsement;
+summarise any substantive answer on the list or in the Changelog so the record is public.
+Rewritten 2026-12-14 for the layout of `BRANCHES.md` (IO layer on the API of php-src PR 23997).
 
-**To the author of the Scheduler ABI RFC (role: engine-level scheduler proposer).** The opening is the overlap in purpose and the wish to avoid surprising them.
+**To the author of the Scheduler ABI RFC (role: engine-level scheduler proposer).** The opening is
+the overlap in purpose and the wish to avoid surprising them.
 
-> Hi, thank you for the note that your scheduler RFC is separate and that you are open to
-> collaborating. I have been working on a separate set of changes in the same area and would
+> Hi, I have been working on a set of changes in the same area as your scheduler RFC and would
 > like to avoid surprising you. I plan to propose (1) call sites and a few additions on top of
 > the IO operations API of php-src PR 23997, so that a SAPI can park a wait, and (2) a
 > registry of per-request state so a SAPI can set a request aside, then an FPM worker mode
 > built on both. None adds PHP symbols other than one function in FPM. I read your RFC and
 > PR: as I understand it your ABI provides the engine notification points and leaves IO
 > blocking, so the two look complementary, but I may be wrong about how a scheduler on your
-> ABI would want to be told about waits. Could we compare the two for ten minutes, by mail or
-> call? I would rather change my proposal than have two incompatible ones.
+> ABI would want to be told about waits (a thread has one IO provider). Could we compare the
+> two for ten minutes, by mail or call? I would rather change my proposal than have two
+> incompatible ones.
 
-**To the PR author of 23997 (role: author of the IO hooks work).** Not sent; whether and how
-to contact is a separate decision.
+**To the PR author of 23997 (role: author of the IO hooks work).** Whether and how to contact is a
+separate decision.
 
 > Hi, I read php-src PR 23997 and have written call sites and a few additions on top of its
 > API (a provider that registers from a module, a can-yield query, a helper-thread pool,
@@ -205,22 +207,31 @@ to contact is a separate decision.
 > call sites to wait until your series is split? I would rather follow your plan than
 > diverge from it.
 
-**To the FPM maintainers (role: sapi/fpm maintainer; may be the same person as the Polling
-API author).**
+**To the FPM maintainers (role: sapi/fpm maintainer; may be the same person as the Polling API
+author).**
 
 > Hi, I would like to propose an opt-in FPM mode: a pool with worker.script runs a script once
 > per child and hands it requests through php_worker_handle_request(), optionally several
-> at a time with fibers. Classic pools are unchanged. The change in sapi/fpm is about
-> 12,900 lines of which most are tests. Before I write the RFC: is there anything in the
-> process manager or scoreboard you would not accept, and is there prior FPM work I should
-> read besides the early-bootstrap pull request? I can walk you through it at whatever depth is
-> useful.
+> at a time with fibers. Classic pools are unchanged. The change in sapi/fpm is large, and most
+> of it is tests. Before I write the RFC: is there anything in the process manager or
+> scoreboard you would not accept, and is there prior FPM work I should read? I can walk you
+> through it at whatever depth is useful.
 
-**To the maintainer of the Polling API (role: Polling API author)**: one paragraph asking
-whether the hook should be expressed through `php_poll_*` (open question 1 of piece 1).
+**To the author of the "Request lifecycle hooks" RFC (role: author of a related public RFC).**
+`RELATION-TO-REQUEST-LIFECYCLE-HOOKS.md` maps the two.
 
-**To the ext-parallel maintainer (role: extension maintainer)**: only if piece 6 is posted;
-tell them the rule and ask whether the extension should pass a flag instead of copying
+> Hi, I read your request lifecycle hooks RFC and compared it with a request state registry I am
+> working on, which also resets state between requests of a worker but adds suspend and resume
+> for several requests in one thread. The two overlap in the session, filter and standard
+> extensions. Would you be open to a short exchange on whether the two should share a call site
+> (your `php_request_end()` calling our reset) or stay separate?
+
+**To the maintainer of the Polling API (role: Polling API author):** one paragraph asking whether
+a wait through the provider should also apply to `Io\Poll\Context::wait()` (open question 4 of
+piece 1).
+
+**To the ext-parallel maintainer (role: extension maintainer):** only if piece 6 is posted; tell
+them the rule and ask whether the extension should pass a flag instead of copying
 `SG(server_context)`.
 
 ## Pre-flight checklist for each posting (copy per piece)
@@ -247,7 +258,7 @@ tell them the rule and ask whether the extension should pass a flag instead of c
 - [ ] Open Questions section empty; no text change after the vote opens.
 - [ ] Discussion and vote archive links added to the RFC.
 - [ ] Private contacts sent by the author (not by an agent) and answered or waited on.
-- [ ] Nothing from `TRADERSPOST-OVERLAP-SCAN.md` or any private analysis in the text.
+- [ ] No company or private analysis in the text.
 
 ## Facts to keep straight
 

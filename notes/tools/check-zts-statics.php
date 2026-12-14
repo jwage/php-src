@@ -1,5 +1,11 @@
 <?php
 /*
+ * NOTE 2026-12-14: written for the earlier IO hook design (php_io_wait(), a process wide handler,
+ * classes named HOOKED). The IO layer is now the API of php-src PR 23997 (php_io_run(), a per-thread
+ * provider; see BRANCHES.md and rfc-material/IO-HOOK.md). The scan patterns and the allow-list rows
+ * name functions that no longer exist, so this script does not give a meaningful result on the
+ * current branches until they are updated. It was not renamed or changed otherwise.
+ *
  * Dev check, not a phpt: lists variables, in the C files that hold request or hook
  * state, that are not ZEND_TLS and not const: file-scope variables (static or not,
  * on one line or several), and function-local statics. Under ZTS such a variable is

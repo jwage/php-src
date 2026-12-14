@@ -1,5 +1,11 @@
 <?php
 /*
+ * NOTE 2026-12-14: written for the earlier IO hook design (php_io_wait(), a process wide handler,
+ * classes named HOOKED). The IO layer is now the API of php-src PR 23997 (php_io_run(), a per-thread
+ * provider; see BRANCHES.md and rfc-material/IO-HOOK.md). The scan patterns and the allow-list rows
+ * name functions that no longer exist, so this script does not give a meaningful result on the
+ * current branches until they are updated. It was not renamed or changed otherwise.
+ *
  * Dev check, not a phpt: finds the calls that can block the calling thread (read, recv,
  * connect, accept, wait, flock, poll, sleep, name lookups, popen, library calls that do
  * their own IO, ...) in main/, Zend/, ext/* and sapi/ (not sapi/fpm), and compares them

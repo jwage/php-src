@@ -3,7 +3,7 @@
 > **Status 2026-12-14.** The measurements here were made on the earlier layout of this work (own IO hook, branch `fpm-async` before the rebuild on the API of pull request 23997). They have not been re-measured on the rebuilt stack. See `BRANCHES.md`.
 
 What happens when the userland async libraries (Revolt, Amp, ReactPHP) and the
-worker scheduler (`worker.concurrency` above 1, with the IO wait hook) run in the
+worker scheduler (`worker.concurrency` above 1, with the IO wait hook of the earlier layout, now the IO provider) run in the
 same process. This page is a record of experiments, not a recommendation. It does
 not compare the projects' merits.
 
@@ -59,7 +59,7 @@ Findings:
 
 - No deadlock and no double scheduling was seen. A wait inside the loop reaches
   the hook (the `Io\Poll` epoll wait and `stream_select()` both call
-  `php_io_wait_handler`, `main/poll/poll_backend_epoll.c`, `ext/standard/streamsfuncs.c`)
+  `php_io_wait_handler` (the earlier layout; now a provider operation), `main/poll/poll_backend_epoll.c`, `ext/standard/streamsfuncs.c`)
   and the request is set aside like any other. [run, code]
 - **Two requests cannot be inside Revolt at the same time.** Revolt keys a
   suspension on `Fiber::getCurrent()`. A request fiber is not a `Fiber` object
@@ -188,7 +188,7 @@ was replaced. [run, once; no phpt]
 ## 3. ReactPHP as the scheduler, or the core scheduler with one kernel per slot
 
 The earlier experiment (`reactphp-experiment/`): a ReactPHP HTTP server with the
-IO wait hook pointed at the loop through a 100-line extension (`reactio.so`).
+IO wait hook of the earlier layout pointed at the loop through a 100-line extension (`reactio.so`).
 Rerun on the current build, against the same Symfony app, `worker.concurrency 64`
 and the matching ReactPHP server, `wrk -t2 -c64 -d8s`, controller with a 20 ms
 wait. Requests per second, relative to the ReactPHP server in the same run:
@@ -268,7 +268,7 @@ mode of xdebug, New Relic.
 | # | Finding | Where | State |
 |---|---|---|---|
 | D1 | A request that waits while the first request is read leaves the thread without the recorded boot state; the next request has no autoloaders | `sapi/fpm/fpm/fpm_worker.c` | fixed in handoff `fpm-worker--baseline-before-first-yield.patch`; `worker-async-baseline-burst.phpt` |
-| D2 | A second owner of the IO wait hook could replace the scheduler's handler silently, and the scheduler replaced it in turn | `main/network.c`, `main/php_scheduler.c` | fixed on `io-hook` and `worker-scheduler`: `php_io_wait_claim()`; `io_wait_claim.phpt`, `worker-async-hook-owner.phpt` |
+| D2 | A second owner of the IO wait hook (earlier layout) could replace the scheduler's handler silently, and the scheduler replaced it in turn | `main/network.c`, `main/php_scheduler.c` | fixed on `io-hook` and `worker-scheduler`: `php_io_wait_claim()` of the earlier layout (now a second `php_io_hooks_register()` is refused and `php_io_hooks_owner()` names the holder); `io_wait_claim.phpt`, `worker-async-hook-owner.phpt` |
 | L1 | Revolt/Amp: two requests in the loop at once throw | library | not a defect here; the rule is in `IO-HOOK.md` |
 | L2 | A loop's callbacks outlive the request that registered them | library, script | not a defect here; a worker script that uses a loop cancels its watchers |
 | G1 | GC in one request runs other requests' destructors | engine | not changed; stated in `SUSPENSION-POINTS.md` |

@@ -58,7 +58,7 @@ Hook list and the release that added each [V: master `Fiber::Scheduler` docs; NE
 
 Blocking C extensions: Ruby core did not make them cooperative. Feature #20876 (shipped 3.4) added the flag `RB_NOGVL_OFFLOAD_SAFE` for `rb_nogvl`: the extension author declares the function safe to run on another thread; with a scheduler present core hands it to `blocking_operation_wait`, otherwise core runs it itself. The header says not to set the flag when the function depends on thread-local or thread-specific data [V: bug #20876; `thread.h`]. During the original proposal a contributor warned that covering all blocking behavior touches much core C code and risks bugs with C extensions in a multi-fiber context [V: bug #16786].
 
-Proposal history: proposed 2020-04-14, accepted by Matz "for experimentation" 2020-05-14, closed as implemented 2020-12-06; objections covered API surface, fd versus IO objects, fiber-aware Mutex (made per-fiber in 3.0, #16792), naming, predictability of switches [V: bug #16786; NEWS 3.0].
+Proposal history: proposed 2020-04-14, accepted by the language creator "for experimentation" 2020-05-14, closed as implemented 2020-12-06; objections covered API surface, fd versus IO objects, fiber-aware Mutex (made per-fiber in 3.0, #16792), naming, predictability of switches [V: bug #16786; NEWS 3.0].
 
 State: `Thread.current[]` is fiber-local, `thread_variable_get` thread-wide [V: Thread docs]. Fiber storage (3.2, #19078) is inherited by copy when a fiber is created and is recommended for request ids, pools and config [V: NEWS 3.2]. Rails `config.active_support.isolation_level` (`:thread` default, `:fiber` for fiber servers such as Falcon) selects the locality of most Rails internal state [V: Rails configuring guide].
 
