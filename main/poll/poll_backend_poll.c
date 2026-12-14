@@ -197,7 +197,12 @@ static bool poll_build_fds_callback(int fd, php_poll_fd_entry *entry, void *user
  * backends do */
 static int poll_backend_wait_nothing(php_poll_ctx *ctx, const struct timespec *timeout)
 {
-	if (poll(NULL, 0, php_poll_timespec_to_ms(timeout)) < 0) {
+	int timeout_ms = php_poll_timespec_to_ms(timeout);
+	int ret = (ctx->yield_waits && php_io_can_yield()) && timeout_ms != 0
+		? php_poll_yield_wait(NULL, 0, timeout_ms)
+		: poll(NULL, 0, timeout_ms);
+
+	if (ret < 0) {
 		php_poll_set_current_errno_error(ctx);
 		return -1;
 	}
@@ -237,7 +242,9 @@ static int poll_backend_wait(
 
 	/* Convert timespec to milliseconds (poll() only supports ms resolution) */
 	int timeout_ms = php_poll_timespec_to_ms(timeout);
-	int nfds = poll(backend_data->temp_fds, fd_count, timeout_ms);
+	int nfds = (ctx->yield_waits && php_io_can_yield()) && timeout_ms != 0
+		? php_poll_yield_wait(backend_data->temp_fds, fd_count, timeout_ms)
+		: poll(backend_data->temp_fds, fd_count, timeout_ms);
 
 	if (nfds < 0) {
 		php_poll_set_current_errno_error(ctx);

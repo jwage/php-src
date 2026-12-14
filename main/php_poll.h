@@ -115,6 +115,9 @@ PHPAPI php_poll_ctx *php_poll_create(php_poll_backend_type preferred_backend, ui
 PHPAPI php_poll_ctx *php_poll_create_by_name(const char *preferred_backend, uint32_t flags);
 
 PHPAPI zend_result php_poll_set_max_events_hint(php_poll_ctx *ctx, int max_events);
+/* Waits of the context go through the IO provider of the thread, so that other requests run
+ * meanwhile (not for a context the IO core itself waits on) */
+PHPAPI void php_poll_set_yield_waits(php_poll_ctx *ctx, bool yield);
 PHPAPI zend_result php_poll_init(php_poll_ctx *ctx);
 PHPAPI void php_poll_destroy(php_poll_ctx *ctx);
 

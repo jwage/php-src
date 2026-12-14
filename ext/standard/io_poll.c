@@ -776,6 +776,8 @@ PHP_METHOD(Io_Poll_Context, __construct)
 		RETURN_THROWS();
 	}
 
+	php_poll_set_yield_waits(intern->ctx, true);
+
 	if (php_poll_init(intern->ctx) != SUCCESS) {
 		php_poll_error err = php_poll_get_error(intern->ctx);
 		php_poll_destroy(intern->ctx);
@@ -952,8 +954,12 @@ PHP_METHOD(Io_Poll_Context, wait)
 				if (buffered) {
 					efree(buffered);
 				}
-				php_io_poll_throw_failed_operation(
-						php_io_poll_failed_wait_class_entry, "Poll wait failed", err);
+				/* a wait cancelled by the IO provider left its exception (the unwind of the
+				 * request): that is the report */
+				if (!EG(exception)) {
+					php_io_poll_throw_failed_operation(
+							php_io_poll_failed_wait_class_entry, "Poll wait failed", err);
+				}
 				RETURN_THROWS();
 			}
 			/* The buffered data is the result */

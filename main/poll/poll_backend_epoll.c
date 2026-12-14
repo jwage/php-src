@@ -197,6 +197,20 @@ static int epoll_backend_wait(
 		backend_data->events_capacity = max_events;
 	}
 
+	/* With an IO wait handler the wait is made through it, on the descriptor of
+	 * the epoll instance (readable when events are pending): other requests run
+	 * meanwhile. What is pending is then fetched without waiting. */
+	static const struct timespec no_wait = {0, 0};
+	if ((ctx->yield_waits && php_io_can_yield()) && (!timeout || timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
+		struct pollfd pfd = {.fd = backend_data->epoll_fd, .events = POLLIN};
+
+		if (php_poll_yield_wait(&pfd, 1, php_poll_timespec_to_ms(timeout)) < 0) {
+			php_poll_set_current_errno_error(ctx);
+			return -1;
+		}
+		timeout = &no_wait;
+	}
+
 	int nfds = 0;
 #ifdef HAVE_EPOLL_PWAIT2
 	if (EXPECTED(atomic_load(&epoll_pwait2_available))) {
