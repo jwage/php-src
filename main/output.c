@@ -259,6 +259,9 @@ PHPAPI int php_output_get_status(void)
  * Unbuffered write */
 PHPAPI size_t php_output_write_unbuffered(const char *str, size_t len)
 {
+	if (OG(flags) & PHP_OUTPUT_ABANDONED) {
+		return len;
+	}
 	if (OG(flags) & PHP_OUTPUT_ACTIVATED) {
 		return sapi_module.ub_write(str, len);
 	}
@@ -394,6 +397,17 @@ PHPAPI void php_output_abandon_all(void)
 		handlers[i]->flags |= PHP_OUTPUT_HANDLER_DISABLED;
 	}
 	php_output_discard_all();
+}
+/* }}} */
+
+/* {{{ void php_output_set_abandoned(bool abandoned) */
+PHPAPI void php_output_set_abandoned(bool abandoned)
+{
+	if (abandoned) {
+		OG(flags) |= PHP_OUTPUT_ABANDONED;
+	} else {
+		OG(flags) &= ~PHP_OUTPUT_ABANDONED;
+	}
 }
 /* }}} */
 
@@ -1170,7 +1184,7 @@ static inline void php_output_op(int op, const char *str, size_t len)
 		context.out.used = len;
 	}
 
-	if (context.out.data && context.out.used) {
+	if (context.out.data && context.out.used && !(OG(flags) & PHP_OUTPUT_ABANDONED)) {
 		php_output_header();
 
 		if (!(OG(flags) & PHP_OUTPUT_DISABLED)) {

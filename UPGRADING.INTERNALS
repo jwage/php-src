@@ -417,6 +417,51 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   returned a pointer to the system environment buffer on Unix and an allocated
   string on Windows.
 
+- Added a fiber scheduler for SAPIs that serve several requests in one process
+  (main/php_scheduler.h, not available on Windows). It is the run queue on top of
+  the request context API (php_request_context.h) and an IO provider (php_io_hooks.h,
+  registered through php_io_hooks_ext_register(), owner "php_scheduler"): the requests
+  of one PHP thread each run on a fiber, and when the running request waits through
+  the provider its context is set aside and another request that can run is
+  continued. Nothing preempts: a request that does not wait holds the others up. The
+  scheduler does not know FastCGI, a process manager or a scoreboard; the SAPI supplies
+  a php_scheduler_ops with callbacks (slot_init, poll_new, accept, bind, read_request,
+  finish, ...; each is documented in the header) and calls
+    php_scheduler_init(&ops, concurrency)   once per thread
+    php_scheduler_handle_request(&fcc)      in a loop: true when a request completed,
+                                            false when draining with nothing in flight
+    php_scheduler_abort()                   when the script ends
+  . The provider is installed on the calling thread by php_scheduler_handle_request()
+    and removed again by php_scheduler_abort() (or when the loop ends); the provider is
+    per thread, so each PHP thread of a ZTS SAPI has its own. An Error is thrown when
+    another provider is installed on the thread, so requests are never overlapped by
+    two providers. php_io_can_yield() is true on the threads that have a scheduler.
+  . The provider parks the running request on a Poll, a Timer, an Any of these, a
+    WaitPid or a SigWait (the descriptor of the operation is the process or signal
+    source) and continues it when the descriptors are ready or the deadline has passed.
+    It answers every other operation (Read, Write, Recv, Send, Accept, Connect,
+    GetAddrInfo, GetNameInfo, Fsync) Unsupported, and the core does it itself, blocking;
+    so does a wait where a fiber switch is not allowed (zend_fiber_switch_blocked()),
+    and the wait_not_yielding callback is told once per request. The conversions of the
+    IO call sites, which wait through a Poll operation before the call that would
+    block, are what makes those parked.
+  . A request that is torn down (request_terminate_timeout, an abort, the script
+    ends) while it waits is cancelled the way the provider contract wants it: its wait
+    fails with ECANCELED and the unwind exception of exit() pending (never a
+    zend_bailout()), and so does every later wait of that request, also after code
+    swallowed the exception. Destructors and shutdown functions run, catch blocks and
+    finally blocks do not take the exception. What the request writes from then on, and
+    what its output handlers pass on, is dropped (php_output_set_abandoned()), and the
+    response is a 500 when no header was sent.
+  . All scheduler state is thread local (ZEND_TLS): with several PHP threads each
+    creates its own scheduler and loops over its own slots.
+  . When fiber switching is blocked (zend_fiber_switch_blocked(): tick functions,
+    signal handlers, fiber shutdown) a wait does not switch; the core waits and the
+    wait_not_yielding callback is told once per request. max_execution_time is
+    counted per slice of running, not while a request waits, and the scheduler can log
+    a request that runs longer than blocking_limit_ms() without waiting while others
+    are in flight.
+
 - Per-thread TSRM resources are now released best-effort at normal thread exit,
   because native TLS resource destructors can only run on their owning thread and
   tsrm_shutdown() cannot release them afterwards. Prefer explicitly calling ts_free_thread().
