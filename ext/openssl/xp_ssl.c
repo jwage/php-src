@@ -3000,12 +3000,14 @@ static int php_openssl_pump_loop(php_stream *stream, php_openssl_netstream_data_
 			errno = 0;
 			return -1;
 		}
+		if (n > 0) {
+			/* The call took its data: a flush that timed out leaves the rest queued for the next
+			 * call, reporting a timeout here would make the caller send the data a second time */
+			return n;
+		}
 		if (flushed == 0 && errno == ETIMEDOUT) {
 			*timed_out = true;
 			return -1;
-		}
-		if (n > 0) {
-			return n;
 		}
 
 		if (err == SSL_ERROR_WANT_WRITE) {
