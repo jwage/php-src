@@ -2966,6 +2966,11 @@ typedef int (*php_openssl_ssl_op)(php_stream *stream, php_openssl_netstream_data
 
 static void php_openssl_transport_error(php_stream *stream, const char *what)
 {
+	php_openssl_netstream_data_t *sslsock = (php_openssl_netstream_data_t *) stream->abstract;
+
+	if (sslsock->quiet) {
+		return;
+	}
 	char *estr = php_socket_strerror(errno, NULL, 0);
 	php_stream_warn(stream, ProtocolError, "SSL: %s failed: %s", what, estr);
 	efree(estr);
@@ -3037,7 +3042,11 @@ static int php_openssl_pump_loop(php_stream *stream, php_openssl_netstream_data_
 			return -1;
 		}
 
-		php_openssl_handle_ssl_error(stream, sslsock, n);
+		if (sslsock->quiet) {
+			ERR_clear_error();
+		} else {
+			php_openssl_handle_ssl_error(stream, sslsock, n);
+		}
 		errno = 0;
 		return n;
 	}
@@ -3692,8 +3701,10 @@ static int php_openssl_sockop_set_option(php_stream *stream, int option, int val
 						/* A zero timeout asks without waiting, as the poll above did */
 						bool wait = sslsock->s.is_blocked && (tv.tv_sec > 0 || tv.tv_usec > 0);
 						php_openssl_deadline_init(&dl, &tv);
+						sslsock->quiet = 1;
 						int n = php_openssl_pump(stream, sslsock, php_openssl_op_peek, &io,
 								wait ? &dl : NULL, &timed_out);
+						sslsock->quiet = 0;
 						if (n <= 0) {
 							alive = !timed_out && errno == EAGAIN;
 						}

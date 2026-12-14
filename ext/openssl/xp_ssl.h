@@ -228,7 +228,9 @@ typedef struct _php_openssl_netstream_data_t {
 	unsigned peek_only:1;
 	/* An SSL call of the stream is under way */
 	unsigned busy:1;
-	unsigned _spare:29;
+	/* The call only asks whether the peer is there: its errors are the answer, not warnings */
+	unsigned quiet:1;
+	unsigned _spare:28;
 } php_openssl_netstream_data_t;
 
 /* xp_ssl.c, for the DTLS port */
