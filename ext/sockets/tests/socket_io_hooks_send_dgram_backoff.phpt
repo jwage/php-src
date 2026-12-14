@@ -41,12 +41,17 @@ var_dump(socket_last_error($sender) === SOCKET_EAGAIN);
 // pause of a growing length (1, 2, 4 ... 32 ms): some tens of rounds in 300 ms, not a spin
 $calls = zend_test_io_provider_stats()['calls'];
 var_dump($calls['poll'] <= $calls['timer'] + 2, $calls['timer'] >= 5 && $calls['timer'] <= 30);
+if (!($calls['timer'] >= 5 && $calls['timer'] <= 30)) {
+    // what a failing run needs to be understood: the provider's counts and the time the call took
+    echo json_encode(['calls' => $calls, 'elapsed_ms' => $elapsed]), "\n";
+}
 
 // The pauses are the provider's: a cancelled one fails the call
 zend_test_io_provider_reset();
 zend_test_io_provider_answer('timer', 'throw');
 try {
-    socket_sendto($sender, 'more', 4, 0, $path);
+    var_dump(socket_sendto($sender, 'more', 4, 0, $path));
+    echo "no exception: ", socket_strerror(socket_last_error($sender)), "\n";
 } catch (Exception $e) {
     echo $e->getMessage(), "\n";
 }
