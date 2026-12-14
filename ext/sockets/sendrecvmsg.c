@@ -18,6 +18,7 @@
 #endif
 #include <php.h>
 #include "php_sockets.h"
+#include "php_network.h"
 #include "sendrecvmsg.h"
 #include "conversions.h"
 #include <limits.h>
@@ -168,6 +169,211 @@ ancillary_reg_entry *get_ancillary_reg_entry(int cmsg_level, int msg_type)
 	return zend_hash_str_find_ptr(&ancillary_registry.ht, (char*)&key, sizeof(key));
 }
 
+#ifndef PHP_WIN32
+/* Advances the vector of msg past the first skip bytes. */
+static void php_sock_msg_skip(struct msghdr *msg, size_t skip)
+{
+	while (skip > 0 && msg->msg_iovlen > 0) {
+		if (skip >= msg->msg_iov[0].iov_len) {
+			skip -= msg->msg_iov[0].iov_len;
+			msg->msg_iov++;
+			msg->msg_iovlen--;
+		} else {
+			msg->msg_iov[0].iov_base = (char *) msg->msg_iov[0].iov_base + skip;
+			msg->msg_iov[0].iov_len -= skip;
+			skip = 0;
+		}
+	}
+}
+
+/* sendmsg() of a blocking socket, but while a provider is installed and the buffer of the socket
+ * is full the thread is left to the provider: the data goes out in non-blocking steps with a
+ * wait for the socket to be writable in between (there is no operation for a message, so the
+ * wait is a Poll op and the call is the syscall's). A stream socket takes all the data as the
+ * blocking call does (the part sent before an error or SO_SNDTIMEO is the result). A cancelled
+ * wait fails the call with errno ECANCELED and an exception pending. */
+static ssize_t php_sock_sendmsg(php_socket *sock, struct msghdr *msg, int flags)
+{
+#if defined(MSG_DONTWAIT)
+	if (php_sock_hooked(sock) && !(flags & MSG_DONTWAIT)) {
+		bool stream = php_sock_is_stream(sock);
+		/* the vector is advanced as data goes out */
+		struct iovec *iov = safe_emalloc(msg->msg_iovlen ? msg->msg_iovlen : 1, sizeof(*iov), 0);
+		struct msghdr step = *msg;
+		size_t total = 0, sent = 0;
+		unsigned int pause_ms = 1;
+		bool have_deadline = false, waited = false;
+		php_deadline dl;
+		ssize_t result;
+
+		for (size_t i = 0; i < (size_t) msg->msg_iovlen; i++) {
+			iov[i] = msg->msg_iov[i];
+			total += iov[i].iov_len;
+		}
+		step.msg_iov = iov;
+
+		bool began = php_sock_send_scope_begin(sock);
+
+		for (;;) {
+			ssize_t n = sendmsg(sock->bsd_socket, &step, flags | MSG_DONTWAIT);
+
+			if (n >= 0) {
+				sent += (size_t) n;
+				if (!stream || sent >= total || n == 0) {
+					result = (ssize_t) sent;
+					break;
+				}
+				/* the control data went out with the first part */
+				step.msg_control = NULL;
+				step.msg_controllen = 0;
+				php_sock_msg_skip(&step, (size_t) n);
+				waited = false;
+				continue;
+			}
+			if (errno == EINTR) {
+				continue;
+			}
+			if (!PHP_IS_TRANSIENT_ERROR(errno)) {
+				result = sent ? (ssize_t) sent : -1;
+				break;
+			}
+			int ready = 1;
+
+			if (!have_deadline) {
+				dl = php_sock_deadline(sock, SO_SNDTIMEO);
+				have_deadline = true;
+			}
+			if (waited) {
+				/* a poll that said ready, and a call that still fails (see
+				 * php_sock_send_yielding()): pause instead of spinning */
+				if (!php_sock_pause(&pause_ms, &dl)) {
+					ready = EG(exception) ? -1 : 0;
+					if (ready < 0) {
+						errno = ECANCELED;
+					}
+				}
+				waited = false;
+			} else {
+				ready = php_sock_wait(sock, PHP_POLL_WRITE);
+				waited = true;
+			}
+			if (ready <= 0) {
+				/* SO_SNDTIMEO expired (EAGAIN), or the wait failed (errno is set) */
+				if (ready == 0) {
+					errno = EAGAIN;
+				}
+				result = sent && !EG(exception) ? (ssize_t) sent : -1;
+				break;
+			}
+		}
+		int saved = errno;
+
+		php_sock_send_scope_end(sock, began);
+		efree(iov);
+		errno = saved;
+		return result;
+	}
+#endif
+	return sendmsg(sock->bsd_socket, msg, flags);
+}
+
+/* recvmsg() of a blocking socket that waits through the provider, as php_sock_recvfrom() does
+ * (see sockets.c), MSG_WAITALL included: the vector is filled in steps until it is full, the
+ * stream has ended or an error or SO_RCVTIMEO has stopped it. The name and the control data are
+ * those of the first step. */
+static ssize_t php_sock_recvmsg(php_socket *sock, struct msghdr *msg, int flags)
+{
+#if defined(MSG_DONTWAIT)
+	if (php_sock_hooked(sock) && !(flags & MSG_DONTWAIT)) {
+		bool wait_all = false;
+		struct iovec *iov = NULL;
+		struct msghdr step, *cur = msg;
+		size_t total = 0, got = 0;
+		socklen_t name_len = 0;
+		size_t control_len = 0;
+		ssize_t result;
+
+		if ((flags & MSG_WAITALL) && !(flags & MSG_PEEK)) {
+			wait_all = php_sock_is_stream(sock);
+		}
+		if (wait_all) {
+			/* the vector is advanced as data comes in */
+			iov = safe_emalloc(msg->msg_iovlen ? msg->msg_iovlen : 1, sizeof(*iov), 0);
+			for (size_t i = 0; i < (size_t) msg->msg_iovlen; i++) {
+				iov[i] = msg->msg_iov[i];
+				total += iov[i].iov_len;
+			}
+			step = *msg;
+			step.msg_iov = iov;
+			cur = &step;
+		}
+		/* with the loop below there is nothing for the kernel to wait for */
+		flags = (flags & ~MSG_WAITALL) | MSG_DONTWAIT;
+
+		for (;;) {
+			ssize_t n = recvmsg(sock->bsd_socket, cur, flags);
+
+			if (n > 0) {
+				got += (size_t) n;
+				if (!wait_all || got >= total) {
+					result = (ssize_t) got;
+					break;
+				}
+				if (got == (size_t) n) {
+					/* the name and the control data came with the first part */
+					name_len = step.msg_namelen;
+					control_len = step.msg_controllen;
+					step.msg_name = NULL;
+					step.msg_namelen = 0;
+					step.msg_control = NULL;
+					step.msg_controllen = 0;
+				}
+				php_sock_msg_skip(&step, (size_t) n);
+				continue;
+			}
+			if (n == 0) {
+				result = (ssize_t) got;
+				break;
+			}
+			if (errno == EINTR) {
+				continue;
+			}
+			if (!PHP_IS_TRANSIENT_ERROR(errno)) {
+				result = got ? (ssize_t) got : -1;
+				break;
+			}
+			int ready = php_sock_wait(sock, PHP_POLL_READ);
+
+			if (ready <= 0) {
+				/* SO_RCVTIMEO expired (EAGAIN), or the wait failed (errno is set) */
+				if (ready == 0) {
+					errno = EAGAIN;
+				}
+				result = got && !EG(exception) ? (ssize_t) got : -1;
+				break;
+			}
+		}
+		int saved = errno;
+
+		if (wait_all) {
+			if (got > 0) {
+				msg->msg_namelen = name_len ? name_len : msg->msg_namelen;
+				msg->msg_controllen = control_len;
+				msg->msg_flags = step.msg_flags;
+			}
+			efree(iov);
+		}
+		errno = saved;
+		return result;
+	}
+#endif
+	return recvmsg(sock->bsd_socket, msg, flags);
+}
+#else
+# define php_sock_sendmsg(sock, msg, flags) sendmsg((sock)->bsd_socket, (msg), (flags))
+# define php_sock_recvmsg(sock, msg, flags) recvmsg((sock)->bsd_socket, (msg), (flags))
+#endif
+
 PHP_FUNCTION(socket_sendmsg)
 {
 	zval			*zsocket,
@@ -197,12 +403,14 @@ PHP_FUNCTION(socket_sendmsg)
 		RETURN_FALSE;
 	}
 
-	res = sendmsg(php_sock->bsd_socket, msghdr, (int)flags);
+	res = php_sock_sendmsg(php_sock, msghdr, (int)flags);
 
 	if (res != -1) {
 		RETVAL_LONG((zend_long)res);
 	} else {
-		PHP_SOCKET_ERROR(php_sock, "Error in sendmsg", errno);
+		if (!EG(exception)) {
+			PHP_SOCKET_ERROR(php_sock, "Error in sendmsg", errno);
+		}
 		RETVAL_FALSE;
 	}
 
@@ -238,7 +446,7 @@ PHP_FUNCTION(socket_recvmsg)
 		RETURN_FALSE;
 	}
 
-	res = recvmsg(php_sock->bsd_socket, msghdr, (int)flags);
+	res = php_sock_recvmsg(php_sock, msghdr, (int)flags);
 
 	if (res != -1) {
 		zval *zres, tmp;
@@ -265,7 +473,9 @@ PHP_FUNCTION(socket_recvmsg)
 		}
 		RETVAL_LONG((zend_long)res);
 	} else {
-		PHP_SOCKET_ERROR(php_sock, "Error in recvmsg", errno);
+		if (!EG(exception)) {
+			PHP_SOCKET_ERROR(php_sock, "Error in recvmsg", errno);
+		}
 		RETVAL_FALSE;
 	}
 

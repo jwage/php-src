@@ -162,6 +162,9 @@ PHP                                                                        NEWS
     FETCH_CLASS constructor arguments). (Tomasz Kowalczyk)
 
 - PDO_PGSQL:
+  . Calls into libpq wait through the IO hooks or on a helper thread when a
+    provider that can suspend the request is installed. Nothing changes
+    without one.
   . Improved performance of the SQL parser that handles placeholders.
     (brainexe)
   . Improved performance of fetching integer columns. (brainexe)
@@ -172,6 +175,11 @@ PHP                                                                        NEWS
   . Fixed bug GH-24990 (Statement unusable after a failed execute()). (lazerg)
 
 - PGSQL:
+  . Calls into libpq wait through the IO hooks or on a helper thread when a
+    provider that can suspend the request is installed. Nothing changes
+    without one.
+  . Fixed an endless loop when a connection in the middle of a COPY was drained
+    at the end of a request (a persistent connection in that state is reset).
   . Fixed pg_lo_write() rejecting data containing null bytes. (Ilia Alshanetsky)
   . Improved performance of pg_fetch_assoc(), pg_fetch_array(),
     pg_fetch_object() and pg_fetch_all() by creating the field names once per
@@ -220,6 +228,11 @@ PHP                                                                        NEWS
     the listening one. (lacatoire)
   . Fixed socket_recvmsg() not recording the error on the Socket and warning
     for EAGAIN. (lacatoire)
+  . The blocking waits of socket_accept(), socket_connect(), socket_read(),
+    socket_recv(), socket_recvfrom(), socket_recvmsg(), socket_write(),
+    socket_send(), socket_sendto(), socket_sendmsg(), socket_addrinfo_lookup()
+    and socket_addrinfo_connect() are operations of an installed IO hooks
+    provider. Without a provider nothing changes.
 
 - SPL:
   . Fixed bug GH-23385 (SplDoublyLinkedList::serialize() use-after-free when
@@ -243,6 +256,9 @@ PHP                                                                        NEWS
     rmdir(), touch(), chmod() or stat(). (Ilia Alshanetsky)
 
 - Standard:
+  . gethostbyname(), gethostbynamel(), gethostbyaddr() and the host name
+    lookups of stream sockets are GetAddrInfo and GetNameInfo operations of an
+    installed IO hooks provider. Without a provider nothing changes.
   . Made extension names in ini_get_all() case-insensitive. (Weilin Du)
   . Fixed bug GH-25387 (Uploaded files leak in request_parse_body()).
     (Kévin Dunglas)

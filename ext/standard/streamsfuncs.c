@@ -20,6 +20,9 @@
 #include "php_ini.h"
 #include "streamsfuncs.h"
 #include "php_network.h"
+#include "php_io_hooks.h"
+#include "php_io_hooks_ext.h"
+#include "php_io_select.h"
 #include "php_string.h"
 #include "streams/php_streams_int.h"
 #ifdef HAVE_UNISTD_H
@@ -164,6 +167,13 @@ PHP_FUNCTION(stream_socket_client)
 
 	php_stream_error_operation_begin();
 	context = php_stream_context_from_zval(zcontext, flags & PHP_FILE_NO_DEFAULT_CONTEXT);
+
+	/* A request that can suspend must not share a persistent connection with
+	 * another one: each would read the answer meant for the other, or write
+	 * into its conversation. See php_io_can_yield(). */
+	if ((flags & PHP_STREAM_CLIENT_PERSISTENT) && php_io_can_yield()) {
+		flags &= ~PHP_STREAM_CLIENT_PERSISTENT;
+	}
 
 	if (flags & PHP_STREAM_CLIENT_PERSISTENT) {
 		zend_string *escaped = php_stream_escape_persistent_key(ZSTR_VAL(host), ZSTR_LEN(host));
@@ -900,11 +910,21 @@ PHP_FUNCTION(stream_select)
 	php_growable_fd_set_reserve(&rfds, max_fd + 1);
 	php_growable_fd_set_reserve(&wfds, max_fd + 1);
 	php_growable_fd_set_reserve(&efds, max_fd + 1);
+
+	if (php_io_hooks_active()) {
+		retval = php_select_yielding(max_fd + 1, rfds.set, wfds.set, efds.set, tv_p);
+	} else
 #endif
 	retval = php_select(max_fd + 1, rfds.set, wfds.set, efds.set, tv_p);
 	php_stream_error_operation_end(context);
 
 	if (retval == -1) {
+#ifndef PHP_WIN32
+		if (EG(exception)) {
+			/* The wait was cancelled: the exception is the report */
+			goto cleanup;
+		}
+#endif
 		php_error_docref(NULL, E_WARNING, "Unable to select [%d]: %s (max_fd=" PHP_SOCKET_FMT ")",
 				errno, strerror(errno), max_fd);
 		RETVAL_FALSE;

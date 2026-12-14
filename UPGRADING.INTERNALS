@@ -118,6 +118,104 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . php_post_entries is now exposed as a symbol. Anything replacing POST
     handlers should use this when switching back to PHP's defaults, rather
     than having a copy of it.
+  . Additions to the IO hooks API (main/php_io_hooks_ext.h and main/php_offload.h,
+    not part of php/php-src#23997). A provider registers through
+    php_io_hooks_ext_register() with a php_io_hooks_ext_ops whose first member
+    is the ops table of php_io_hooks, adding a can_yield callback and an owner
+    label; no structure of the hooks API changes. php_io_can_yield() answers
+    whether the code that is about to wait can be parked by the installed
+    provider now (false without a provider, for a provider registered
+    plainly, and while a fiber switch is blocked), where php_io_hooks_active()
+    only says that a provider is installed. php_io_hooks_owner() names the
+    provider. php_offload_run() and php_offload_run_copy() run a blocking C
+    call on a pool of helper threads while the caller is suspended (a Poll
+    operation on a notification pipe) where php_io_can_yield() is true, and
+    in the caller elsewhere; they return false when the wait was cancelled
+    with the unwind exception of exit() pending (see
+    php_io_failed_by_exception()), and the abandon callback of
+    php_offload_run_copy() releases what the job produced. php_flock_yielding()
+    and php_waitpid_yielding() poll without blocking and pause with a Timer
+    operation. The pool needs POSIX threads, so configure links libpthread
+    when it is found, also in NTS builds.
+  . File I/O under a provider that can yield (php_io_can_yield(), additions
+    to the IO hooks API, not part of php/php-src#23997): flock() and the
+    session file lock wait through php_flock_yielding(), and a failed or
+    cancelled wait is a failed lock, never a blocking flock(). A plain file
+    stream reads a regular file that is not cached on a helper thread (Linux,
+    preadv2() with RWF_NOWAIT), writes to a device that is not seekable and
+    not a FIFO on a helper thread, and waits for pclose() there; each job
+    owns a dup() of the descriptor, closed exactly once. The files session
+    handler garbage collects an absolute save_path on a helper thread. A
+    cancelled wait fails the stream call with errno ECANCELED and the
+    exception pending, without a notice. Without a provider, or with one
+    that cannot yield, none of this changes.
+  . Policies that apply only where php_io_can_yield() is true (a request that
+    can be suspended) and change nothing otherwise:
+    - Persistent connections are not shared between suspended requests, as one
+      would read the answer meant for the other or run inside its transaction.
+      pfsockopen(), stream_socket_client() with STREAM_CLIENT_PERSISTENT,
+      PDO::ATTR_PERSISTENT and pg_pconnect() open a normal connection (which is
+      closed with the request) instead; PDO::getAttribute(PDO::ATTR_PERSISTENT)
+      then returns false. An extension with persistent connections of its own
+      should do the same. mysqli ("p:" host prefix) and the other persistent
+      connections of the bundled extensions are not covered yet: a mysqli
+      persistent connection in use by a suspended request can be handed to
+      another one.
+    - A stream that an operation waits on is frozen (PHP_STREAM_FLAG_IN_USE)
+      by php_io_run() and its wrappers for the whole wait; any other access
+      throws "Concurrent access to a stream". Call sites add nothing to this.
+    - Io\Poll\Context::wait() is not made to yield: it is a blocking wait of
+      its own, and which provider operation it should use is undecided.
+  . php_waitpid_orphan(pid) and php_waitpid_reap_orphans() (ext/standard/exec.h)
+    hand a child that no request waits for any more to a process wide list that
+    is collected with waitpid(WNOHANG). With an IO provider installed, exec(),
+    shell_exec(), system(), passthru(), mail() and proc_close() wait for their
+    child with php_io_waitpid(); php_spawn_shell_pipe() starts a shell command
+    with a pipe and a known process id.
+  . php_select_yielding() (main/php_io_select.h, POSIX only) was added. It
+    is select() as an Any operation of Poll members and a Timer, for a
+    caller that finds an IO provider installed (php_io_hooks_active()). It
+    returns like select(); -1 with ECANCELED and EG(exception) set is a wait
+    that the provider cancelled, which the caller reports by returning, not
+    with a warning. stream_select(), socket_select() and mysqli_poll() use
+    it, and the sleep functions use php_io_sleep(); without a provider
+    they keep calling the system as before.
+
+- PgSQL and PDO_PgSQL (on the IO hooks of the additions, see above):
+  . Where php_io_can_yield() is true, the calls into libpq that wait for the
+    server are made with libpq's non-blocking interface and the waiting is done
+    with php_io_poll() on PQsocket() (no stream, no handle) and php_io_sleep():
+    sending commands (PQsend*() and a flush loop) and reading their results,
+    COPY, pg_set_client_encoding(), pg_socket_poll() and the large object
+    functions (these call the server's lo_* functions with a binary query
+    instead of libpq's lo_*(), which use the blocking PQfn(); lo_import() and
+    lo_export() read and write their file through a plain stream). Connecting,
+    resetting and cancelling run PQconnectStart() (a name lookup),
+    PQconnectPoll(), PQresetStart()/PQresetPoll() and PQcancel() on a helper
+    thread through php_offload_run() (PQconnectStart() through
+    php_offload_run_copy(), with an abandon hook that finishes a connection
+    nobody took), and wait for the socket with php_io_poll(). Without such a
+    provider the libpq calls are the ones of before, byte for byte
+    (php_io_hooks_active() is not enough: a plainly registered provider reads
+    as "cannot yield").
+  . A wait cut short by the provider fails with the unwind exception pending.
+    The helpers in ext/pgsql/php_pgsql_async.h then return their failure value
+    at once, raise no message of their own (pgsql_cancelled(); the
+    messages of ext/pgsql that follow a failed call are guarded the same way),
+    do not wait again and never fall back to a blocking libpq call. A command
+    that was cut off leaves its connection "cut": it is never drained, only
+    reset or closed, because the server may wait for the rest of the command.
+  . pg_pconnect() opens a normal connection where php_io_can_yield() is true:
+    two requests that run side by side must not share a connection.
+  . Open question (not solved): with host=a,b libpq's blocking PQconnectdb()
+    gives each host its own connect_timeout and moves on to the next host when
+    one does not answer. The non-blocking driver (pgsql_connect_drive()) has
+    only one deadline, connect_timeout times the number of hosts, because
+    libpq's per-host timer lives in its blocking wrapper, which is not public.
+    A black-holed first host therefore uses up its time, and the whole budget
+    can be spent before the next host is tried. A fix needs either an upstream
+    libpq API for the per-host timeout, or a driver that restarts the attempt
+    for the remaining hosts itself.
 
 - Deprecated:
   . ZEND_LONG_INT_OVFL(), ZEND_LONG_INT_UDFL(), ZEND_LONG_EXCEEDS_INT(),
@@ -175,6 +273,24 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . Added php_next_utf8_char_fast() to ext/standard/html.h. It has the same
     contract as php_next_utf8_char() and decodes valid UTF-8 at the call
     site.
+
+- ext/sockets
+  . Blocking waits are operations of an installed IO hooks provider
+    (php_io_hooks_active()): accept, connect, recv, recvfrom, send, sendto,
+    readiness waits and getaddrinfo. SO_RCVTIMEO and SO_SNDTIMEO become
+    absolute deadlines of those operations. A provider that cancels an
+    operation makes the function fail at once with the exception pending, no
+    warning and no call back into PHP. Without a provider the calls are the
+    plain blocking ones as before.
+- main/network.c, ext/standard/dns.c
+  . While an IO hooks provider is installed, php_network_getaddresses(),
+    php_network_gethostbyname() and gethostbyaddr() look up through the
+    provider's GetAddrInfo and GetNameInfo operations. A failed
+    php_network_gethostbyname() sets h_errno from the getaddrinfo() code. A
+    lookup the provider cancels fails with the exception pending and no
+    warning. res_search() based functions (dns_get_record(), checkdnsrr(),
+    getmxrr()) stay blocking. Without a provider every lookup is the library's
+    call as before.
 
 ========================
 4. OpCode changes

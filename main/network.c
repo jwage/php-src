@@ -137,6 +137,23 @@ PHPAPI void php_network_freeaddresses(struct sockaddr **sal)
 }
 /* }}} */
 
+#ifdef HAVE_GETADDRINFO
+/* getaddrinfo() that is a GetAddrInfo operation of the IO hooks provider while one is installed
+ * (the provider may answer from its own resolver, or leave the lookup to the library, which
+ * php_io_getaddrinfo() then does; an address that needs no lookup never reaches it). Without a
+ * provider it is the library's call as it always was. A lookup the provider cancels fails with
+ * EAI_SYSTEM and an exception pending. */
+static int php_network_getaddrinfo(const char *host, const struct addrinfo *hints, struct addrinfo **res)
+{
+	if (php_io_hooks_active()) {
+		php_deadline dl = php_io_deadline_infinite();
+
+		return php_io_getaddrinfo(host, NULL, hints, res, &dl);
+	}
+	return getaddrinfo(host, NULL, hints, res);
+}
+#endif
+
 /* {{{ php_network_getaddresses
  * Returns number of addresses, 0 for none/error
  */
@@ -146,7 +163,9 @@ PHPAPI int php_network_getaddresses(const char *host, int socktype, struct socka
 	int n;
 #ifdef HAVE_GETADDRINFO
 # ifdef HAVE_IPV6
-	static int ipv6_borked = -1; /* the way this is used *is* thread safe */
+	/* every thread that makes the first call stores the same value: relaxed atomics make that
+	 * defined (ThreadSanitizer reports the plain int) at no cost */
+	static _Atomic int ipv6_borked = -1;
 # endif
 	struct addrinfo hints, *res, *sai;
 #else
@@ -170,21 +189,25 @@ PHPAPI int php_network_getaddresses(const char *host, int socktype, struct socka
 	 * static variable use is safe here since simple store or fetch operations
 	 * are atomic and because the actual probe process is not in danger of
 	 * collisions or race conditions. */
-	if (ipv6_borked == -1) {
+	if (atomic_load_explicit(&ipv6_borked, memory_order_relaxed) == -1) {
 		int s;
 
 		s = socket(PF_INET6, SOCK_DGRAM, 0);
 		if (s == SOCK_ERR) {
-			ipv6_borked = 1;
+			atomic_store_explicit(&ipv6_borked, 1, memory_order_relaxed);
 		} else {
-			ipv6_borked = 0;
+			atomic_store_explicit(&ipv6_borked, 0, memory_order_relaxed);
 			closesocket(s);
 		}
 	}
-	hints.ai_family = ipv6_borked ? AF_INET : AF_UNSPEC;
+	hints.ai_family = atomic_load_explicit(&ipv6_borked, memory_order_relaxed) ? AF_INET : AF_UNSPEC;
 # endif
 
-	if ((n = getaddrinfo(host, NULL, &hints, &res))) {
+	if ((n = php_network_getaddrinfo(host, &hints, &res))) {
+		if (UNEXPECTED(EG(exception))) {
+			/* cancelled by the IO provider: the exception is the report */
+			return 0;
+		}
 # if defined(PHP_WIN32)
 		char *gai_error = php_win32_error_to_msg(n);
 # elif defined(HAVE_GAI_STRERROR)
@@ -234,7 +257,7 @@ PHPAPI int php_network_getaddresses(const char *host, int socktype, struct socka
 		sap++;
 	} while ((sai = sai->ai_next) != NULL);
 
-	freeaddrinfo(res);
+	php_io_freeaddrinfo(res);
 #else
 	if (!inet_pton(AF_INET, host, &in)) {
 		if(strlen(host) > MAXFQDNLEN) {
@@ -1552,7 +1575,7 @@ PHPAPI int php_poll2(php_pollfd *ufds, unsigned int nfds, int timeout)
 
 #if defined(HAVE_GETHOSTBYNAME_R)
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_6
-static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen)
+static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen,int *herr_out)
 {
 	struct hostent *hp;
 	int herr,res;
@@ -1570,6 +1593,7 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 		*tmphstbuf = (char *)perealloc(*tmphstbuf, *hstbuflen, true);
 	}
 
+	*herr_out = herr;
 	if (res != 0) {
 		return NULL;
 	}
@@ -1578,7 +1602,7 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 }
 #endif
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_5
-static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen)
+static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen,int *herr_out)
 {
 	struct hostent *hp;
 	int herr;
@@ -1595,11 +1619,12 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 		*hstbuflen *= 2;
 		*tmphstbuf = (char *)perealloc(*tmphstbuf, *hstbuflen, true);
 	}
+	*herr_out = herr;
 	return hp;
 }
 #endif
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_3
-static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen)
+static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf,char **tmphstbuf,size_t *hstbuflen,int *herr_out)
 {
 	if (*hstbuflen == 0) {
 		*hstbuflen = sizeof(struct hostent_data);
@@ -1613,6 +1638,7 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 	memset((void *)(*tmphstbuf),0,*hstbuflen);
 
 	if (0 != gethostbyname_r(host,hostbuf,(struct hostent_data *)*tmphstbuf)) {
+		*herr_out = h_errno;
 		return NULL;
 	}
 
@@ -1621,7 +1647,98 @@ static struct hostent * gethostname_re (const char *host,struct hostent *hostbuf
 #endif
 #endif
 
+#ifndef PHP_WIN32
+/* The h_errno of a lookup that getaddrinfo() failed, for callers of gethostbyname() (ext/sockets
+ * reports a failed lookup as -10000 - h_errno) */
+static int php_network_eai_to_herrno(int code)
+{
+	switch (code) {
+		case EAI_AGAIN:
+			return TRY_AGAIN;
+		case EAI_FAIL:
+			return NO_RECOVERY;
+# ifdef EAI_NODATA
+		case EAI_NODATA:
+			return NO_DATA;
+# endif
+# ifdef EAI_ADDRFAMILY
+		case EAI_ADDRFAMILY:
+			return NO_DATA;
+# endif
+		default:
+			return HOST_NOT_FOUND;
+	}
+}
+
+/* The most addresses of the hostent of php_network_gethostbyname_io() */
+# define PHP_NETWORK_HOSTENT_ADDRS 32
+
+/* gethostbyname() while an IO hooks provider is installed: the lookup is a GetAddrInfo operation
+ * of the provider (gethostbyname() has none), asked for IPv4 addresses as gethostbyname() returns
+ * only those, and the answer is a hostent in a buffer of the thread, valid until the next lookup
+ * of the thread as it always was. A failure leaves the resolver's error in h_errno; a lookup the
+ * provider cancels fails with an exception pending. */
+static struct hostent *php_network_gethostbyname_io(const char *name)
+{
+	ZEND_TLS struct {
+		struct hostent info;
+		char name[MAXFQDNLEN + 1];
+		char *aliases[1];
+		char *list[PHP_NETWORK_HOSTENT_ADDRS + 1];
+		struct in_addr addrs[PHP_NETWORK_HOSTENT_ADDRS];
+	} he;
+	struct addrinfo hints, *res = NULL, *ai;
+	php_deadline dl = php_io_deadline_infinite();
+	size_t n = 0;
+	int ret;
+
+	if (strlen(name) > MAXFQDNLEN) {
+		h_errno = HOST_NOT_FOUND;
+		return NULL;
+	}
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+
+	ret = php_io_getaddrinfo(name, NULL, &hints, &res, &dl);
+	if (ret != 0 || res == NULL) {
+		if (res) {
+			php_io_freeaddrinfo(res);
+		}
+		h_errno = ret != 0 ? php_network_eai_to_herrno(ret) : HOST_NOT_FOUND;
+		return NULL;
+	}
+	for (ai = res; ai && n < PHP_NETWORK_HOSTENT_ADDRS; ai = ai->ai_next) {
+		if (ai->ai_family == AF_INET && ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
+			he.addrs[n] = ((struct sockaddr_in *) ai->ai_addr)->sin_addr;
+			he.list[n] = (char *) &he.addrs[n];
+			n++;
+		}
+	}
+	php_io_freeaddrinfo(res);
+	if (n == 0) {
+		h_errno = NO_DATA;
+		return NULL;
+	}
+	he.list[n] = NULL;
+	he.aliases[0] = NULL;
+	memcpy(he.name, name, strlen(name) + 1);
+	memset(&he.info, 0, sizeof(he.info));
+	he.info.h_name = he.name;
+	he.info.h_aliases = he.aliases;
+	he.info.h_addrtype = AF_INET;
+	he.info.h_length = sizeof(struct in_addr);
+	he.info.h_addr_list = he.list;
+	return &he.info;
+}
+#endif
+
 PHPAPI struct hostent*	php_network_gethostbyname(const char *name) {
+#ifndef PHP_WIN32
+	if (php_io_hooks_active()) {
+		return php_network_gethostbyname_io(name);
+	}
+#endif
 #if !defined(HAVE_GETHOSTBYNAME_R)
 	return gethostbyname(name);
 #else
@@ -1634,6 +1751,13 @@ PHPAPI struct hostent*	php_network_gethostbyname(const char *name) {
 
 	memset(&FG(tmp_host_info), 0, sizeof(struct hostent));
 
-	return gethostname_re(name, &FG(tmp_host_info), &FG(tmp_host_buf), &FG(tmp_host_buf_len));
+	int herr = 0;
+	struct hostent *hp = gethostname_re(name, &FG(tmp_host_info), &FG(tmp_host_buf), &FG(tmp_host_buf_len), &herr);
+
+	if (!hp) {
+		/* the reentrant call reports the error in its argument, and callers (ext/sockets) read h_errno */
+		h_errno = herr;
+	}
+	return hp;
 #endif
 }

@@ -22,6 +22,9 @@
 #include "ext/standard/basic_functions.h"
 #include "ext/date/php_date.h"
 #include "zend_smart_str.h"
+#include "ext/standard/exec.h"
+#include "main/php_io.h"
+#include <fcntl.h>
 
 #ifdef HAVE_SYS_WAIT_H
 #include <sys/wait.h>
@@ -431,6 +434,154 @@ static int php_mail_detect_multiple_crlf(const char *hdr) {
 }
 
 
+#if !defined(PHP_WIN32) && defined(PHP_EXEC_SPAWN)
+/* With an IO provider installed the message goes to sendmail through a pipe that is
+ * written as a stream operation, and the exit of sendmail is a WaitPid operation: other
+ * work runs while sendmail does not read or has not exited, and nothing holds a thread
+ * for as long as sendmail takes. Without one mail() uses popen() below, unchanged.
+ *
+ * Returns 0 with the wait status; -1 when sendmail could not be started; -2 when an
+ * operation was cancelled (an exception is pending: sendmail is let go of and no
+ * warning is raised). */
+static int php_mail_deliver_spawned(const char *cmd, const char *data, size_t len, int *wstatus)
+{
+	pid_t pid;
+	int fd;
+
+	if (php_spawn_shell_pipe(cmd, true, &pid, &fd) != 0) {
+		return -1;
+	}
+	/* a request torn down while it writes or waits hands sendmail to the reaper */
+	zend_resource *child = php_exec_child_register(pid);
+	php_stream *out = php_stream_fopen_from_fd(fd, "wb", NULL);
+
+	if (!out) {
+		close(fd);
+		php_exec_child_release(child);
+		return -1;
+	}
+	/* the pipe is ours alone: non-blocking, so that a write that finds it full is a wait
+	 * for it to drain and not a thread stuck in write() */
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+
+	php_deadline dl;
+	php_deadline_init_infinite(&dl);
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = php_io_write(out, fd, data + off, len - off, &dl);
+
+		if (n > 0) {
+			off += (size_t) n;
+			continue;
+		}
+		/* before anything changes errno: a cancelled wait is not a failure to retry or
+		 * to get around, the exception is the report */
+		if (EG(exception)) {
+			php_stream_close(out);
+			php_exec_child_release(child);
+			return -2;
+		}
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		/* The provider could not wait for the pipe, or sendmail has stopped reading. Write
+		 * the rest the way mail() does without a provider: a truncated message would be
+		 * delivered otherwise, and sendmail's exit status tells if it was not read. */
+		fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+		while (off < len) {
+			ssize_t w = write(fd, data + off, len - off);
+
+			if (w > 0) {
+				off += (size_t) w;
+			} else if (w < 0 && errno == EINTR) {
+				continue;
+			} else {
+				break;
+			}
+		}
+		break;
+	}
+	php_stream_close(out);
+
+	if (EG(exception)) {
+		php_exec_child_release(child);
+		return -2;
+	}
+	if (php_exec_child_wait(child, wstatus) < 0) {
+		if (EG(exception)) {
+			return -2;
+		}
+		*wstatus = -1;
+	}
+	return 0;
+}
+
+/* the result of mail() for the wait status of sendmail (as pclose() returns it) */
+static bool php_mail_wait_status_ok(int wstatus)
+{
+	int ret;
+
+	if (wstatus == -1) {
+		php_error_docref(NULL, E_WARNING, "Sendmail pclose failed %d (%s)", errno, strerror(errno));
+		return false;
+	} else if (WIFSIGNALED(wstatus)) {
+		php_error_docref(NULL, E_WARNING, "Sendmail killed by signal %d (%s)", WTERMSIG(wstatus), strsignal(WTERMSIG(wstatus)));
+		return false;
+	} else if (WIFEXITED(wstatus)) {
+		ret = WEXITSTATUS(wstatus);
+	} else {
+		php_error_docref(NULL, E_WARNING, "Sendmail did not exit");
+		return false;
+	}
+
+#if defined(EX_TEMPFAIL)
+	if ((ret != EX_OK)&&(ret != EX_TEMPFAIL))
+#elif defined(EX_OK)
+	if (ret != EX_OK)
+#else
+	if (ret != 0)
+#endif
+	{
+		php_error_docref(NULL, E_WARNING, "Sendmail exited with non-zero exit code %d", ret);
+		return false;
+	}
+	return true;
+}
+
+/* what php_mail() writes to sendmail */
+static void php_mail_build_message(smart_str *out, const char *to, const char *subject, const char *message,
+	const char *hdr, const char *line_sep, const zend_string *cr_lf_mode)
+{
+	smart_str_appends(out, "To: ");
+	smart_str_appends(out, to);
+	smart_str_appends(out, line_sep);
+	smart_str_appends(out, "Subject: ");
+	smart_str_appends(out, subject);
+	smart_str_appends(out, line_sep);
+	if (hdr != NULL) {
+		smart_str_appends(out, hdr);
+		smart_str_appends(out, line_sep);
+	}
+	smart_str_appends(out, line_sep);
+
+	if (cr_lf_mode && zend_string_equals_literal(cr_lf_mode, "lf")) {
+		size_t msg_len = strlen(message);
+
+		for (size_t i = 0; i < msg_len; ++i) {
+			if (i < msg_len - 1 && message[i] == '\r' && message[i + 1] == '\n') {
+				smart_str_appendc(out, '\n');
+				++i; /* skip LF part */
+			} else {
+				smart_str_appendc(out, message[i]);
+			}
+		}
+	} else {
+		smart_str_appends(out, message);
+	}
+	smart_str_appends(out, line_sep);
+}
+#endif
+
 /* {{{ php_mail */
 PHPAPI bool php_mail(const char *to, const char *subject, const char *message, const char *headers, const zend_string *extra_cmd)
 {
@@ -561,6 +712,35 @@ PHPAPI bool php_mail(const char *to, const char *subject, const char *message, c
 	sig_handler = (void *)signal(SIGCHLD, SIG_DFL);
 	if (sig_handler == SIG_ERR) {
 		sig_handler = NULL;
+	}
+#endif
+
+#if !defined(PHP_WIN32) && defined(PHP_EXEC_SPAWN)
+	if (php_io_hooks_active()) {
+		smart_str payload = {0};
+		int wstatus = -1;
+
+		php_mail_build_message(&payload, to, subject, message, hdr, line_sep, cr_lf_mode);
+		smart_str_0(&payload);
+		errno = 0;
+		int delivered = php_mail_deliver_spawned(sendmail_cmd, payload.s ? ZSTR_VAL(payload.s) : "",
+			payload.s ? ZSTR_LEN(payload.s) : 0, &wstatus);
+		smart_str_free(&payload);
+		if (extra_cmd != NULL) {
+			efree(sendmail_cmd);
+		}
+#if PHP_SIGCHILD
+		if (sig_handler) {
+			signal(SIGCHLD, sig_handler);
+		}
+#endif
+		if (delivered == -1) {
+			php_error_docref(NULL, E_WARNING, "Could not execute mail delivery program '%s'", sendmail_path);
+		}
+		if (delivered != 0) {
+			MAIL_RET(false);
+		}
+		MAIL_RET(php_mail_wait_status_ok(wstatus));
 	}
 #endif
 

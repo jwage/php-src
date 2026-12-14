@@ -15,6 +15,7 @@
 
 #include "php.h"
 #include "php_assert.h"
+#include "php_io_hooks.h"
 #include "php_crypt.h"
 #include "php_streams.h"
 #include "php_main.h"
@@ -1141,6 +1142,28 @@ PHP_FUNCTION(flush)
 }
 /* }}} */
 
+/* With a provider installed, the sleep functions wait through a Timer, which lets the provider run
+ * other work meanwhile. Without one they keep calling the system. */
+
+/* Sleeps for ns nanoseconds. Returns the nanoseconds left, 0 when the time has passed; *cancelled is
+ * set when the wait was cancelled, which leaves the exception pending. */
+static uint64_t php_sleep_through_provider(uint64_t ns, bool *cancelled)
+{
+	php_deadline dl = php_io_deadline_from_ns(ns);
+	bool interrupted = false;
+
+	if (php_io_sleep(dl, &interrupted) == FAILURE) {
+		*cancelled = true;
+		return 0;
+	}
+	*cancelled = false;
+	if (!interrupted || php_deadline_is_infinite(&dl)) {
+		return interrupted ? ns : 0;
+	}
+	/* A signal cut the sleep short: what was not slept */
+	return php_io_deadline_remaining(&dl, zend_hrtime());
+}
+
 /* {{{ Delay for a given number of seconds */
 PHP_FUNCTION(sleep)
 {
@@ -1158,6 +1181,17 @@ PHP_FUNCTION(sleep)
 	if (num < 0 || (zend_ulong) num > max) {
 		zend_argument_value_error(1, "must be between 0 and %u", max);
 		RETURN_THROWS();
+	}
+
+	if (php_io_hooks_active()) {
+		bool cancelled;
+		uint64_t left = php_sleep_through_provider((uint64_t) num * ZEND_NANO_IN_SEC, &cancelled);
+
+		if (cancelled) {
+			RETURN_THROWS();
+		}
+		/* The seconds that were not slept, as sleep() reports them */
+		RETURN_LONG((zend_long) ((left + ZEND_NANO_IN_SEC - 1) / ZEND_NANO_IN_SEC));
 	}
 
 	RETURN_LONG(php_sleep((unsigned int)num));
@@ -1179,6 +1213,15 @@ PHP_FUNCTION(usleep)
 	}
 
 #ifdef HAVE_USLEEP
+	if (php_io_hooks_active()) {
+		bool cancelled;
+
+		php_sleep_through_provider((uint64_t) num * 1000, &cancelled);
+		if (cancelled) {
+			RETURN_THROWS();
+		}
+		return;
+	}
 	usleep((unsigned int)num);
 #endif
 }
@@ -1207,6 +1250,24 @@ PHP_FUNCTION(time_nanosleep)
 
 	php_req.tv_sec = (time_t) tv_sec;
 	php_req.tv_nsec = (long)tv_nsec;
+	if (php_io_hooks_active()) {
+		bool cancelled;
+		uint64_t ns = (uint64_t) tv_sec > (UINT64_MAX - (uint64_t) tv_nsec) / ZEND_NANO_IN_SEC
+				? UINT64_MAX : (uint64_t) tv_sec * ZEND_NANO_IN_SEC + (uint64_t) tv_nsec;
+		uint64_t left = php_sleep_through_provider(ns, &cancelled);
+
+		if (cancelled) {
+			RETURN_THROWS();
+		}
+		if (left == 0) {
+			RETURN_TRUE;
+		}
+		/* Cut short by a signal: what is left, as nanosleep() reports it */
+		array_init(return_value);
+		add_assoc_long_ex(return_value, "seconds", sizeof("seconds")-1, (zend_long) (left / ZEND_NANO_IN_SEC));
+		add_assoc_long_ex(return_value, "nanoseconds", sizeof("nanoseconds")-1, (zend_long) (left % ZEND_NANO_IN_SEC));
+		return;
+	}
 	if (!nanosleep(&php_req, &php_rem)) {
 		RETURN_TRUE;
 	} else if (errno == EINTR) {
@@ -1257,6 +1318,26 @@ PHP_FUNCTION(time_sleep_until)
 	diff_ns = target_ns - current_ns;
 	php_req.tv_sec = (time_t) (diff_ns / ns_per_sec);
 	php_req.tv_nsec = (long) (diff_ns % ns_per_sec);
+
+	if (php_io_hooks_active()) {
+		php_deadline dl;
+		bool interrupted;
+
+		if (diff_ns >= ZEND_HRTIME_T_MAX - start) {
+			php_deadline_init_infinite(&dl);
+		} else {
+			dl.hrtime = start + diff_ns;
+		}
+		/* A signal does not end the wait for the time, as without a provider */
+		do {
+			interrupted = false;
+			if (php_io_sleep(dl, &interrupted) == FAILURE) {
+				RETURN_THROWS();
+			}
+		} while (interrupted);
+
+		RETURN_TRUE;
+	}
 
 	while (nanosleep(&php_req, NULL)) {
 		if (errno != EINTR) {

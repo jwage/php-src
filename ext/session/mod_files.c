@@ -49,6 +49,7 @@
  *************************************************************************/
 
 #include "php.h"
+#include "php_offload.h"
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -199,8 +200,16 @@ static void ps_files_open(ps_files *data, /* const */ zend_string *key)
 			}
 #endif
 			do {
-				ret = flock(data->fd, LOCK_EX);
+				ret = php_flock_yielding(data->fd, LOCK_EX);
 			} while (ret == -1 && errno == EINTR);
+
+			if (ret == -1 && errno == ECANCELED) {
+				/* The wait for the lock was cancelled (the request is torn down, the
+				 * exception is pending) or failed: the file must not be used without
+				 * its lock, and nothing here may block for it instead. */
+				ps_files_close(data);
+				return;
+			}
 
 #if defined(F_SETFD) && !defined(O_CLOEXEC)
 # ifndef FD_CLOEXEC
@@ -345,6 +354,139 @@ static int ps_files_cleanup_dir(const zend_string *dirname, zend_long maxlifetim
 	closedir(dir);
 	return nrdels;
 }
+
+#ifndef PHP_WIN32
+/* The same walk for a request that has to give way to the others while it runs
+ * (php_io_can_yield()): plain C without errors raised, so that it can run on a
+ * helper thread. A directory with a hundred thousand files, or one on a network
+ * file system, takes seconds to walk and unlink. The notices of directories that
+ * could not be opened are collected and raised by the caller, in order, as the
+ * inline walk raises them (the first PS_FILES_GC_ERRORS only). */
+#define PS_FILES_GC_ERRORS 4
+
+typedef struct {
+	char dirname[MAXPATHLEN];
+	zend_long maxlifetime;
+	size_t depth;
+	int nrdels;
+	unsigned int open_failures;	/* all of them, the first PS_FILES_GC_ERRORS are described */
+	struct {
+		int err;
+		char path[MAXPATHLEN];
+	} open_failed[PS_FILES_GC_ERRORS];
+} ps_files_gc_args;
+
+static int ps_files_walk_dir(ps_files_gc_args *args, const char *dirname, size_t dirname_len, size_t remaining_depth)
+{
+	DIR *dir;
+	struct dirent *entry;
+	struct stat sbuf;
+	char buf[MAXPATHLEN];
+	time_t now;
+	int nrdels = 0;
+
+	dir = opendir(dirname);
+	if (!dir) {
+		if (args->open_failures < PS_FILES_GC_ERRORS) {
+			args->open_failed[args->open_failures].err = errno;
+			memcpy(args->open_failed[args->open_failures].path, dirname, dirname_len + 1);
+		}
+		args->open_failures++;
+		return -1;
+	}
+
+	memcpy(buf, dirname, dirname_len);
+	buf[dirname_len] = PHP_DIR_SEPARATOR;
+
+	while ((entry = readdir(dir))) {
+		if (entry->d_name[0] == '.' &&
+				(entry->d_name[1] == '\0' ||
+				 (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
+			continue;
+		}
+		size_t entry_len = strlen(entry->d_name);
+		if (dirname_len + 1 + entry_len >= MAXPATHLEN) {
+			continue;
+		}
+		memcpy(buf + dirname_len + 1, entry->d_name, entry_len);
+		buf[dirname_len + 1 + entry_len] = '\0';
+
+		if (remaining_depth == 0) {
+			if (strncmp(entry->d_name, FILE_PREFIX, sizeof(FILE_PREFIX) - 1) != 0) {
+				continue;
+			}
+			if (stat(buf, &sbuf) != 0) {
+				continue;
+			}
+			time(&now);
+			if ((now - sbuf.st_mtime) > args->maxlifetime) {
+				unlink(buf);
+				nrdels++;
+			}
+		} else {
+			if (lstat(buf, &sbuf) != 0) {
+				continue;
+			}
+			if (S_ISDIR(sbuf.st_mode)) {
+				int n = ps_files_walk_dir(args, buf, dirname_len + 1 + entry_len, remaining_depth - 1);
+				if (n >= 0) {
+					nrdels += n;
+				}
+			}
+		}
+	}
+
+	closedir(dir);
+	return nrdels;
+}
+
+static void ps_files_gc_run(void *arg)
+{
+	ps_files_gc_args *args = arg;
+
+	args->nrdels = ps_files_walk_dir(args, args->dirname, strlen(args->dirname), args->depth);
+}
+
+/* Whether the walk is one to hand over: not for a relative path (the inline walk
+ * opens it against the process's working directory but stats its entries against
+ * the request's virtual one, so there is no single answer a helper thread could
+ * reproduce) and not for a path that does not fit (the inline walk says so). */
+static bool ps_files_gc_can_offload(const zend_string *dirname)
+{
+	return ZSTR_LEN(dirname) < MAXPATHLEN && IS_ABSOLUTE_PATH(ZSTR_VAL(dirname), ZSTR_LEN(dirname));
+}
+
+/* ps_files_cleanup_dir() on a helper thread. Returns false when the walk is not to be
+ * handed over (the caller walks it itself, as it always did). When it is, *nrdels
+ * is the count and true is returned; if the wait is cancelled the exception is
+ * pending, *nrdels is 0 and false is returned with *cancelled set: the walk
+ * goes on on its helper thread and is not waited for. */
+static bool ps_files_cleanup_dir_offloaded(const zend_string *dirname, zend_long maxlifetime, size_t depth, zend_long *nrdels, bool *cancelled)
+{
+	if (!php_io_can_yield() || !ps_files_gc_can_offload(dirname)) {
+		return false;
+	}
+
+	ps_files_gc_args args;
+
+	memcpy(args.dirname, ZSTR_VAL(dirname), ZSTR_LEN(dirname) + 1);
+	args.maxlifetime = maxlifetime;
+	args.depth = depth;
+	args.nrdels = 0;
+	args.open_failures = 0;
+	if (!php_offload_run_copy(ps_files_gc_run, &args, sizeof(args), NULL)) {
+		*nrdels = 0;
+		*cancelled = true;
+		return false;
+	}
+
+	for (unsigned int i = 0; i < args.open_failures && i < PS_FILES_GC_ERRORS; i++) {
+		php_error_docref(NULL, E_NOTICE, "ps_files_cleanup_dir: opendir(%s) failed: %s (%d)", args.open_failed[i].path, strerror(args.open_failed[i].err), args.open_failed[i].err);
+	}
+	*nrdels = args.nrdels;
+	return true;
+}
+#endif
 
 ZEND_ATTRIBUTE_NONNULL static zend_result ps_files_key_exists(ps_files *data, const zend_string *key)
 {
@@ -639,6 +781,17 @@ PS_GC_FUNC(files)
 {
 	PS_FILES_DATA;
 
+#ifndef PHP_WIN32
+	bool cancelled = false;
+
+	if (ps_files_cleanup_dir_offloaded(data->basedir, maxlifetime, data->dirdepth, nrdels, &cancelled)) {
+		return *nrdels;
+	}
+	if (cancelled) {
+		/* the exception that tears the request down is pending: no inline walk instead */
+		return 0;
+	}
+#endif
 	*nrdels = ps_files_cleanup_dir(data->basedir, maxlifetime, data->dirdepth);
 
 	return *nrdels;

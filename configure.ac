@@ -296,6 +296,10 @@ AS_VAR_IF([PHP_BINARIES],,
 dnl Exit early.
 AS_VAR_IF([PHP_INSTALLED_SAPIS],, [AC_MSG_ERROR([Nothing to build.])])
 
+dnl The offload thread pool in main/offload.c needs POSIX threads, also without ZTS
+dnl (where PTHREADS_CHECK above only finds the library for the ZTS flags below).
+PHP_CHECK_LIBRARY([pthread], [pthread_create], [PHP_ADD_LIBRARY([pthread])])
+
 dnl Add POSIX threads compilation and linker flags when thread safety is enabled
 dnl with either the '--enable-zts' configure option or automatically enabled by
 dnl PHP SAPIs. For example, Apache SAPI.
@@ -1662,6 +1666,7 @@ PHP_ADD_SOURCES([main], m4_normalize([
     getopt.c
     main.c
     network.c
+    offload.c
     output.c
     php_ini_builder.c
     php_ini.c
@@ -1707,8 +1712,10 @@ PHP_ADD_SOURCES([main/io], m4_normalize([
     php_io_copy_solaris.c
     php_io_copy_macos.c
     php_io_hooks.c
+    php_io_hooks_ext.c
     php_io_pipe.c
     php_io_queue_poll.c
+    php_io_select.c
   ]),
   [-DZEND_ENABLE_STATIC_TSRMLS_CACHE=1])
 

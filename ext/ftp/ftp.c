@@ -56,11 +56,51 @@
 
 #include "ftp.h"
 #include "ext/standard/fsock.h"
+#include "php_io_hooks.h"
 
 #ifdef PHP_WIN32
 # undef ETIMEDOUT
 # define ETIMEDOUT WSAETIMEDOUT
 #endif
+
+/* The wait for fd for timeout_ms (negative: without limit). Without an IO provider it is the poll()
+ * it always was. With one it is a Poll operation, which lets the provider run other work meanwhile;
+ * a provider that wakes with nothing ready is a wakeup, not the timeout, so it waits again until the
+ * deadline. Returns like php_pollfd_for_ms(): the events, 0 on timeout, -1 with errno at an error.
+ * -1 with EG(exception) set means the wait was cancelled: the caller leaves at once, and the
+ * exception is the report. */
+static int ftp_poll_fd(php_socket_t fd, int events, int timeout_ms)
+{
+	if (!php_io_hooks_active()) {
+		return php_pollfd_for_ms(fd, events, timeout_ms);
+	}
+
+	const uint32_t wanted = ((events & POLLIN) ? PHP_POLL_READ : 0)
+			| ((events & POLLOUT) ? PHP_POLL_WRITE : 0)
+			| ((events & POLLPRI) ? PHP_POLL_PRI : 0);
+	php_deadline dl = php_io_deadline_from_ms(timeout_ms);
+
+	for (;;) {
+		const int revents = php_io_poll(NULL, fd, wanted, &dl);
+
+		if (revents < 0) {
+			/* errno as the wait left it: EINTR, or ECANCELED with the exception */
+			return -1;
+		}
+		if (revents > 0) {
+			const int ready = ((revents & PHP_POLL_READ) ? POLLIN : 0)
+					| ((revents & PHP_POLL_WRITE) ? POLLOUT : 0)
+					| ((revents & PHP_POLL_PRI) ? POLLPRI : 0)
+					| ((revents & PHP_POLL_ERROR) ? POLLERR : 0)
+					| ((revents & PHP_POLL_HUP) ? POLLHUP : 0);
+
+			return ready ? ready : events;
+		}
+		if (!php_deadline_is_infinite(&dl) && php_io_deadline_remaining(&dl, zend_hrtime()) == 0) {
+			return 0;
+		}
+	}
+}
 
 /* sends an ftp command, returns true on success, false on error.
  * it sends the string "cmd args\r\n" if args is non-null, or
@@ -310,8 +350,15 @@ bool ftp_login(ftpbuf_t *ftp, const char *user, const size_t user_len, const cha
 				case SSL_ERROR_WANT_WRITE: {
 						int i, events = (err == SSL_ERROR_WANT_READ) ? (POLLIN|POLLPRI) : POLLOUT;
 
-						i = php_pollfd_for_ms(ftp->fd, events, 300);
+						i = ftp_poll_fd(ftp->fd, events, 300);
 
+						if (i < 0 && EG(exception)) {
+							/* Cancelled: the exception is the report */
+							SSL_shutdown(ftp->ssl_handle);
+							SSL_free(ftp->ssl_handle);
+							ftp->ssl_handle = NULL;
+							return false;
+						}
 						retry = i > 0;
 					}
 					break;
@@ -1387,8 +1434,12 @@ static ssize_t single_send(ftpbuf_t *ftp, php_socket_t s, void *buf, size_t size
 			case SSL_ERROR_WANT_CONNECT: {
 					int i, events = POLLOUT;
 
-					i = php_pollfd_for_ms(fd, events, 300);
+					i = ftp_poll_fd(fd, events, 300);
 
+					if (i < 0 && EG(exception)) {
+						/* Cancelled: the exception is the report */
+						return -1;
+					}
 					retry = i > 0;
 				}
 				break;
@@ -1410,7 +1461,7 @@ static int my_poll(php_socket_t fd, int events, int timeout) {
 
 	while (true) {
 		zend_hrtime_t start_ns = zend_hrtime();
-		n = php_pollfd_for_ms(fd, events, (int) (timeout_hr / 1000000));
+		n = ftp_poll_fd(fd, events, (int) (timeout_hr / 1000000));
 
 		if (n == -1 && php_socket_errno() == EINTR) {
 			zend_hrtime_t delta_ns = zend_hrtime() - start_ns;
@@ -1441,6 +1492,10 @@ static int my_send(ftpbuf_t *ftp, php_socket_t s, void *buf, size_t len)
 
 		if (n < 1) {
 			char buf[256];
+			if (n < 0 && EG(exception)) {
+				/* Cancelled: the exception is the report */
+				return -1;
+			}
 			if (n == 0) {
 #ifdef PHP_WIN32
 				_set_errno(ETIMEDOUT);
@@ -1476,6 +1531,10 @@ static int my_recv(ftpbuf_t *ftp, php_socket_t s, void *buf, size_t len)
 	n = my_poll(s, PHP_POLLREADABLE, ftp->timeout_sec * 1000);
 	if (n < 1) {
 		char buf[256];
+		if (n < 0 && EG(exception)) {
+			/* Cancelled: the exception is the report */
+			return -1;
+		}
 		if (n == 0) {
 #ifdef PHP_WIN32
 			_set_errno(ETIMEDOUT);
@@ -1515,8 +1574,12 @@ static int my_recv(ftpbuf_t *ftp, php_socket_t s, void *buf, size_t len)
 				case SSL_ERROR_WANT_CONNECT: {
 						int i, events = POLLIN|POLLPRI;
 
-						i = php_pollfd_for_ms(fd, events, 300);
+						i = ftp_poll_fd(fd, events, 300);
 
+						if (i < 0 && EG(exception)) {
+							/* Cancelled: the exception is the report */
+							return -1;
+						}
 						retry = i > 0;
 					}
 					break;
@@ -1542,6 +1605,10 @@ static bool data_available(ftpbuf_t *ftp, php_socket_t s, bool silent)
 	n = my_poll(s, PHP_POLLREADABLE, 1000);
 	if (n < 1) {
 		char buf[256];
+		if (n < 0 && EG(exception)) {
+			/* Cancelled: the exception is the report */
+			return false;
+		}
 		if (n == 0) {
 			if (silent) {
 				return false;
@@ -1566,6 +1633,10 @@ static bool data_writeable(ftpbuf_t *ftp, php_socket_t s)
 	n = my_poll(s, POLLOUT, 1000);
 	if (n < 1) {
 		char buf[256];
+		if (n < 0 && EG(exception)) {
+			/* Cancelled: the exception is the report */
+			return false;
+		}
 		if (n == 0) {
 #ifdef PHP_WIN32
 			_set_errno(ETIMEDOUT);
@@ -1587,6 +1658,10 @@ static int my_accept(ftpbuf_t *ftp, php_socket_t s, struct sockaddr *addr, sockl
 	n = my_poll(s, PHP_POLLREADABLE, ftp->timeout_sec * 1000);
 	if (n < 1) {
 		char buf[256];
+		if (n < 0 && EG(exception)) {
+			/* Cancelled: the exception is the report */
+			return -1;
+		}
 		if (n == 0) {
 #ifdef PHP_WIN32
 			_set_errno(ETIMEDOUT);
@@ -1817,8 +1892,15 @@ data_accepted:
 				case SSL_ERROR_WANT_WRITE: {
 						int i, events = (err == SSL_ERROR_WANT_READ) ? (POLLIN|POLLPRI) : POLLOUT;
 
-						i = php_pollfd_for_ms(data->fd, events, 300);
+						i = ftp_poll_fd(data->fd, events, 300);
 
+						if (i < 0 && EG(exception)) {
+							/* Cancelled: the exception is the report */
+							SSL_shutdown(data->ssl_handle);
+							SSL_free(data->ssl_handle);
+							data->ssl_handle = NULL;
+							return 0;
+						}
 						retry = i > 0;
 					}
 					break;

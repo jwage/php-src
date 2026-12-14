@@ -19,6 +19,7 @@
 #endif
 
 #include "php.h"
+#include "ext/pgsql/php_pgsql_async.h"
 #include "php_ini.h"
 #include "ext/standard/php_string.h" /* For php_addcslashes_str() in _pdo_pgsql_escape_credentials() */
 #include "main/php_network.h"
@@ -160,13 +161,13 @@ void pdo_pgsql_cleanup_notice_callback(pdo_pgsql_db_handle *H) /* {{{ */
 static ssize_t pgsql_lob_write(php_stream *stream, const char *buf, size_t count)
 {
 	struct pdo_pgsql_lob_self *self = (struct pdo_pgsql_lob_self*)stream->abstract;
-	return lo_write(self->conn, self->lfd, (char*)buf, count);
+	return pgsql_lo_write(self->conn, self->lfd, (char*)buf, count);
 }
 
 static ssize_t pgsql_lob_read(php_stream *stream, char *buf, size_t count)
 {
 	struct pdo_pgsql_lob_self *self = (struct pdo_pgsql_lob_self*)stream->abstract;
-	return lo_read(self->conn, self->lfd, buf, count);
+	return pgsql_lo_read(self->conn, self->lfd, buf, count);
 }
 
 static int pgsql_lob_close(php_stream *stream, int close_handle)
@@ -175,7 +176,7 @@ static int pgsql_lob_close(php_stream *stream, int close_handle)
 	pdo_pgsql_db_handle *H = (pdo_pgsql_db_handle *)(Z_PDO_DBH_P(&self->dbh))->driver_data;
 
 	if (close_handle) {
-		lo_close(self->conn, self->lfd);
+		pgsql_lo_close(self->conn, self->lfd);
 	}
 	zend_hash_index_del(H->lob_streams, php_stream_get_resource_id(stream));
 	zval_ptr_dtor(&self->dbh);
@@ -193,9 +194,9 @@ static int pgsql_lob_seek(php_stream *stream, zend_off_t offset, int whence,
 {
 	struct pdo_pgsql_lob_self *self = (struct pdo_pgsql_lob_self*)stream->abstract;
 #ifdef ZEND_ENABLE_ZVAL_LONG64
-	zend_off_t pos = lo_lseek64(self->conn, self->lfd, offset, whence);
+	zend_off_t pos = pgsql_lo_lseek64(self->conn, self->lfd, offset, whence);
 #else
-	zend_off_t pos = lo_lseek(self->conn, self->lfd, offset, whence);
+	zend_off_t pos = pgsql_lo_lseek(self->conn, self->lfd, offset, whence);
 #endif
 	*newoffset = pos;
 	return pos >= 0 ? 0 : -1;
@@ -410,7 +411,7 @@ static zend_long pgsql_handle_doer(pdo_dbh_t *dbh, const zend_string *sql)
 
 	bool in_trans = pgsql_handle_in_transaction(dbh);
 
-	if (!(res = PQexec(H->server, ZSTR_VAL(sql)))) {
+	if (!(res = pgsql_exec(H->server, ZSTR_VAL(sql)))) {
 		/* fatal error */
 		pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
 		return -1;
@@ -485,12 +486,12 @@ static zend_string *pdo_pgsql_last_insert_id(pdo_dbh_t *dbh, const zend_string *
 	ExecStatusType status;
 
 	if (name == NULL) {
-		res = PQexec(H->server, "SELECT LASTVAL()");
+		res = pgsql_exec(H->server, "SELECT LASTVAL()");
 	} else {
 		const char *q[1];
 		q[0] = ZSTR_VAL(name);
 
-		res = PQexecParams(H->server, "SELECT CURRVAL($1)", 1, NULL, q, NULL, NULL, 0);
+		res = pgsql_exec_params(H->server, "SELECT CURRVAL($1)", 1, NULL, q, NULL, NULL, 0);
 	}
 	status = PQresultStatus(res);
 
@@ -630,7 +631,7 @@ static zend_result pdo_pgsql_check_liveness(pdo_dbh_t *dbh)
 {
 	pdo_pgsql_db_handle *H = (pdo_pgsql_db_handle *)dbh->driver_data;
 	if (!PQconsumeInput(H->server) || PQstatus(H->server) == CONNECTION_BAD) {
-		PQreset(H->server);
+		pgsql_reset(H->server);
 	}
 	return (PQstatus(H->server) == CONNECTION_OK) ? SUCCESS : FAILURE;
 }
@@ -649,7 +650,7 @@ static bool pdo_pgsql_transaction_cmd(const char *cmd, pdo_dbh_t *dbh)
 	PGresult *res;
 	bool ret = true;
 
-	res = PQexec(H->server, cmd);
+	res = pgsql_exec(H->server, cmd);
 
 	if (PQresultStatus(res) != PGRES_COMMAND_OK) {
 		pdo_pgsql_error(dbh, PQresultStatus(res), pdo_pgsql_sqlstate(res));
@@ -710,7 +711,7 @@ static bool _pdo_pgsql_send_copy_data(pdo_pgsql_db_handle *H, zval *line) {
 		ZSTR_LEN(query) ++;
 	}
 
-	if (PQputCopyData(H->server, ZSTR_VAL(query), ZSTR_LEN(query)) != 1) {
+	if (pgsql_put_copy_data(H->server, ZSTR_VAL(query), ZSTR_LEN(query)) != 1) {
 		zend_string_release_ex(query, false);
 		return false;
 	}
@@ -756,10 +757,8 @@ void pgsqlCopyFromArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 	/* Obtain db Handle */
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	while ((pgsql_result = PQgetResult(H->server))) {
-		PQclear(pgsql_result);
-	}
-	pgsql_result = PQexec(H->server, query);
+	pgsql_drain_results(H->server);
+	pgsql_result = pgsql_exec(H->server, query);
 
 	efree(query);
 	query = NULL;
@@ -816,13 +815,13 @@ void pgsqlCopyFromArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 			zend_iterator_dtor(iter);
 		}
 
-		if (PQputCopyEnd(H->server, NULL) != 1) {
+		if (pgsql_put_copy_end(H->server, NULL) != 1) {
 			pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
 			PDO_HANDLE_DBH_ERR();
 			RETURN_FALSE;
 		}
 
-		while ((pgsql_result = PQgetResult(H->server))) {
+		while ((pgsql_result = pgsql_next_result(H->server))) {
 			if (PGRES_COMMAND_OK != PQresultStatus(pgsql_result)) {
 				pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, pdo_pgsql_sqlstate(pgsql_result));
 				command_failed = 1;
@@ -886,10 +885,8 @@ void pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	while ((pgsql_result = PQgetResult(H->server))) {
-		PQclear(pgsql_result);
-	}
-	pgsql_result = PQexec(H->server, query);
+	pgsql_drain_results(H->server);
+	pgsql_result = pgsql_exec(H->server, query);
 
 	efree(query);
 
@@ -906,7 +903,7 @@ void pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 		PQclear(pgsql_result);
 		while ((buf = php_stream_get_line(stream, NULL, 0, &line_len)) != NULL) {
-			if (PQputCopyData(H->server, buf, line_len) != 1) {
+			if (pgsql_put_copy_data(H->server, buf, line_len) != 1) {
 				efree(buf);
 				pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
 				php_stream_close(stream);
@@ -917,13 +914,13 @@ void pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 		}
 		php_stream_close(stream);
 
-		if (PQputCopyEnd(H->server, NULL) != 1) {
+		if (pgsql_put_copy_end(H->server, NULL) != 1) {
 			pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
 			PDO_HANDLE_DBH_ERR();
 			RETURN_FALSE;
 		}
 
-		while ((pgsql_result = PQgetResult(H->server))) {
+		while ((pgsql_result = pgsql_next_result(H->server))) {
 			if (PGRES_COMMAND_OK != PQresultStatus(pgsql_result)) {
 				pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, pdo_pgsql_sqlstate(pgsql_result));
 				command_failed = 1;
@@ -982,9 +979,7 @@ void pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 		RETURN_FALSE;
 	}
 
-	while ((pgsql_result = PQgetResult(H->server))) {
-		PQclear(pgsql_result);
-	}
+	pgsql_drain_results(H->server);
 
 	/* using pre-9.0 syntax as PDO_pgsql is 7.4+ compatible */
 	if (pg_fields) {
@@ -992,7 +987,7 @@ void pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 	} else {
 		spprintf(&query, 0, "COPY %s TO STDIN WITH DELIMITER E'%c' NULL AS E'%s'", table_name, (pg_delim_len ? *pg_delim : '\t'), (pg_null_as_len ? pg_null_as : "\\\\N"));
 	}
-	pgsql_result = PQexec(H->server, query);
+	pgsql_result = pgsql_exec(H->server, query);
 	efree(query);
 
 	if (pgsql_result) {
@@ -1005,7 +1000,7 @@ void pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 		PQclear(pgsql_result);
 		while (1) {
 			char *csv = NULL;
-			int ret = PQgetCopyData(H->server, &csv, 0);
+			int ret = pgsql_get_copy_data(H->server, &csv);
 
 			if (ret == -1) {
 				break; /* done */
@@ -1028,9 +1023,7 @@ void pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 		}
 		php_stream_close(stream);
 
-		while ((pgsql_result = PQgetResult(H->server))) {
-			PQclear(pgsql_result);
-		}
+		pgsql_drain_results(H->server);
 		RETURN_TRUE;
 	} else {
 		php_stream_close(stream);
@@ -1073,9 +1066,7 @@ void pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	while ((pgsql_result = PQgetResult(H->server))) {
-		PQclear(pgsql_result);
-	}
+	pgsql_drain_results(H->server);
 
 	/* using pre-9.0 syntax as PDO_pgsql is 7.4+ compatible */
 	if (pg_fields) {
@@ -1083,7 +1074,7 @@ void pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 	} else {
 		spprintf(&query, 0, "COPY %s TO STDIN WITH DELIMITER E'%c' NULL AS E'%s'", table_name, (pg_delim_len ? *pg_delim : '\t'), (pg_null_as_len ? pg_null_as : "\\\\N"));
 	}
-	pgsql_result = PQexec(H->server, query);
+	pgsql_result = pgsql_exec(H->server, query);
 	efree(query);
 
 	if (pgsql_result) {
@@ -1098,7 +1089,7 @@ void pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 		while (1) {
 			char *csv = NULL;
-			int ret = PQgetCopyData(H->server, &csv, 0);
+			int ret = pgsql_get_copy_data(H->server, &csv);
 			if (ret == -1) {
 				break; /* copy done */
 			} else if (ret > 0) {
@@ -1111,9 +1102,7 @@ void pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 			}
 		}
 
-		while ((pgsql_result = PQgetResult(H->server))) {
-			PQclear(pgsql_result);
-		}
+		pgsql_drain_results(H->server);
 	} else {
 		pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, pdo_pgsql_sqlstate(pgsql_result));
 		PQclear(pgsql_result);
@@ -1142,7 +1131,7 @@ void pgsqlLOBCreate_internal(INTERNAL_FUNCTION_PARAMETERS)
 	PDO_DBH_CLEAR_ERR();
 
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
-	lfd = lo_creat(H->server, INV_READ|INV_WRITE);
+	lfd = pgsql_lo_creat(H->server, INV_READ|INV_WRITE);
 
 	if (lfd != InvalidOid) {
 		zend_string *buf = strpprintf(0, ZEND_ULONG_FMT, (zend_long) lfd);
@@ -1195,7 +1184,7 @@ void pgsqlLOBOpen_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	lfd = lo_open(H->server, oid, mode);
+	lfd = pgsql_lo_open(H->server, oid, mode);
 
 	if (lfd >= 0) {
 		php_stream *stream = pdo_pgsql_create_lob_stream(Z_OBJ_P(ZEND_THIS), lfd, oid);
@@ -1242,7 +1231,7 @@ void pgsqlLOBUnlink_internal(INTERNAL_FUNCTION_PARAMETERS)
 
 	H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
-	if (1 == lo_unlink(H->server, oid)) {
+	if (1 == pgsql_lo_unlink(H->server, oid)) {
 		RETURN_TRUE;
 	}
 
@@ -1303,7 +1292,11 @@ void pgsqlGetNotify_internal(INTERNAL_FUNCTION_PARAMETERS)
 	pgsql_notify = PQnotifies(H->server);
 
 	if (ms_timeout && !pgsql_notify) {
-		php_pollfd_for_ms(PQsocket(H->server), PHP_POLLREADABLE, (int)ms_timeout);
+		pgsql_wait_for(PQsocket(H->server), PHP_POLL_READ, (int)ms_timeout);
+
+		if (pgsql_cancelled()) {
+			RETURN_FALSE;
+		}
 
 		if (!PQconsumeInput(H->server)) {
 			pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
@@ -1420,20 +1413,20 @@ static void pdo_pgsql_request_shutdown(pdo_dbh_t *dbh)
 #ifndef HAVE_PQCLOSEPREPARED
 			char *q;
 			spprintf(&q, 0, "DEALLOCATE %s", ZSTR_VAL(name));
-			res = PQexec(H->server, q);
+			res = pgsql_exec(H->server, q);
 			efree(q);
 #else
-			res = PQclosePrepared(H->server, ZSTR_VAL(name));
+			res = pgsql_close_prepared(H->server, ZSTR_VAL(name));
 #endif
 			PQclear(res);
 		} ZEND_HASH_FOREACH_END();
 		zend_hash_clean(H->prepared_stmts);
 
-		res = PQexec(H->server, "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; "
+		res = pgsql_exec(H->server, "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; "
 			"SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES");
 
 		if (PQresultStatus(res) != PGRES_COMMAND_OK && PQstatus(H->server) == CONNECTION_OK) {
-			PQreset(H->server);
+			pgsql_reset(H->server);
 		}
 		PQclear(res);
 	}
@@ -1522,6 +1515,7 @@ static int pdo_pgsql_handle_factory(pdo_dbh_t *dbh, zval *driver_options) /* {{{
 	zend_string *tmp_user, *tmp_pass;
 	smart_str conn_str = {0};
 	zend_long connect_timeout = 30;
+	const char *reason = NULL;
 
 	H = pecalloc(1, sizeof(pdo_pgsql_db_handle), dbh->is_persistent);
 	dbh->driver_data = H;
@@ -1564,7 +1558,7 @@ static int pdo_pgsql_handle_factory(pdo_dbh_t *dbh, zval *driver_options) /* {{{
 	}
 	smart_str_0(&conn_str);
 
-	H->server = PQconnectdb(ZSTR_VAL(conn_str.s));
+	H->server = pgsql_connect(ZSTR_VAL(conn_str.s), &reason);
 	H->lob_streams = (HashTable *) pemalloc(sizeof(HashTable), dbh->is_persistent);
 	zend_hash_init(H->lob_streams, 0, NULL, NULL, 1);
 	if (dbh->is_persistent) {
@@ -1581,8 +1575,22 @@ static int pdo_pgsql_handle_factory(pdo_dbh_t *dbh, zval *driver_options) /* {{{
 
 	smart_str_free(&conn_str);
 
+	if (pgsql_cancelled()) {
+		/* the wait was cancelled: the exception is the report, there is no connection */
+		goto cleanup;
+	}
+
 	if (PQstatus(H->server) != CONNECTION_OK) {
-		pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, PHP_PDO_PGSQL_CONNECTION_FAILURE_SQLSTATE);
+		if (reason) {
+			/* our own deadline ended the attempt, libpq has only the start of a message */
+			zend_string *message = pgsql_connect_error(H->server, reason);
+
+			_pdo_pgsql_error(dbh, NULL, PGRES_FATAL_ERROR, PHP_PDO_PGSQL_CONNECTION_FAILURE_SQLSTATE,
+				ZSTR_VAL(message), __FILE__, __LINE__);
+			zend_string_release(message);
+		} else {
+			pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, PHP_PDO_PGSQL_CONNECTION_FAILURE_SQLSTATE);
+		}
 		goto cleanup;
 	}
 
