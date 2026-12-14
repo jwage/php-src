@@ -28,6 +28,7 @@
 #include "SAPI.h"
 #include "zend_stack.h"
 #include "php_output.h"
+#include "php_main.h"
 
 PHPAPI ZEND_DECLARE_MODULE_GLOBALS(output)
 
@@ -151,6 +152,37 @@ PHPAPI void php_output_shutdown(void)
 	zend_hash_destroy(&php_output_handler_reverse_conflicts);
 }
 /* }}} */
+
+/* The output layer's own entry in the request state registry (core.output): the
+ * whole of OG() moves with a request that is set aside. */
+static zend_output_globals *php_output_state_globals(void)
+{
+#ifdef ZTS
+	return TSRMG_BULK_STATIC(output_globals_id, zend_output_globals*);
+#else
+	return &output_globals;
+#endif
+}
+
+static void php_output_state_suspend(void *state)
+{
+	*(zend_output_globals *) state = *php_output_state_globals();
+}
+
+static void php_output_state_resume(const void *state)
+{
+	*php_output_state_globals() = *(const zend_output_globals *) state;
+}
+
+const php_request_state_ops php_output_state_ops = {
+	.name = "core.output",
+	/* scope: the output buffer stack is what one flow builds up and could own separately */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "output buffers and handlers, implicit flush, the position output started at",
+	.size = sizeof(zend_output_globals),
+	.suspend = php_output_state_suspend,
+	.resume = php_output_state_resume,
+};
 
 /* {{{ SUCCESS|FAILURE php_output_activate(void)
  * Reset output globals and set up the output handler stack */
@@ -345,6 +377,23 @@ PHPAPI void php_output_discard_all(void)
 	while (OG(active)) {
 		php_output_stack_pop(PHP_OUTPUT_POP_DISCARD|PHP_OUTPUT_POP_FORCE);
 	}
+}
+/* }}} */
+
+/* {{{ void php_output_abandon_all(void)
+ * Drop all output handlers and buffers without running any handler. For after a fatal error left
+ * a handler half-run: a bailout inside a handler leaves OG(running) set, so that the next handler
+ * operation takes it for a handler that is calling into output buffering again. */
+PHPAPI void php_output_abandon_all(void)
+{
+	php_output_handler **handlers = zend_stack_base(&OG(handlers));
+	int count = OG(active) ? zend_stack_count(&OG(handlers)) : 0;
+
+	OG(running) = NULL;
+	for (int i = 0; i < count; i++) {
+		handlers[i]->flags |= PHP_OUTPUT_HANDLER_DISABLED;
+	}
+	php_output_discard_all();
 }
 /* }}} */
 

@@ -72,6 +72,18 @@ static void stream_wrapper_dtor(zend_resource *rsrc)
 }
 
 
+/* A request that registered a wrapper with stream_wrapper_register() and ends
+ * without unregistering it: the resource that owns it is released as
+ * stream_wrapper_unregister() does. Anything else is left alone. */
+void php_user_stream_wrapper_release(php_stream_wrapper *wrapper)
+{
+	if (wrapper->wops == &user_stream_wops) {
+		struct php_user_stream_wrapper *uwrap = (struct php_user_stream_wrapper *) wrapper;
+
+		zend_list_delete(uwrap->resource);
+	}
+}
+
 PHP_MINIT_FUNCTION(user_streams)
 {
 	le_protocols = zend_register_list_destructors_ex(stream_wrapper_dtor, NULL, "stream factory", 0);
