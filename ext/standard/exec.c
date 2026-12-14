@@ -21,6 +21,7 @@
 #include "basic_functions.h"
 #include "exec.h"
 #include "SAPI.h"
+#include "main/php_io.h"
 
 #ifdef HAVE_SYS_WAIT_H
 #include <sys/wait.h>
@@ -46,9 +47,15 @@
 
 #ifdef PHP_WIN32
 # include "win32/nice.h"
+#else
+# include <pthread.h>
 #endif
 
 static size_t cmd_max_len;
+#ifdef PHP_EXEC_SPAWN
+static int le_exec_child;
+static void php_exec_child_dtor(zend_resource *rsrc);
+#endif
 
 /* {{{ PHP_MINIT_FUNCTION(exec) */
 PHP_MINIT_FUNCTION(exec)
@@ -73,9 +80,219 @@ PHP_MINIT_FUNCTION(exec)
 	cmd_max_len = 4096;
 #endif
 
+#ifdef PHP_EXEC_SPAWN
+	le_exec_child = zend_register_list_destructors_ex(php_exec_child_dtor, NULL, "exec child", module_number);
+#endif
+
 	return SUCCESS;
 }
 /* }}} */
+
+
+#ifndef PHP_WIN32
+/* Children that no request waits for any more. Process wide, because the process lives on
+ * (a worker) when the request that started the command is gone, and a thread other than the
+ * one that handed the child over may be the one that sees it exit. */
+static pthread_mutex_t php_orphan_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pid_t *php_orphans = NULL;
+static size_t php_orphan_count = 0, php_orphan_capacity = 0;
+static pthread_once_t php_orphan_atfork_once = PTHREAD_ONCE_INIT;
+
+/* The caller holds php_orphan_mutex. */
+static void php_orphans_reap_locked(void)
+{
+	size_t kept = 0;
+
+	for (size_t i = 0; i < php_orphan_count; i++) {
+		pid_t ret;
+
+		do {
+			ret = waitpid(php_orphans[i], NULL, WNOHANG);
+		} while (ret < 0 && errno == EINTR);
+		/* 0: still running; anything else: reaped, or not a child of ours (ECHILD) */
+		if (ret == 0) {
+			php_orphans[kept++] = php_orphans[i];
+		}
+	}
+	php_orphan_count = kept;
+}
+
+/* A fork() while another thread holds the lock would leave it locked in the child for good,
+ * so the parent holds it around the fork. The children of the parent are not the child's to
+ * wait for. */
+static void php_orphan_before_fork(void)
+{
+	pthread_mutex_lock(&php_orphan_mutex);
+}
+
+static void php_orphan_after_fork_parent(void)
+{
+	pthread_mutex_unlock(&php_orphan_mutex);
+}
+
+static void php_orphan_after_fork_child(void)
+{
+	php_orphan_count = 0;
+	pthread_mutex_unlock(&php_orphan_mutex);
+}
+
+static void php_orphan_register_atfork(void)
+{
+	pthread_atfork(php_orphan_before_fork, php_orphan_after_fork_parent, php_orphan_after_fork_child);
+}
+
+PHPAPI void php_waitpid_orphan(pid_t pid)
+{
+	pthread_once(&php_orphan_atfork_once, php_orphan_register_atfork);
+	pthread_mutex_lock(&php_orphan_mutex);
+	if (php_orphan_count == php_orphan_capacity) {
+		size_t capacity = php_orphan_capacity ? php_orphan_capacity * 2 : 8;
+		pid_t *orphans = realloc(php_orphans, capacity * sizeof(*orphans));
+
+		if (!orphans) {
+			/* nothing to keep it in: this is the last resort, and it is not blocked for
+			 * longer than the child lives */
+			pthread_mutex_unlock(&php_orphan_mutex);
+			while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+			return;
+		}
+		php_orphans = orphans;
+		php_orphan_capacity = capacity;
+	}
+	php_orphans[php_orphan_count++] = pid;
+	php_orphans_reap_locked();
+	pthread_mutex_unlock(&php_orphan_mutex);
+}
+
+PHPAPI void php_waitpid_reap_orphans(void)
+{
+	/* a thread that is busy with the list reaps for everyone */
+	if (pthread_mutex_trylock(&php_orphan_mutex) == 0) {
+		if (php_orphan_count > 0) {
+			php_orphans_reap_locked();
+		}
+		pthread_mutex_unlock(&php_orphan_mutex);
+	}
+}
+#endif
+
+#ifdef PHP_EXEC_SPAWN
+/* The process id of a command started with php_spawn_shell_pipe(), as a resource of the
+ * request. The pipe to the command is a stream (a resource too), and the resource list is
+ * destroyed in reverse order of creation, so the child is let go of last. */
+typedef struct {
+	pid_t pid; /* 0 once it has been waited for */
+} php_exec_child;
+
+static void php_exec_child_dtor(zend_resource *rsrc)
+{
+	php_exec_child *child = rsrc->ptr;
+
+	if (child->pid > 0) {
+		php_waitpid_orphan(child->pid);
+	}
+	efree(child);
+}
+
+zend_resource *php_exec_child_register(pid_t pid)
+{
+	php_exec_child *child = emalloc(sizeof(*child));
+
+	child->pid = pid;
+	return zend_register_resource(child, le_exec_child);
+}
+
+/* Lets go of the child without waiting: it is handed to the reaper */
+void php_exec_child_release(zend_resource *res)
+{
+	zend_list_delete(res);
+}
+
+int php_exec_child_wait(zend_resource *res, int *status)
+{
+	php_exec_child *child = res->ptr;
+	php_deadline dl;
+	pid_t ret;
+
+	php_waitpid_reap_orphans();
+	php_deadline_init_infinite(&dl);
+	do {
+		ret = php_io_waitpid(NULL, child->pid, status, 0, &dl);
+	} while (ret < 0 && errno == EINTR && !EG(exception));
+	if (ret > 0 || (ret < 0 && errno == ECHILD)) {
+		/* reaped (or gone): there is nothing left for the destructor to hand over */
+		child->pid = 0;
+	}
+	/* a cancelled wait leaves the child to the destructor, which hands it over */
+	zend_list_delete(res);
+	return ret < 0 ? -1 : 0;
+}
+#endif
+
+/* A command's output as a stream. With an IO provider the command is started so that its
+ * process id is known and waiting for it is a WaitPid operation (*child, to wait for with
+ * php_exec_close()); otherwise, or where that is not possible, with popen() as ever.
+ * NULL when it could not be started. */
+static php_stream *php_exec_open(const char *cmd, const char *mode, zend_resource **child)
+{
+	FILE *fp;
+
+	*child = NULL;
+#ifdef PHP_EXEC_SPAWN
+	if (php_io_hooks_active()) {
+		pid_t pid;
+		int fd;
+
+		if (php_spawn_shell_pipe(cmd, false, &pid, &fd) != 0) {
+			return NULL;
+		}
+		*child = php_exec_child_register(pid);
+		php_stream *stream = php_stream_fopen_from_fd(fd, "rb", NULL);
+		if (!stream) {
+			int status;
+
+			close(fd);
+			php_exec_child_wait(*child, &status);
+			*child = NULL;
+		}
+		return stream;
+	}
+#endif
+	fp = VCWD_POPEN(cmd, mode);
+	if (!fp) {
+		return NULL;
+	}
+	return php_stream_fopen_from_pipe(fp, "rb");
+}
+
+/* Closes the stream and returns the exit code of the command: what pclose() gives, or for a
+ * command started by php_exec_open() with a child what it is waited for with. A pending
+ * exception (the cancellation of an operation on the way) is not waited through: the child
+ * is let go of and the call fails. */
+static int php_exec_close(php_stream *stream, zend_resource *child)
+{
+	int ret = php_stream_close(stream);
+
+#ifndef PHP_EXEC_SPAWN
+	(void) child;
+#endif
+
+#ifdef PHP_EXEC_SPAWN
+	if (child) {
+		int status;
+
+		if (EG(exception)) {
+			php_exec_child_release(child);
+			return -1;
+		}
+		if (php_exec_child_wait(child, &status) < 0) {
+			return -1;
+		}
+		ret = WIFEXITED(status) ? WEXITSTATUS(status) : status;
+	}
+#endif
+	return ret;
+}
 
 static size_t strip_trailing_whitespace(char *buf, size_t bufl) {
 	size_t l = bufl;
@@ -109,7 +326,7 @@ static size_t handle_line(int type, zval *array, char *buf, size_t bufl) {
  */
 PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value)
 {
-	FILE *fp;
+	zend_resource *child;
 	char *buf;
 	int pclose_return;
 	char *b, *d=NULL;
@@ -120,16 +337,14 @@ PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value)
 #endif
 
 #ifdef PHP_WIN32
-	fp = VCWD_POPEN(cmd, "rb");
+	stream = php_exec_open(cmd, "rb", &child);
 #else
-	fp = VCWD_POPEN(cmd, "r");
+	stream = php_exec_open(cmd, "r", &child);
 #endif
-	if (!fp) {
+	if (!stream) {
 		php_error_docref(NULL, E_WARNING, "Unable to fork [%s]", cmd);
 		goto err;
 	}
-
-	stream = php_stream_fopen_from_pipe(fp, "rb");
 
 	buf = (char *) emalloc(EXEC_INPUT_BUF);
 	buflen = EXEC_INPUT_BUF;
@@ -176,7 +391,7 @@ PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value)
 		}
 	}
 
-	pclose_return = php_stream_close(stream);
+	pclose_return = php_exec_close(stream, child);
 	efree(buf);
 
 done:
@@ -496,11 +711,11 @@ PHP_FUNCTION(escapeshellarg)
 /* {{{ Execute command via shell and return complete output as string */
 PHP_FUNCTION(shell_exec)
 {
-	FILE *in;
 	char *command;
 	size_t command_len;
 	zend_string *ret;
 	php_stream *stream;
+	zend_resource *child;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_PATH(command, command_len)
@@ -512,17 +727,17 @@ PHP_FUNCTION(shell_exec)
 	}
 
 #ifdef PHP_WIN32
-	if ((in=VCWD_POPEN(command, "rt"))==NULL) {
+	stream = php_exec_open(command, "rt", &child);
 #else
-	if ((in=VCWD_POPEN(command, "r"))==NULL) {
+	stream = php_exec_open(command, "r", &child);
 #endif
+	if (!stream) {
 		php_error_docref(NULL, E_WARNING, "Unable to execute '%s'", command);
 		RETURN_FALSE;
 	}
 
-	stream = php_stream_fopen_from_pipe(in, "rb");
 	ret = php_stream_copy_to_mem(stream, PHP_STREAM_COPY_ALL, 0);
-	php_stream_close(stream);
+	php_exec_close(stream, child);
 
 	if (ret && ZSTR_LEN(ret) > 0) {
 		RETVAL_STR(ret);
