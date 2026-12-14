@@ -503,6 +503,34 @@ function zend_test_override_libxml_global_state(): void {}
     function zend_test_request_context_probe_ends(): array {}
 
     /**
+     * Plays a SAPI for the scheduler (main/php_scheduler.c): serves $requests requests, three
+     * at a time, each running $handler. $handler tells which one it is with
+     * zend_test_scheduler_request() and waits with zend_test_scheduler_wait(), where the others
+     * run. $terminate_seconds is request_terminate_timeout (0: none); $finish_bailout makes the
+     * first finish() callback bail out. Returns what the scheduler asked of the SAPI ("events":
+     * "finish N", "expired N", ...), how often it was told the script is unsafe to reuse, the
+     * time it took, whether the loop was left by a bailout and, then, how long a wait on a full
+     * pipe took in the main context ("main_wait_ms", 300 ms when it really waited).
+     * $options, bits: 1 raises a warning while each request is read (as a body over
+     * post_max_size does); 2 makes finish() wait for a full pipe to be writable, and the result
+     * has what the wait returned ("finish_wait_result"), whether errno was ETIMEDOUT
+     * ("finish_wait_timed_out") and how long it took ("finish_wait_ms", the wait asks for 5000).
+     * @return array{events: list<string>, unsafe: int, elapsed_ms: int, bailed_out: bool, main_wait_ms?: int, finish_wait_result?: int, finish_wait_timed_out?: bool, finish_wait_ms?: int}
+     */
+    function zend_test_scheduler_probe(callable $handler, int $requests, int $terminate_seconds = 0, bool $finish_bailout = false, int $options = 0): array {}
+
+    /**
+     * Waits $ms through the IO provider (a Poll operation), for something that never happens:
+     * another request runs meanwhile. $swallow: the wait fails when the request is torn down, and
+     * goes on with a second wait, as code that ignores the failure does; 2: it also drops the
+     * exception the failed wait left.
+     */
+    function zend_test_scheduler_wait(int $ms, int $swallow = 0): void {}
+
+    /** The number (from 0, in the order they started) of the request that runs now, -1 outside one. */
+    function zend_test_scheduler_request(): int {}
+
+    /**
      * Runs the idle hooks of php_request_context_set_idle() by hand, with none set and with
      * counting ones, and through suspend and resume. Returns [enter, leave] counts for each.
      * @return array{unset: array{0: int, 1: int}, manual: array{0: int, 1: int}, suspend_resume: array{0: int, 1: int}}

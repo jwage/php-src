@@ -25,6 +25,9 @@
 #include "php_test.h"
 #include "php_main.h"
 #include "php_output.h"
+#include "php_io_hooks.h"
+#include "php_io_hooks_ext.h"
+#include "php_scheduler.h"
 #include "observer.h"
 #include "fiber.h"
 #include "iterators.h"
@@ -48,6 +51,10 @@
 #include "test_decl.h"
 
 #include <signal.h>
+#ifndef PHP_WIN32
+# include <poll.h>
+# include <unistd.h>
+#endif
 
 #if defined(HAVE_LIBXML) && !defined(PHP_WIN32)
 # include <libxml/globals.h>
@@ -3021,6 +3028,400 @@ static PHP_FUNCTION(zend_test_request_context_probe_ends)
 		add_next_index_bool(return_value, zend_test_probe_end_results[i]);
 	}
 }
+
+#ifndef PHP_WIN32
+/* A SAPI for the scheduler of main/php_scheduler.c, as far as a test needs one: the
+ * requests are numbered, the "client" is a token in a pipe, and nothing is read from
+ * or written to anyone. What the scheduler asked of the SAPI is logged. */
+#define ZEND_TEST_SCHED_SLOTS 3
+
+typedef struct {
+	int request;
+} zend_test_sched_slot;
+
+ZEND_TLS struct {
+	zend_test_sched_slot slots[ZEND_TEST_SCHED_SLOTS];
+	/* a token for each request that has not started; a wait that nothing ends */
+	int tokens[2];
+	int idle[2];
+	int total;
+	int started;
+	int unsafe;
+	/* the request that runs now, -1 outside a request */
+	int running;
+	int terminate_seconds;
+	bool finish_bailout;
+	/* ZEND_TEST_SCHED_* */
+	zend_long options;
+	/* a pipe that is full, for the wait of a finishing request */
+	int full[2];
+	zend_long finish_wait_result;
+	int finish_wait_errno;
+	uint64_t finish_wait_ms;
+	zval events;
+} zend_test_sched;
+
+/* options of zend_test_scheduler_probe() */
+#define ZEND_TEST_SCHED_WARN_ON_READ 1
+#define ZEND_TEST_SCHED_FINISH_WAIT 2
+
+static void zend_test_sched_log(const char *what, int request)
+{
+	zend_string *line = zend_strpprintf(0, "%s %d", what, request);
+
+	add_next_index_str(&zend_test_sched.events, line);
+}
+
+static void *zend_test_sched_slot_init(int index)
+{
+	return &zend_test_sched.slots[index];
+}
+
+static bool zend_test_sched_is_draining(void)
+{
+	return zend_test_sched.started == zend_test_sched.total;
+}
+
+static void zend_test_sched_drained(void)
+{
+	zend_test_sched_log("drained", -1);
+}
+
+static unsigned int zend_test_sched_poll_new(struct pollfd *fds, bool draining)
+{
+	if (draining) {
+		return 0;
+	}
+	fds[0].fd = zend_test_sched.tokens[0];
+	fds[0].events = POLLIN;
+	fds[0].revents = 0;
+	return 1;
+}
+
+static void zend_test_sched_poll_failed(void)
+{
+	zend_test_sched_log("poll_failed", -1);
+}
+
+static php_scheduler_slot *zend_test_sched_accept(const struct pollfd *ready)
+{
+	char token;
+
+	for (int i = 0; i < php_scheduler_slot_count(); i++) {
+		php_scheduler_slot *slot = php_scheduler_slot_at(i);
+
+		if (!php_scheduler_slot_active(slot)) {
+			if (read(ready->fd, &token, 1) != 1) {
+				return NULL;
+			}
+			((zend_test_sched_slot *) php_scheduler_slot_data(slot))->request = zend_test_sched.started++;
+			return slot;
+		}
+	}
+	return NULL;
+}
+
+static int zend_test_sched_terminate_timeout(void)
+{
+	return zend_test_sched.terminate_seconds;
+}
+
+static void zend_test_sched_bind(void *data)
+{
+	zend_test_sched.running = ((zend_test_sched_slot *) data)->request;
+	php_worker_request_begin();
+}
+
+static void zend_test_sched_bind_failed(void *data)
+{
+	zend_test_sched_log("bind_failed", ((zend_test_sched_slot *) data)->request);
+}
+
+static bool zend_test_sched_read_request(void *data)
+{
+	if (zend_test_sched.options & ZEND_TEST_SCHED_WARN_ON_READ) {
+		/* what reading a request does with a body over post_max_size: the frame the fiber
+		 * starts in is the active function, and the warning asks for its name */
+		php_error_docref(NULL, E_WARNING, "raised while the request is read");
+	}
+	return true;
+}
+
+static void zend_test_sched_suspend(void *data)
+{
+	zend_test_sched.running = -1;
+}
+
+static void zend_test_sched_resume(void *data)
+{
+	zend_test_sched.running = ((zend_test_sched_slot *) data)->request;
+}
+
+static void zend_test_sched_finish(void *data, bool others_in_flight)
+{
+	int request = ((zend_test_sched_slot *) data)->request;
+
+	if ((zend_test_sched.options & ZEND_TEST_SCHED_FINISH_WAIT) && zend_test_sched.full[1] >= 0) {
+		/* the rest of a response that the client does not take, written while finishing:
+		 * nothing can wait here */
+		uint64_t before = php_scheduler_now_ms();
+
+		php_deadline dl = php_io_deadline_from_ms(5000);
+
+		errno = 0;
+		zend_test_sched.finish_wait_result = php_io_poll(NULL, zend_test_sched.full[1], PHP_POLL_WRITE, &dl);
+		zend_test_sched.finish_wait_errno = errno;
+		zend_test_sched.finish_wait_ms = php_scheduler_now_ms() - before;
+	}
+
+	/* as a SAPI does: a request that failed to end is told by the answers */
+	bool ended = php_worker_request_end(others_in_flight) == SUCCESS;
+
+	ended = php_worker_request_cleanup() == SUCCESS && ended;
+	zend_test_sched.running = -1;
+	zend_test_sched_log(ended ? "finish" : "finish_failed", request);
+	if (zend_test_sched.finish_bailout) {
+		zend_test_sched.finish_bailout = false;
+		zend_bailout();
+	}
+}
+
+static void zend_test_sched_expired(void *data, int seconds)
+{
+	zend_test_sched_log("expired", ((zend_test_sched_slot *) data)->request);
+}
+
+static void zend_test_sched_script_unsafe(void)
+{
+	zend_test_sched.unsafe++;
+}
+
+static const php_scheduler_ops zend_test_sched_ops = {
+	.slot_init = zend_test_sched_slot_init,
+	.is_draining = zend_test_sched_is_draining,
+	.drained = zend_test_sched_drained,
+	.poll_new = zend_test_sched_poll_new,
+	.poll_failed = zend_test_sched_poll_failed,
+	.terminate_timeout = zend_test_sched_terminate_timeout,
+	.accept = zend_test_sched_accept,
+	.bind = zend_test_sched_bind,
+	.bind_failed = zend_test_sched_bind_failed,
+	.read_request = zend_test_sched_read_request,
+	.suspend = zend_test_sched_suspend,
+	.resume = zend_test_sched_resume,
+	.finish = zend_test_sched_finish,
+	.expired = zend_test_sched_expired,
+	.script_unsafe = zend_test_sched_script_unsafe,
+};
+
+static void zend_test_sched_close_pipe(int *fds)
+{
+	for (int i = 0; i < 2; i++) {
+		if (fds[i] >= 0) {
+			close(fds[i]);
+			fds[i] = -1;
+		}
+	}
+}
+
+static bool zend_test_sched_open_pipe(int *fds)
+{
+	if (pipe(fds) != 0) {
+		fds[0] = fds[1] = -1;
+		return false;
+	}
+	for (int i = 0; i < 2; i++) {
+		php_set_sock_blocking(fds[i], false);
+	}
+	return true;
+}
+
+/* waits through the IO wait hook, so that the scheduler can run another request */
+static PHP_FUNCTION(zend_test_scheduler_wait)
+{
+	zend_long ms;
+	zend_long swallow = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_LONG(ms)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(swallow)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (zend_test_sched.idle[0] < 0) {
+		zend_throw_error(NULL, "No scheduler probe is running");
+		RETURN_THROWS();
+	}
+	php_deadline dl = php_io_deadline_from_ms(ms);
+
+	if (swallow) {
+		/* code that does not honour a cancelled wait and goes on: the request being
+		 * torn down is not out of it yet, and its next wait fails at once as well */
+		int result = php_io_poll(NULL, zend_test_sched.idle[0], PHP_POLL_READ, &dl);
+
+		if (php_io_failed_by_exception(result) && swallow == 2) {
+			/* it even drops the exception */
+			zend_clear_exception();
+		}
+		dl = php_io_deadline_from_ms(ms);
+	}
+	php_io_poll(NULL, zend_test_sched.idle[0], PHP_POLL_READ, &dl);
+}
+
+static PHP_FUNCTION(zend_test_scheduler_request)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	RETURN_LONG(zend_test_sched.running);
+}
+
+static PHP_FUNCTION(zend_test_scheduler_probe)
+{
+	zend_fcall_info fci;
+	zend_fcall_info_cache fcc;
+	zend_long requests;
+	zend_long terminate_seconds = 0;
+	bool finish_bailout = false;
+	zend_long options = 0;
+	bool bailed_out = false;
+	uint64_t start;
+
+	ZEND_PARSE_PARAMETERS_START(2, 5)
+		Z_PARAM_FUNC(fci, fcc)
+		Z_PARAM_LONG(requests)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(terminate_seconds)
+		Z_PARAM_BOOL(finish_bailout)
+		Z_PARAM_LONG(options)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (requests < 1 || requests > 100) {
+		zend_argument_value_error(2, "must be between 1 and 100");
+		RETURN_THROWS();
+	}
+
+	memset(&zend_test_sched.slots, 0, sizeof(zend_test_sched.slots));
+	zend_test_sched.total = (int) requests;
+	zend_test_sched.started = 0;
+	zend_test_sched.unsafe = 0;
+	zend_test_sched.running = -1;
+	zend_test_sched.terminate_seconds = (int) terminate_seconds;
+	zend_test_sched.finish_bailout = finish_bailout;
+	zend_test_sched.options = options;
+	zend_test_sched.full[0] = zend_test_sched.full[1] = -1;
+	zend_test_sched.finish_wait_result = 0;
+	zend_test_sched.finish_wait_errno = 0;
+	zend_test_sched.finish_wait_ms = 0;
+	if (!zend_test_sched_open_pipe(zend_test_sched.tokens) || !zend_test_sched_open_pipe(zend_test_sched.idle)) {
+		zend_test_sched_close_pipe(zend_test_sched.tokens);
+		zend_throw_error(NULL, "Cannot create the pipes of the probe");
+		RETURN_THROWS();
+	}
+	for (zend_long i = 0; i < requests; i++) {
+		if (write(zend_test_sched.tokens[1], "x", 1) != 1) {
+			break;
+		}
+	}
+	array_init(&zend_test_sched.events);
+	if ((options & ZEND_TEST_SCHED_FINISH_WAIT) && zend_test_sched_open_pipe(zend_test_sched.full)) {
+		char filler[4096] = {0};
+
+		while (write(zend_test_sched.full[1], filler, sizeof(filler)) > 0) {}
+	}
+
+	php_scheduler_init(&zend_test_sched_ops, ZEND_TEST_SCHED_SLOTS);
+	/* a request that starts has its own output layer, as in a SAPI (see zend_test_probe_idle_enter()) */
+	php_request_context_set_idle(zend_test_probe_idle_enter, zend_test_probe_idle_leave);
+	php_worker_boot_done();
+	start = php_scheduler_now_ms();
+
+	zend_try {
+		while (php_scheduler_handle_request(&fcc)) {}
+	} zend_catch {
+		bailed_out = true;
+	} zend_end_try();
+	php_request_context_set_idle(NULL, NULL);
+
+	array_init(return_value);
+	add_assoc_zval(return_value, "events", &zend_test_sched.events);
+	add_assoc_long(return_value, "unsafe", zend_test_sched.unsafe);
+	add_assoc_long(return_value, "elapsed_ms", (zend_long) (php_scheduler_now_ms() - start));
+	add_assoc_bool(return_value, "bailed_out", bailed_out);
+	if (options & ZEND_TEST_SCHED_FINISH_WAIT) {
+		add_assoc_long(return_value, "finish_wait_result", zend_test_sched.finish_wait_result);
+		add_assoc_bool(return_value, "finish_wait_timed_out", zend_test_sched.finish_wait_errno == ETIMEDOUT);
+		add_assoc_long(return_value, "finish_wait_ms", (zend_long) zend_test_sched.finish_wait_ms);
+	}
+	zend_test_sched_close_pipe(zend_test_sched.full);
+
+	if (bailed_out) {
+		/* back in the main context, where the script goes on after a bailout out of a
+		 * callback: what a write that cannot go on right now does here is the script's
+		 * own business, no request is finishing. A full pipe never becomes writable. */
+		int full[2];
+		char filler[4096] = {0};
+
+		if (zend_test_sched_open_pipe(full)) {
+			uint64_t before;
+
+			while (write(full[1], filler, sizeof(filler)) > 0) {}
+			before = php_scheduler_now_ms();
+			php_deadline dl = php_io_deadline_from_ms(300);
+
+			php_io_poll(NULL, full[1], PHP_POLL_WRITE, &dl);
+			add_assoc_long(return_value, "main_wait_ms", (zend_long) (php_scheduler_now_ms() - before));
+			zend_test_sched_close_pipe(full);
+		}
+	}
+
+	php_scheduler_abort();
+	zend_test_sched_close_pipe(zend_test_sched.tokens);
+	zend_test_sched_close_pipe(zend_test_sched.idle);
+}
+
+#else /* PHP_WIN32 */
+
+/* The scheduler is POSIX only, like the IO wait hook it is built on. */
+static PHP_FUNCTION(zend_test_scheduler_wait)
+{
+	zend_long ms;
+	zend_long swallow = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_LONG(ms)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(swallow)
+	ZEND_PARSE_PARAMETERS_END();
+
+	zend_throw_error(NULL, "The scheduler is not available on Windows");
+}
+
+static PHP_FUNCTION(zend_test_scheduler_request)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	zend_throw_error(NULL, "The scheduler is not available on Windows");
+}
+
+static PHP_FUNCTION(zend_test_scheduler_probe)
+{
+	zend_fcall_info fci;
+	zend_fcall_info_cache fcc;
+	zend_long requests;
+	zend_long terminate_seconds = 0;
+	bool finish_bailout = false;
+
+	ZEND_PARSE_PARAMETERS_START(2, 4)
+		Z_PARAM_FUNC(fci, fcc)
+		Z_PARAM_LONG(requests)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(terminate_seconds)
+		Z_PARAM_BOOL(finish_bailout)
+	ZEND_PARSE_PARAMETERS_END();
+
+	zend_throw_error(NULL, "The scheduler is not available on Windows");
+}
+#endif /* PHP_WIN32 */
 
 static int zend_test_idle_enter_count;
 static int zend_test_idle_leave_count;
