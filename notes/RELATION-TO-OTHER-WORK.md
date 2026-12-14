@@ -135,7 +135,7 @@ designed.
 - **PR 22538** ("Execute signal handlers before restarting syscalls", open draft when read)
   [source, read 2026-12-12]. Its description is the only public statement about IO hooks
   that was found; this work did not read its code.
-- **PR 23997** ("IO hooks PoC", draft, Poll API additions, IO hooks and a Ring): read and compared in [`PR23997-COMPARISON.md`](PR23997-COMPARISON.md). In short: typed operations behind a per-request provider, covering sockets, curl, sleep, `proc_open`, DNS and more; it does not hook pgsql, pdo_pgsql, ftp, session files or `mail()`, has no helper-thread offload and no can-yield query. The readiness sites could move onto it with our scheduler as a provider; not advisable while it is an unsplit draft.
+- **PR 23997** ("IO hooks PoC", draft, Poll API additions, IO hooks and a Ring): read and compared in [`PR23997-COMPARISON.md`](PR23997-COMPARISON.md). In short: typed operations behind a per-request provider, covering sockets, curl, sleep, `proc_open`, DNS and more; it does not hook pgsql, pdo_pgsql, ftp, session files or `mail()`, has no helper-thread offload and no can-yield query. Update 2026-12-14: our IO layer was rebuilt on its API (core lifted at the pinned commit, our call sites written on it, our additions in a separate layer, the scheduler registered as a provider); see `UPSTREAM-SYNC.md` and `BRANCHES.md`. The pull request was a draft when last read (2026-12-13); it has not been re-read since.
 - Whether other IO hook work exists beyond what is public is not known to this work [unknown]. It feeds the contacts in `rfc/00-submission-plan.md` and the "Relationship" sections of the drafts.
 
 ## True Async

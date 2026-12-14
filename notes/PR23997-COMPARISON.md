@@ -1,6 +1,8 @@
 # PR 23997 compared with our IO wait hook
 
-Written 2026-12-13 from a read-only reading of php/php-src PR 23997 (head `4c3a94e12d`) and of `topic/io-hook` (`32f54f99d4`) with its four call-site branches. Nothing was built or run. Claims are tagged [read] (read in source) or [unverified]. The PR is a draft that says it is not meant for review and will be split, so this comparison will age quickly. Our call sites would have to be re-checked against the split series.
+> **Status 2026-12-14.** This document was written for the earlier IO hook design (`php_io_wait()` with a `poll()`-shaped handler, claimed by name, abort through `zend_bailout()`). The IO layer has since been rebuilt on the API of php/php-src pull request 23997 (typed operations, `php_io_run()`, a provider). Function names, signatures, the ownership rule and the cancellation rule below are out of date and have not been rewritten; see `README.md` ("Old names and new") and `BRANCHES.md`. Parts about request state, the scheduler's behaviour and FPM worker mode are unchanged. The earlier design is kept on the `archive/own-hook-*` branches.
+
+In this document `topic/io-hook`, `topic/io-streams`, `topic/io-standard`, `topic/io-extensions` and `topic/io-pgsql` mean the earlier branches, now kept as `archive/own-hook-*` (same commits). Written 2026-12-13 from a read-only reading of php/php-src PR 23997 (head `4c3a94e12d`) and of `topic/io-hook` (`32f54f99d4`) with its four call-site branches. Nothing was built or run. Claims are tagged [read] (read in source) or [unverified]. The PR is a draft that says it is not meant for review and will be split, so this comparison will age quickly. Our call sites would have to be re-checked against the split series.
 
 
 Read-only study. Nothing was built or run, nothing was posted or contacted.

@@ -1,5 +1,7 @@
 # Compatibility with the userland async ecosystem
 
+> **Status 2026-12-14.** The measurements here were made on the earlier layout of this work (own IO hook, branch `fpm-async` before the rebuild on the API of pull request 23997). They have not been re-measured on the rebuilt stack. See `BRANCHES.md`.
+
 What happens when the userland async libraries (Revolt, Amp, ReactPHP) and the
 worker scheduler (`worker.concurrency` above 1, with the IO wait hook) run in the
 same process. This page is a record of experiments, not a recommendation. It does

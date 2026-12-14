@@ -1,5 +1,7 @@
 # Benchmarks
 
+> **Status 2026-12-14.** The measurements here were made on the earlier layout of this work (own IO hook, branch `fpm-async` before the rebuild on the API of pull request 23997). They have not been re-measured on the rebuilt stack. See `BRANCHES.md`.
+
 One Symfony 7 page (Twig, 20 list items) that first waits 20 ms on Postgres
 (`pg_sleep`), the shape of a request that spends most of its time on IO.
 14 cores in one container, Postgres in a second container, `wrk -t4 -c128`,

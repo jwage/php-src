@@ -1,11 +1,23 @@
 # Submission plan
 
-DRAFT, updated 2026-12-13. Nothing here has been posted or sent. All contact text is a draft
+DRAFT, updated 2026-12-14. Nothing here has been posted or sent. All contact text is a draft
 for the author to edit and send. Roles are used instead of names.
 
 Tags: **verified** = read at a public source or recorded in a run, date given; **code**;
 **test**; **pending**. Inline: [verified: where], [code], [test: name], PENDING. See
 `REVIEW-GUIDE.md` for what they mean.
+
+## What changed on 2026-12-14
+
+The IO part (piece 1) was rebuilt on the API of php/php-src pull request 23997 instead of an
+IO hook of our own: the core is lifted at a pinned commit, our call sites are written on it,
+our additions are a separate layer (`BRANCHES.md`, `UPSTREAM-SYNC.md`). The review pull
+requests on the fork are numbered as in `BRANCHES.md` (1 core, 14 additions, 3, 5, 15 to 21
+call sites, 2 request state, 7 scheduler, 8 FPM worker, 9 threads, 10 parallel, 12 combined,
+13 these notes). The text of `rfc/01-io-wait-hook.md` and the contact drafts below describe
+the earlier hook and have not been rewritten; where a sentence here conflicts with
+`BRANCHES.md`, `BRANCHES.md` is current. Which form piece 1 takes (a pull request on top of
+23997's work, or after it) is not decided and depends on what the PR author wants.
 
 ## Process facts that set the calendar
 
@@ -67,8 +79,8 @@ Suggested order in time (all dates are targets, not promises):
 
 | # | Piece | Branch | Depends on | Form | Draft |
 |---|---|---|---|---|---|
-| 1 | IO wait hook and helper pool, call sites | io-hook, io-streams, io-standard, io-extensions, io-pgsql | none | PR plus internals post; RFC text ready (`01` Part D) because about 30 extension files will draw a request for one | `01-io-wait-hook.md` |
-| 2 | Request state registry, worker lifecycle | request-state | none (independent of 1) | RFC (C API only, so a PR is allowed by the unverified 2025 policy, but 27 extensions change and it needs a sponsor) | `02-request-state-registry.md` |
+| 1 | IO operations on the API of 23997: lifted core, additions (can-yield, helper pool), call sites | io-hook, io-additions, io-streams, io-files, io-sockets, io-dns, io-process, io-time-select, io-ftp, io-curl, io-pgsql (PRs 1, 14, 3, 15 to 21, 5) | none; builds on 23997's API | undecided: depends on the state and wishes of the PR author. A PR plus internals post is the likely form; RFC text for the earlier design exists (`01` Part D, out of date) | `01-io-wait-hook.md` (earlier design) |
+| 2 | Request state registry, worker lifecycle | request-state | none in code, but its branch is based on `topic/io-all` (a CI base) | RFC (C API only, so a PR is allowed by the unverified 2025 policy, but 27 extensions change and it needs a sponsor) | `02-request-state-registry.md` |
 | 3 | SAPI-neutral scheduler | worker-scheduler | 1, 2 | not alone; a section of 4 | `03-worker-scheduler.md` |
 | 4 | FPM worker mode and async worker mode | fpm-worker | 1, 2, 3 | RFC (new PHP function in FPM, new pool directives: user-facing) | `04-fpm-worker-mode.md` |
 | 5 | `worker.threads` | fpm-threads | 4 | RFC with its own primary vote (or a secondary vote in 4) | `05-fpm-threads.md` |
@@ -92,21 +104,22 @@ reviewers see where it goes.
 1. Real name, email and wiki account for the RFC author line; whether RFC karma exists for
    that account (the user can already vote).
 2. Piece 1: PR first or RFC first (see the table above).
-3. `struct pollfd` or `php_poll_*` as the signature of the hook (`01`, open question 1).
-   Ask the Polling API author before posting.
+3. (Closed 2026-12-14.) The signature question of the earlier hook no longer applies: the API is
+   23997's. What remains is how our additions are offered; see `REVIEW-DEFERRED.md`.
 4. Scheduler (3): decided 2026-12-13 to keep it a separate, small piece. The question "who
    uses it?" is answered in its description (the FPM piece, 4) or by a `zend_test` consumer.
    Whether it shares RFC text with 4 is decided later, only if reviewers ask for a consumer.
 5. Foreign-thread fix (6): decided 2026-12-13 to keep it separate (a fix plus a test, a
    plain-PR candidate). Smaller pieces review and merge more easily.
-6. History: the topic branches are merge-heavy (syncs, review bases). A PR to php-src wants
+6. History: the topic branches are merge-heavy (syncs, review bases; `topic/request-state`
+   carries about 80 commits, not squashed). A PR to php-src wants
    a clean series. Decide whether to rebuild linear branches on a new base and, only on the
    fork, force-push; no rewrite of any pushed branch without a separate decision. New
    branches are needed for php/php-src in any case.
 7. Contact with the Polling API author, the Fibers authors and the Scheduler ABI RFC
    author: drafts below; the author sends them.
-8. Whether to name the in-progress upstream work (Scheduler ABI, PR 22538, IO hooks said to
-   exist in other work) in the posts.
+8. Whether to name the in-progress upstream work (Scheduler ABI, PR 22538, PR 23997) in the
+   posts. Piece 1 builds on 23997 and must say so.
 9. What goes on the branches before posting: the idle accounting fix and the `worker-gap-*`
    tests (`04`); the three local portability commits; the reconciliation of the page-size
    atomic (GCC builtins pushed, C11 atomics local).
@@ -123,17 +136,18 @@ reviewers see where it goes.
 - Check the target version and the release schedule for feature freeze.
 - `git diff --check`, no references to files that are not in the tree, no personal names.
 - Remove a **PENDING** marker only by filling in a measured number with its log.
-- Get CI to run: it has never run on the fork. Without it the Windows, macOS, 32-bit, ASAN
-  and ZTS jobs of php-src are unknown.
+- Get CI results for the tips to be posted (pull request 12 is the vehicle on the fork). Without
+  them the Windows, macOS, 32-bit, ASAN and ZTS jobs of php-src are unknown.
 
 ### Piece 1
-- Unused path: measured on NTS release (within noise except one fixed path). Missing: ZTS,
-  and a re-measure on the tip that will be posted.
-- Write the two missing tests: `php_offload_run()` and curl with an early-returning handler.
-- CI of the series alone (branches in order).
+- Unused path: measured on the earlier layout (NTS release, within noise except one fixed
+  path; the combined-branch description reports about 2 % for every test). Not re-measured
+  on the rebuilt stack: re-measure NTS and ZTS on the tip that will be posted.
+- Re-read 23997 at its current head, diff against the pin (`UPSTREAM-SYNC.md`), port.
+- Every call-site branch has a test that the no-provider behaviour is unchanged; check
+  that on the posted tips.
+- CI of the series alone (branches in order); the combined branch (PR 12) exists for CI.
 - Build on macOS and a BSD if available; Windows build of the stubs and of the atomics.
-- Decide `struct pollfd` against `php_poll_*`.
-- Read the IO hooks that other core developers are said to have implemented before posting.
 - Private contact (drafts below).
 
 ### Piece 2
@@ -172,22 +186,24 @@ Changelog so the record is public.
 
 > Hi, thank you for the note that your scheduler RFC is separate and that you are open to
 > collaborating. I have been working on a separate set of changes in the same area and would
-> like to avoid surprising you. I plan to propose (1) an IO wait hook, a function pointer
-> with poll() semantics that a SAPI or one extension can claim, and (2) a registry of
-> per-request state so a SAPI can set a request aside, then an FPM worker mode built on both.
-> None adds PHP symbols other than one function in FPM. I read your RFC and PR: as I
-> understand it your ABI provides the engine notification points and leaves IO blocking, so
-> the hook looks complementary, but I may be wrong about how a scheduler on your ABI would
-> want to be told about waits. Could we compare the two for ten minutes, by mail or call? I
-> would rather change my proposal than have two incompatible ones.
+> like to avoid surprising you. I plan to propose (1) call sites and a few additions on top of
+> the IO operations API of php-src PR 23997, so that a SAPI can park a wait, and (2) a
+> registry of per-request state so a SAPI can set a request aside, then an FPM worker mode
+> built on both. None adds PHP symbols other than one function in FPM. I read your RFC and
+> PR: as I understand it your ABI provides the engine notification points and leaves IO
+> blocking, so the two look complementary, but I may be wrong about how a scheduler on your
+> ABI would want to be told about waits. Could we compare the two for ten minutes, by mail or
+> call? I would rather change my proposal than have two incompatible ones.
 
-**To the authors of any existing IO hook work (roles: the Polling API author and a Fibers
-author; whether such work exists is not known).**
+**To the PR author of 23997 (role: author of the IO hooks work).** Not sent; whether and how
+to contact is a separate decision.
 
-> Hi, I saw php-src PR 22538 about signal handlers around restarted syscalls with a note
-> that IO hooks are in progress. I have a hook with poll() semantics (draft linked). Is
-> there work in the same space? If so I would like to read it before posting so the two do
-> not collide, and I am happy to drop mine if it covers the same ground.
+> Hi, I read php-src PR 23997 and have written call sites and a few additions on top of its
+> API (a provider that registers from a module, a can-yield query, a helper-thread pool,
+> sites it does not convert such as pgsql, ftp, session files and mail). The branches are
+> in a fork, for review only. Is the API stable enough to build on, and would you prefer the
+> call sites to wait until your series is split? I would rather follow your plan than
+> diverge from it.
 
 **To the FPM maintainers (role: sapi/fpm maintainer; may be the same person as the Polling
 API author).**
@@ -218,7 +234,7 @@ tell them the rule and ask whether the extension should pass a flag instead of c
       Changelog, voting wording present.
 - [ ] Relationship to `Io\Poll` and the Scheduler ABI RFC reflects the current state of the
       RFC, PR 22561, PR 22538 and the Polling API (re-read them).
-- [ ] Branch builds and passes in CI on its own, in order. (Never run yet.)
+- [ ] Branch builds and passes in CI on its own, in order. (Results not recorded here.)
 - [ ] UPGRADING, UPGRADING.INTERNALS and NEWS in the branch describe exactly this piece.
 - [ ] Author line, wiki account, RFC karma, discussion thread plan; a second person has read it.
 - [ ] Subject line starts with `[RFC]`; announced by an author on internals; the clock starts
@@ -240,6 +256,8 @@ tell them the rule and ask whether the extension should pass a flag instead of c
 - Scheduler ABI RFC: draft v0.9; PR 22561 open, created 2026-07-02 [verified, 2026-12-12].
 - PR 22538 (signal handlers before syscall restart): open draft [verified, 2026-12-12].
 - Polling API: accepted and in the base [verified].
-- CI has never run on the fork; the public fork branches are the only copy of the work
-  that is visible.
+- PR 23997 (IO hooks PoC): draft, head `4c3a94e12d4c15cd58dc298048e04abd841c8f90` when last
+  read 2026-12-13; our series builds on its API (`UPSTREAM-SYNC.md`).
+- Pull request 12 on the fork exists to run CI on the combined tree; its results are not
+  recorded in these notes. The public fork branches are the only copy of the work that is visible.
 - Everything about other servers' internals: [unverified], not in the bodies.

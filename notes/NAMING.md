@@ -1,5 +1,7 @@
 # Naming and developer-experience review
 
+> **Status 2026-12-14.** This document was written for the earlier IO hook design (`php_io_wait()` with a `poll()`-shaped handler, claimed by name, abort through `zend_bailout()`). The IO layer has since been rebuilt on the API of php/php-src pull request 23997 (typed operations, `php_io_run()`, a provider). Function names, signatures, the ownership rule and the cancellation rule below are out of date and have not been rewritten; see `README.md` ("Old names and new") and `BRANCHES.md`. Parts about request state, the scheduler's behaviour and FPM worker mode are unchanged. The earlier design is kept on the `archive/own-hook-*` branches.
+
 Status: applied (see the commits on fpm-worker-async); review of what `fpm-worker-async` adds (diff base `a994c624f0`, working tree
 as of 2026-12-12, while `main/` and `fpm_worker.c` are being refactored). Nothing
 was renamed when it was written. Counts come from `git grep` on the working tree, tests included

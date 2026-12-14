@@ -1,5 +1,7 @@
 # The IO wait hook
 
+> **Status 2026-12-14.** This document was written for the earlier IO hook design (`php_io_wait()` with a `poll()`-shaped handler, claimed by name, abort through `zend_bailout()`). The IO layer has since been rebuilt on the API of php/php-src pull request 23997 (typed operations, `php_io_run()`, a provider). Function names, signatures, the ownership rule and the cancellation rule below are out of date and have not been rewritten; see `README.md` ("Old names and new") and `BRANCHES.md`. Parts about request state, the scheduler's behaviour and FPM worker mode are unchanged. The earlier design is kept on the `archive/own-hook-*` branches.
+
 PHP waits on IO in many places: reading a socket, a query to the database, a
 `sleep()`. The hook lets whoever runs PHP (a SAPI, an event loop, an embedding
 application) take over those waits. While one request waits, the runtime may

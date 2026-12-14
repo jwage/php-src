@@ -1,6 +1,6 @@
 #!/bin/sh
 # Brings the topic branches of the FPM worker / async work up to date with each
-# other and rebuilds the integration branch. See sapi/fpm/docs/BRANCHES.md.
+# other and rebuilds the integration branch. See BRANCHES.md (notes branch). Layout of 2026-12-14; not yet run against it.
 #
 #   branch-sync.sh [-n] [-v] [-a REF] [-i] [-r REMOTE]
 #
@@ -29,16 +29,22 @@ INTEGRATION=fpm-async
 # comes after every branch it lists.
 TOPICS='
 topic/io-hook:
-topic/request-state:
+topic/io-additions: topic/io-hook
 topic/io-streams: topic/io-hook
-topic/io-standard: topic/io-hook
-topic/io-pgsql: topic/io-hook
-topic/io-extensions: topic/io-hook
-topic/worker-scheduler: topic/io-hook topic/request-state
-topic/fpm-worker: topic/worker-scheduler topic/io-streams topic/io-standard topic/io-extensions topic/io-pgsql
+topic/io-sockets: topic/io-hook
+topic/io-dns: topic/io-hook
+topic/io-process: topic/io-hook
+topic/io-time-select: topic/io-hook
+topic/io-ftp: topic/io-hook
+topic/io-curl: topic/io-hook
+topic/io-files: topic/io-additions
+topic/io-pgsql: topic/io-additions
+topic/io-all: topic/io-streams topic/io-sockets topic/io-dns topic/io-process topic/io-time-select topic/io-ftp topic/io-curl topic/io-files topic/io-pgsql
+topic/request-state: topic/io-all
+topic/worker-scheduler: topic/request-state
+topic/fpm-worker: topic/worker-scheduler
 topic/fpm-threads: topic/fpm-worker
 topic/parallel-compat: topic/fpm-threads
-topic/benchmarks-docs:
 '
 
 dry=0
