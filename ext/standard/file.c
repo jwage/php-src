@@ -487,7 +487,10 @@ PHP_FUNCTION(file_put_contents)
 	if ((flags & LOCK_EX) && (!php_stream_supports_lock(stream) || php_stream_lock(stream, LOCK_EX))) {
 		php_stream_close(stream);
 		php_stream_error_operation_end(context);
-		php_error_docref(NULL, E_WARNING, "Exclusive locks are not supported for this stream");
+		if (!EG(exception)) {
+			/* an exception means the wait for the lock was cancelled: it is the report */
+			php_error_docref(NULL, E_WARNING, "Exclusive locks are not supported for this stream");
+		}
 		RETURN_FALSE;
 	}
 
