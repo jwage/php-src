@@ -25,6 +25,7 @@
 #ifdef HAVE_SOCKETS
 
 #include <php.h>
+#include "main/php_io_hooks.h"
 #ifdef PHP_WIN32
 # include "windows_common.h"
 #else
@@ -38,10 +39,12 @@ extern zend_module_entry sockets_module_entry;
 
 #ifdef PHP_WIN32
 #include <Winsock2.h>
+#include <Ws2tcpip.h>
 #else
 #ifdef HAVE_SYS_SOCKET_H
 #include <sys/socket.h>
 #endif
+#include <netdb.h>
 #endif
 
 #ifndef PHP_WIN32
@@ -92,6 +95,54 @@ struct	sockaddr_un {
 	char	sun_path[108];
 };
 #endif
+
+/* Calls on a blocking socket that wait through the IO hooks (main/php_io_hooks.h)
+ * while a provider is installed, and are the plain blocking calls otherwise (see
+ * sockets.c). With a provider the socket is not left to block the thread: the call is made
+ * with MSG_DONTWAIT, and while it would block the wait is an operation of the provider's. What
+ * the blocking call returns on a timeout or an error is kept (SO_RCVTIMEO and SO_SNDTIMEO are
+ * honoured).
+ *
+ * CANCELLATION: a wait the provider cancels fails the call: it returns -1 with errno ECANCELED
+ * and the uncatchable unwind exception pending. The caller checks EG(exception) right after it,
+ * releases what it holds, and returns at once, without a warning of its own (the exception is
+ * the report). */
+
+/* Waits until the socket is ready for events (PHP_POLL_READ, PHP_POLL_WRITE). Returns a value
+ * above 0 when it is, 0 when SO_RCVTIMEO (SO_SNDTIMEO for PHP_POLL_WRITE) expired first and -1
+ * with errno set on an error (ECANCELED with an exception pending when cancelled). Returns 1
+ * at once for a call that is not waited for: a non-blocking socket, or no provider. */
+int php_sock_wait(php_socket *sock, uint32_t events);
+
+#ifndef PHP_WIN32
+/* For sendrecvmsg.c: a call on this socket goes through the provider (a blocking socket, a
+ * provider installed), the socket is a stream socket, the socket's SO_RCVTIMEO or SO_SNDTIMEO
+ * as an absolute deadline, and a pause with a growing length (cut at the deadline) for a call
+ * that a poll cannot wait for. php_sock_pause() returns false when the deadline has passed or the
+ * pause was cancelled (an exception is pending then). */
+bool php_sock_hooked(php_socket *sock);
+bool php_sock_is_stream(php_socket *sock);
+php_deadline php_sock_deadline(php_socket *sock, int option);
+bool php_sock_pause(unsigned int *ms, php_deadline *dl);
+/* Where a send must not be left to MSG_DONTWAIT (macOS), the descriptor is non-blocking for the
+ * call: begin returns whether it switched it, end gives it back */
+bool php_sock_send_scope_begin(php_socket *sock);
+void php_sock_send_scope_end(php_socket *sock, bool began);
+
+bool php_sock_send_yielding(php_socket *sock, const void *buf, size_t len, int flags,
+	const struct sockaddr *to, socklen_t tolen, ssize_t *result);
+#endif
+
+/* recvfrom() (recv() with a NULL from) */
+#ifndef PHP_WIN32
+ssize_t php_sock_recvfrom(php_socket *sock, void *buf, size_t len, int flags, struct sockaddr *from, socklen_t *from_len);
+#else
+# define php_sock_recvfrom(sock, buf, len, flags, from, from_len) \
+	recvfrom((sock)->bsd_socket, (char *) (buf), (int) (len), (flags), (from), (from_len))
+#endif
+
+/* getaddrinfo() through the IO hooks; the list is freed with php_io_freeaddrinfo() */
+int php_sock_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **res);
 
 #define PHP_SOCKET_ERROR(socket, msg, errn) \
 		do { \
