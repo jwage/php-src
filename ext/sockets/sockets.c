@@ -81,6 +81,28 @@
 #include "sendrecvmsg.h"
 #include "sockets_arginfo.h"
 
+#ifndef PHP_WIN32
+/* pcntl_signal() always installs signal handlers without SA_RESTART, so blocking calls
+ * fail with EINTR when a signal arrives. Run the pending handlers and restart the call
+ * unless one of them asked to interrupt it. errno is EINTR when the call was interrupted. */
+static bool php_sockets_restart_syscall(void)
+{
+	if (zend_signal_interrupt_function() == ZEND_SIGNAL_RESTART) {
+		return true;
+	}
+
+	errno = EINTR;
+	return false;
+}
+
+# define PHP_SOCKETS_RESTART_ON_EINTR(result, call) \
+	do { \
+		(result) = (call); \
+	} while ((result) == -1 && errno == EINTR && php_sockets_restart_syscall())
+#else
+# define PHP_SOCKETS_RESTART_ON_EINTR(result, call) ((result) = (call))
+#endif
+
 ZEND_DECLARE_MODULE_GLOBALS(sockets)
 
 #define SUN_LEN_NO_UB(su) (sizeof(*(su)) - sizeof((su)->sun_path) + strlen((su)->sun_path))
@@ -279,14 +301,14 @@ static bool php_accept_connect(php_socket *in_sock, php_socket *out_sock, struct
 		flags |= SOCK_NONBLOCK;
 	}
 
-	out_sock->bsd_socket = accept4(in_sock->bsd_socket, la, la_len, flags);
+	PHP_SOCKETS_RESTART_ON_EINTR(out_sock->bsd_socket, accept4(in_sock->bsd_socket, la, la_len, flags));
 
 	if (IS_INVALID_SOCKET(out_sock)) {
 		PHP_SOCKET_ERROR(out_sock, "unable to accept incoming connection", errno);
 		return false;
 	}
 #else
-	out_sock->bsd_socket = accept(in_sock->bsd_socket, la, la_len);
+	PHP_SOCKETS_RESTART_ON_EINTR(out_sock->bsd_socket, accept(in_sock->bsd_socket, la, la_len));
 
 	if (IS_INVALID_SOCKET(out_sock)) {
 		PHP_SOCKET_ERROR(out_sock, "unable to accept incoming connection", errno);
@@ -366,7 +388,7 @@ static int php_read(php_socket *sock, void *buf, size_t maxlen, int flags)
 		}
 
 		if (n < maxlen) {
-			m = recv(sock->bsd_socket, (void *) t, 1, flags);
+			PHP_SOCKETS_RESTART_ON_EINTR(m, recv(sock->bsd_socket, (void *) t, 1, flags));
 		}
 
 		if (errno != 0 && errno != ESPIPE && errno != EAGAIN) {
@@ -919,9 +941,9 @@ PHP_FUNCTION(socket_write)
 	}
 
 #ifndef PHP_WIN32
-	retval = write(php_sock->bsd_socket, str, MIN(length, str_len));
+	PHP_SOCKETS_RESTART_ON_EINTR(retval, write(php_sock->bsd_socket, str, MIN(length, str_len)));
 #else
-	retval = send(php_sock->bsd_socket, str, min(length, str_len), 0);
+	PHP_SOCKETS_RESTART_ON_EINTR(retval, send(php_sock->bsd_socket, str, min(length, str_len), 0));
 #endif
 
 	if (retval < 0) {
@@ -962,7 +984,7 @@ PHP_FUNCTION(socket_read)
 	if (type == PHP_NORMAL_READ) {
 		retval = php_read(php_sock, ZSTR_VAL(tmpbuf), length, 0);
 	} else {
-		retval = recv(php_sock->bsd_socket, ZSTR_VAL(tmpbuf), length, 0);
+		PHP_SOCKETS_RESTART_ON_EINTR(retval, recv(php_sock->bsd_socket, ZSTR_VAL(tmpbuf), length, 0));
 	}
 
 	if (retval == -1) {
@@ -1445,7 +1467,9 @@ PHP_FUNCTION(socket_recv)
 
 	recv_buf = zend_string_alloc(len, 0);
 
-	if ((retval = recv(php_sock->bsd_socket, ZSTR_VAL(recv_buf), len, flags)) < 1) {
+	PHP_SOCKETS_RESTART_ON_EINTR(retval, recv(php_sock->bsd_socket, ZSTR_VAL(recv_buf), len, flags));
+
+	if (retval < 1) {
 		zend_string_efree(recv_buf);
 		ZEND_TRY_ASSIGN_REF_NULL(buf);
 	} else {
@@ -1487,7 +1511,7 @@ PHP_FUNCTION(socket_send)
 		RETURN_THROWS();
 	}
 
-	retval = send(php_sock->bsd_socket, buf, (buf_len < (size_t)len ? buf_len : (size_t)len), flags);
+	PHP_SOCKETS_RESTART_ON_EINTR(retval, send(php_sock->bsd_socket, buf, (buf_len < (size_t)len ? buf_len : (size_t)len), flags));
 
 	if (retval == (size_t)-1) {
 		PHP_SOCKET_ERROR(php_sock, "Unable to write to socket", errno);
@@ -1579,7 +1603,7 @@ PHP_FUNCTION(socket_recvfrom)
 			memset(&s_un, 0, slen);
 			s_un.sun_family = AF_UNIX;
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&s_un, (socklen_t *)&slen);
+			PHP_SOCKETS_RESTART_ON_EINTR(retval, recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&s_un, (socklen_t *)&slen));
 
 			if (retval < 0) {
 				PHP_SOCKET_ERROR(php_sock, "Unable to recvfrom", errno);
@@ -1607,7 +1631,7 @@ PHP_FUNCTION(socket_recvfrom)
 				RETURN_THROWS();
 			}
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin, (socklen_t *)&slen);
+			PHP_SOCKETS_RESTART_ON_EINTR(retval, recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin, (socklen_t *)&slen));
 
 			if (retval < 0) {
 				PHP_SOCKET_ERROR(php_sock, "Unable to recvfrom", errno);
@@ -1638,7 +1662,7 @@ PHP_FUNCTION(socket_recvfrom)
 				RETURN_THROWS();
 			}
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin6, (socklen_t *)&slen);
+			PHP_SOCKETS_RESTART_ON_EINTR(retval, recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin6, (socklen_t *)&slen));
 
 			if (retval < 0) {
 				PHP_SOCKET_ERROR(php_sock, "unable to recvfrom", errno);
@@ -1662,7 +1686,7 @@ PHP_FUNCTION(socket_recvfrom)
 			slen = sizeof(sll);
 			memset(&sll, 0, slen);
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sll, (socklen_t *)&slen);
+			PHP_SOCKETS_RESTART_ON_EINTR(retval, recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sll, (socklen_t *)&slen));
 
 			if (retval < 0) {
 				PHP_SOCKET_ERROR(php_sock, "unable to recvfrom", errno);
@@ -1757,7 +1781,7 @@ PHP_FUNCTION(socket_sendto)
 			s_un.sun_family = AF_UNIX;
 			memcpy(s_un.sun_path, ZSTR_VAL(addr), ZSTR_LEN(addr) + 1);
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len,	flags, (struct sockaddr *) &s_un, SUN_LEN(&s_un));
+			PHP_SOCKETS_RESTART_ON_EINTR(retval, sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len,	flags, (struct sockaddr *) &s_un, SUN_LEN(&s_un)));
 			break;
 
 		case AF_INET:
@@ -1774,7 +1798,7 @@ PHP_FUNCTION(socket_sendto)
 				RETURN_FALSE;
 			}
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin, sizeof(sin));
+			PHP_SOCKETS_RESTART_ON_EINTR(retval, sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin, sizeof(sin)));
 			break;
 #ifdef HAVE_IPV6
 		case AF_INET6:
@@ -1791,7 +1815,7 @@ PHP_FUNCTION(socket_sendto)
 				RETURN_FALSE;
 			}
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin6, sizeof(sin6));
+			PHP_SOCKETS_RESTART_ON_EINTR(retval, sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin6, sizeof(sin6)));
 			break;
 #endif
 #ifdef AF_PACKET
@@ -1805,7 +1829,7 @@ PHP_FUNCTION(socket_sendto)
 			sll.sll_family = AF_PACKET;
 			sll.sll_ifindex = (int)port;
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *)&sll, sizeof(sll));
+			PHP_SOCKETS_RESTART_ON_EINTR(retval, sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *)&sll, sizeof(sll)));
 			break;
 #endif
 		default:
