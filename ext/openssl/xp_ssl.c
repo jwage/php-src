@@ -2458,10 +2458,30 @@ static zend_result php_openssl_apply_client_session_data(php_stream *stream,
 	return SUCCESS;
 }
 
+bool php_openssl_crypto_method_fits(php_stream *stream, const php_openssl_netstream_data_t *sslsock,
+		int method_flags)
+{
+	if (sslsock->s.is_dgram && (method_flags & PHP_OPENSSL_TLS_METHOD_MASK)) {
+		php_stream_warn(stream, InvalidParam, "The crypto method is for a stream transport (TLS) "
+				"and cannot be used on a datagram socket");
+		return false;
+	}
+	if (!sslsock->s.is_dgram && (method_flags & PHP_OPENSSL_DTLS_METHOD_MASK)) {
+		php_stream_warn(stream, InvalidParam, "The crypto method is for a datagram transport (DTLS) "
+				"and cannot be used on a stream socket");
+		return false;
+	}
+	return true;
+}
+
 zend_result php_openssl_create_server_ctx(php_stream *stream,
 		php_openssl_netstream_data_t *sslsock, int method_flags)
 {
 	zval *val;
+
+	if (!php_openssl_crypto_method_fits(stream, sslsock, method_flags)) {
+		return FAILURE;
+	}
 
 	const SSL_METHOD *method;
 	bool dgram = sslsock->s.is_dgram;
@@ -2727,6 +2747,10 @@ static zend_result php_openssl_setup_crypto(php_stream *stream,
 	 * so let's remember which method was selected */
 	sslsock->is_client = cparam->inputs.method & STREAM_CRYPTO_IS_CLIENT;
 	int method_flags = cparam->inputs.method & ~STREAM_CRYPTO_IS_CLIENT;
+
+	if (!php_openssl_crypto_method_fits(stream, sslsock, method_flags)) {
+		return FAILURE;
+	}
 
 	/* Re-use SSL_CTX if session is set */
 	if (cparam->inputs.session) {
