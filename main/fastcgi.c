@@ -1618,6 +1618,13 @@ int fcgi_accept_request(fcgi_request *req)
 						if (req->fd >= 0 || in_shutdown || !FCGI_ACCEPT_TIMED_OUT(errno)) {
 							break;
 						}
+						if (fcgi_concurrent) {
+							/* The caller polled the socket and came here because it was readable: another
+							 * child or thread took the connection first. Waiting for the next one here
+							 * would hold up every request this thread is serving (the wait is not a yield
+							 * point), so say so and go back to the loop. */
+							break;
+						}
 						if (req->idle && !req->idle()) {
 							req->idle_accepting = true;
 							return -1;
