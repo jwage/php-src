@@ -34,12 +34,15 @@
 #include "php_request_context.h"
 #include "php_worker.h"
 #include "php_scheduler.h"
+#include "php_offload.h"
 
 /* The scheduler is an IO provider (php_io_hooks.h); nothing to build on Windows, where the
  * requests of a SAPI are not interleaved. */
 #ifndef PHP_WIN32
 
 #include <errno.h>
+#include <sys/socket.h>
+#include <netdb.h>
 
 struct _php_scheduler_slot {
 	/* the SAPI's record, from slot_init() */
@@ -213,6 +216,32 @@ static uint32_t php_scheduler_revents(short revents)
 			| ((revents & POLLHUP) ? PHP_POLL_HUP : 0);
 }
 
+/* The readiness a wait for the operation is for (PHP_POLL_*), 0 for an operation that waits for
+ * time only or that the scheduler does not wait for. A Read, Recv, Accept, Write, Send or
+ * Connect gets here when its call found it would block: the wait is for the descriptor, and the
+ * core tries the call again (Ready), as for a Poll. */
+static uint32_t php_scheduler_op_events(const php_io_op *op)
+{
+	switch (op->type) {
+		case PHP_IO_OP_POLL:
+			return op->u.poll.events;
+		case PHP_IO_OP_READ:
+		case PHP_IO_OP_RECV:
+		case PHP_IO_OP_ACCEPT:
+		case PHP_IO_OP_WAITPID:
+		case PHP_IO_OP_SIGWAIT:
+			return PHP_POLL_READ;
+		case PHP_IO_OP_WRITE:
+		case PHP_IO_OP_SEND:
+			return PHP_POLL_WRITE;
+		case PHP_IO_OP_CONNECT:
+			/* a connect that was not started is the core's to start */
+			return (op->flags & PHP_IO_OP_F_CONNECT_STARTED) ? PHP_POLL_WRITE : 0;
+		default:
+			return 0;
+	}
+}
+
 /* The milliseconds a deadline has left, rounded up; -1: for ever, 0: none (a non-blocking
  * deadline or one that has passed) */
 static int php_scheduler_deadline_ms(const php_deadline *deadline)
@@ -250,12 +279,51 @@ static bool php_scheduler_any_members(const php_io_op *op)
 	return true;
 }
 
+/* A name lookup, on a helper thread while the request waits for it (php_offload_run(), which
+ * parks the request through this provider). The arguments are the caller's and stay valid for
+ * the call; the thread uses them only through the libc calls. */
+typedef struct {
+	php_io_op *op;
+	int ret;
+} php_scheduler_lookup_job;
+
+static void php_scheduler_lookup_run(void *arg)
+{
+	php_scheduler_lookup_job *job = arg;
+	php_io_op *op = job->op;
+
+	if (op->type == PHP_IO_OP_GETADDRINFO) {
+		job->ret = getaddrinfo(op->u.getaddrinfo.node, op->u.getaddrinfo.service,
+				op->u.getaddrinfo.hints, op->u.getaddrinfo.res);
+	} else {
+		job->ret = getnameinfo(op->u.getnameinfo.addr, op->u.getnameinfo.addrlen,
+				op->u.getnameinfo.host, op->u.getnameinfo.hostlen,
+				op->u.getnameinfo.service, op->u.getnameinfo.servicelen, op->u.getnameinfo.flags);
+	}
+}
+
+static zend_result php_scheduler_lookup(php_io_op *op, php_io_op_result *result)
+{
+	php_scheduler_lookup_job job = { .op = op, .ret = EAI_FAIL };
+
+	if (!php_offload_run(php_scheduler_lookup_run, &job)) {
+		/* the request is being torn down: the unwind exception is pending */
+		return php_scheduler_wait_cancelled(result);
+	}
+	result->status = PHP_IO_DONE;
+	result->res = job.ret == 0 ? 0 : -1;
+	result->error = job.ret;
+	return SUCCESS;
+}
+
 /* The provider's run(): suspends the running request while the operation waits, instead
  * of blocking the thread. In a thread without a request in flight (the scheduler's own
  * main context, finish()), and where a fiber switch is not allowed, it answers Unsupported
- * and the core waits itself, blocking, as without a provider. Every operation that is not a
- * wait (reads, writes, accept, connect, name resolution, fsync) is answered Unsupported too:
- * the core does it, and a call site that cannot go on waits through a Poll operation. */
+ * and the core waits itself, blocking, as without a provider. A Poll, a Timer, an Any of them,
+ * a WaitPid and a SigWait park the request; so does a Read, Write, Recv, Send, Accept or
+ * Connect that found it would block (the answer is Ready, and the core tries the call again).
+ * Name lookups run on a helper thread. The rest (fsync, files) is answered Unsupported, and the
+ * core does it. */
 static zend_result php_scheduler_io_run(php_io_hooks *hooks, php_io_op *op, php_io_op_result *result)
 {
 	php_scheduler_slot *slot = php_scheduler_state.current;
@@ -273,19 +341,25 @@ static zend_result php_scheduler_io_run(php_io_hooks *hooks, php_io_op *op, php_
 
 	switch (op->type) {
 		case PHP_IO_OP_POLL:
-			if (op->fd == SOCK_ERR || !php_scheduler_poll_events(op->u.poll.events)) {
+		case PHP_IO_OP_READ:
+		case PHP_IO_OP_RECV:
+		case PHP_IO_OP_ACCEPT:
+		case PHP_IO_OP_WRITE:
+		case PHP_IO_OP_SEND:
+		case PHP_IO_OP_CONNECT:
+		case PHP_IO_OP_WAITPID:
+		case PHP_IO_OP_SIGWAIT:
+			if (op->fd == SOCK_ERR || !php_scheduler_poll_events(php_scheduler_op_events(op))) {
 				result->status = PHP_IO_UNSUPPORTED;
 				return SUCCESS;
 			}
 			break;
 		case PHP_IO_OP_TIMER:
 			break;
-		case PHP_IO_OP_WAITPID:
-		case PHP_IO_OP_SIGWAIT:
-			if (op->fd == SOCK_ERR) {
-				result->status = PHP_IO_UNSUPPORTED;
-				return SUCCESS;
-			}
+		case PHP_IO_OP_GETADDRINFO:
+		case PHP_IO_OP_GETNAMEINFO:
+			/* a lookup that can take the resolver's whole timeout runs on a helper thread,
+			 * where this request can be set aside for it */
 			break;
 		case PHP_IO_OP_ANY:
 			if (!php_scheduler_any_members(op)) {
@@ -333,6 +407,10 @@ static zend_result php_scheduler_io_run(php_io_hooks *hooks, php_io_op *op, php_
 		return SUCCESS;
 	}
 
+	if (op->type == PHP_IO_OP_GETADDRINFO || op->type == PHP_IO_OP_GETNAMEINFO) {
+		return php_scheduler_lookup(op, result);
+	}
+
 	/* the descriptors, one for each member that has one (a WaitPid or a SigWait has the one
 	 * of the op) */
 	struct pollfd stack_fds[8];
@@ -346,7 +424,7 @@ static zend_result php_scheduler_io_run(php_io_hooks *hooks, php_io_op *op, php_
 
 		member_fd[i] = -1;
 		if (m->type != PHP_IO_OP_TIMER) {
-			uint32_t events = m->type == PHP_IO_OP_POLL ? m->u.poll.events : PHP_POLL_READ;
+			uint32_t events = php_scheduler_op_events(m);
 
 			fds[nfds].fd = m->fd;
 			fds[nfds].events = php_scheduler_poll_events(events);
@@ -640,6 +718,9 @@ static void php_scheduler_unwind(php_scheduler_slot *slot)
 	php_scheduler_switch_to(slot);
 	/* every wait of an aborting request fails at once, so it cannot park again */
 	ZEND_ASSERT(slot->done);
+	/* what its output buffers still hold is dropped too; the response that follows is ours */
+	php_output_discard_all();
+	php_output_set_abandoned(false);
 	if (!SG(headers_sent)) {
 		SG(sapi_headers).http_response_code = 500;
 	}
