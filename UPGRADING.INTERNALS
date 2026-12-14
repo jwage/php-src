@@ -146,6 +146,42 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     - Io\Poll\Context::wait() is not made to yield: it is a blocking wait of
       its own, and which provider operation it should use is undecided.
 
+- PgSQL and PDO_PgSQL (on the IO hooks of the additions, see above):
+  . Where php_io_can_yield() is true, the calls into libpq that wait for the
+    server are made with libpq's non-blocking interface and the waiting is done
+    with php_io_poll() on PQsocket() (no stream, no handle) and php_io_sleep():
+    sending commands (PQsend*() and a flush loop) and reading their results,
+    COPY, pg_set_client_encoding(), pg_socket_poll() and the large object
+    functions (these call the server's lo_* functions with a binary query
+    instead of libpq's lo_*(), which use the blocking PQfn(); lo_import() and
+    lo_export() read and write their file through a plain stream). Connecting,
+    resetting and cancelling run PQconnectStart() (a name lookup),
+    PQconnectPoll(), PQresetStart()/PQresetPoll() and PQcancel() on a helper
+    thread through php_offload_run() (PQconnectStart() through
+    php_offload_run_copy(), with an abandon hook that finishes a connection
+    nobody took), and wait for the socket with php_io_poll(). Without such a
+    provider the libpq calls are the ones of before, byte for byte
+    (php_io_hooks_active() is not enough: a plainly registered provider reads
+    as "cannot yield").
+  . A wait cut short by the provider fails with the unwind exception pending.
+    The helpers in ext/pgsql/php_pgsql_async.h then return their failure value
+    at once, raise no message of their own (pgsql_cancelled(); the
+    messages of ext/pgsql that follow a failed call are guarded the same way),
+    do not wait again and never fall back to a blocking libpq call. A command
+    that was cut off leaves its connection "cut": it is never drained, only
+    reset or closed, because the server may wait for the rest of the command.
+  . pg_pconnect() opens a normal connection where php_io_can_yield() is true:
+    two requests that run side by side must not share a connection.
+  . Open question (not solved): with host=a,b libpq's blocking PQconnectdb()
+    gives each host its own connect_timeout and moves on to the next host when
+    one does not answer. The non-blocking driver (pgsql_connect_drive()) has
+    only one deadline, connect_timeout times the number of hosts, because
+    libpq's per-host timer lives in its blocking wrapper, which is not public.
+    A black-holed first host therefore uses up its time, and the whole budget
+    can be spent before the next host is tried. A fix needs either an upstream
+    libpq API for the per-host timeout, or a driver that restarts the attempt
+    for the remaining hosts itself.
+
 - Deprecated:
   . ZEND_LONG_INT_OVFL(), ZEND_LONG_INT_UDFL(), ZEND_LONG_EXCEEDS_INT(),
     ZEND_LONG_UINT_OVFL(), ZEND_SIZE_T_INT_OVFL(), ZEND_SIZE_T_UINT_OVFL() and
