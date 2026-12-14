@@ -3,8 +3,6 @@ Bug #81577: (Exceptions in interrupt handlers: cleanup_live_vars)
 --EXTENSIONS--
 pcntl
 posix
---XLEAK--
-leaks are not fixed yet
 --FILE--
 <?php
 pcntl_async_signals(true);
