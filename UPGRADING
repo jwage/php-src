@@ -168,6 +168,27 @@ PHP 8.7 UPGRADE NOTES
     waits for too long alone; the master kills a child whose requests never
     give way for that long, with all the requests it holds.
     request_slowlog_timeout is not used with "worker.concurrency" above 1.
+  . The new "worker.threads" pool directive (default 1, at most 1024) makes each
+    child run that many PHP threads, each with its own booted copy of the
+    worker script and, with "worker.concurrency", its own fibers. It needs a
+    thread safe (ZTS) build and "worker.script"; a value above 1 is a startup
+    error on an NTS build, a value below 1 is refused and one above 1024 is
+    lowered with a warning. All threads accept on the pool's socket. The signals
+    of the master (SIGQUIT for a graceful stop) are taken by the child's first
+    thread, never by the threads that run PHP.
+    pm.max_requests counts the requests of all threads. The pool's php_value,
+    php_admin_value, php_flag, php_admin_flag and disable_functions apply to
+    every thread; "extension" cannot be set in a pool. With "worker.concurrency"
+    at 1, request_terminate_timeout applies to the child as a whole and ends
+    the requests of every thread; with a higher value each thread ends an
+    overdue request that waits, as without threads, and the master ends the
+    child, with the requests of every thread, as soon as the request loop of
+    any one thread has not run for that long (a request that never gives way). request_slowlog_timeout is
+    not supported (a warning is logged). The scoreboard and the status page keep
+    one record per child. setlocale() and putenv() are not safe with threads:
+    the locale and the environment are shared by all threads. A thread whose
+    script ends or dies from a fatal error starts the script again, paced to at
+    most one boot a second after quick deaths; a crash ends the whole child.
 
 ========================================
 3. Changes in SAPI modules

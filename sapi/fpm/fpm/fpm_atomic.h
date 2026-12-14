@@ -175,6 +175,12 @@ static inline int fpm_spinlock_with_max_retries(atomic_t *lock, unsigned int max
     return 1;
 }
 
-#define fpm_unlock(lock) lock = 0
+/* A release store: the data written under the lock is visible to the next owner.
+ * Threads of one child (worker.threads) take the same locks as processes do. */
+#if defined(__GNUC__) || defined(__clang__)
+# define fpm_unlock(lock) __atomic_store_n(&(lock), 0, __ATOMIC_RELEASE)
+#else
+# define fpm_unlock(lock) lock = 0
+#endif
 
 #endif

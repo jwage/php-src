@@ -68,6 +68,10 @@
 # include <sanitizer/common_interface_defs.h>
 #endif
 
+#ifdef __SANITIZE_THREAD__
+# include <sanitizer/tsan_interface.h>
+#endif
+
 # if defined __CET__
 #  include <cet.h>
 #  define SHSTK_ENABLED (__CET__ & 0x2)
@@ -90,6 +94,11 @@ struct _zend_fiber_stack {
 #ifdef __SANITIZE_ADDRESS__
 	const void *asan_pointer;
 	size_t asan_size;
+#endif
+
+#ifdef __SANITIZE_THREAD__
+	/* TSan's own fiber (shadow stack, setjmp/longjmp buffer list) for this C stack */
+	void *tsan_fiber;
 #endif
 
 #ifdef ZEND_FIBER_UCONTEXT
@@ -189,17 +198,20 @@ ZEND_TLS uint32_t zend_fiber_switch_blocking = 0;
 
 static size_t zend_fiber_get_page_size(void)
 {
-	static size_t page_size = 0;
+	/* first called from several threads at once: every one computes the same value */
+	static atomic_size_t page_size = 0;
 
-	if (!page_size) {
-		page_size = zend_get_page_size();
-		if (!page_size || (page_size & (page_size - 1))) {
+	size_t result = atomic_load_explicit(&page_size, memory_order_relaxed);
+	if (!result) {
+		result = zend_get_page_size();
+		if (!result || (result & (result - 1))) {
 			/* anyway, we have to return a valid result */
-			page_size = ZEND_FIBER_DEFAULT_PAGE_SIZE;
+			result = ZEND_FIBER_DEFAULT_PAGE_SIZE;
 		}
+		atomic_store_explicit(&page_size, result, memory_order_relaxed);
 	}
 
-	return page_size;
+	return result;
 }
 
 static zend_fiber_stack *zend_fiber_stack_allocate(size_t size)
@@ -301,11 +313,19 @@ static zend_fiber_stack *zend_fiber_stack_allocate(size_t size)
 	stack->asan_size = stack->size;
 #endif
 
+#ifdef __SANITIZE_THREAD__
+	stack->tsan_fiber = __tsan_create_fiber(0);
+#endif
+
 	return stack;
 }
 
 static void zend_fiber_stack_free(zend_fiber_stack *stack)
 {
+#ifdef __SANITIZE_THREAD__
+	__tsan_destroy_fiber(stack->tsan_fiber);
+#endif
+
 #ifdef VALGRIND_STACK_DEREGISTER
 	VALGRIND_STACK_DEREGISTER(stack->valgrind_stack_id);
 #endif
@@ -513,6 +533,10 @@ ZEND_API void zend_fiber_switch_context(zend_fiber_transfer *transfer)
 		from->status != ZEND_FIBER_STATUS_DEAD ? &fake_stack : NULL,
 		to->stack->asan_pointer,
 		to->stack->asan_size);
+#endif
+
+#ifdef __SANITIZE_THREAD__
+	__tsan_switch_to_fiber(to->stack->tsan_fiber, 0);
 #endif
 
 #ifdef ZEND_FIBER_UCONTEXT
@@ -1118,9 +1142,12 @@ void zend_fiber_init(void)
 {
 	zend_fiber_context *context = ecalloc(1, sizeof(zend_fiber_context));
 
-#if defined(__SANITIZE_ADDRESS__) || defined(ZEND_FIBER_UCONTEXT)
-	// Main fiber stack is only needed if ASan or ucontext is enabled.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(ZEND_FIBER_UCONTEXT)
+	// Main fiber stack is only needed if ASan, TSan or ucontext is enabled.
 	context->stack = emalloc(sizeof(zend_fiber_stack));
+#ifdef __SANITIZE_THREAD__
+	context->stack->tsan_fiber = __tsan_get_current_fiber();
+#endif
 
 #ifdef ZEND_FIBER_UCONTEXT
 	context->handle = &context->stack->ucontext;
@@ -1138,7 +1165,7 @@ void zend_fiber_init(void)
 
 void zend_fiber_shutdown(void)
 {
-#if defined(__SANITIZE_ADDRESS__) || defined(ZEND_FIBER_UCONTEXT)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(ZEND_FIBER_UCONTEXT)
 	efree(EG(main_fiber_context)->stack);
 #endif
 

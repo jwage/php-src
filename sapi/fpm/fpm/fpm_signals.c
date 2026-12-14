@@ -143,10 +143,16 @@ static void sig_soft_quit(int signo) /* {{{ */
 {
 	int saved_errno = errno;
 
-	/* closing fastcgi listening socket will force fcgi_accept() exit immediately */
-	close(fpm_globals.listening_socket);
-	if (0 > socket(AF_UNIX, SOCK_STREAM, 0)) {
-		zlog(ZLOG_WARNING, "failed to create a new socket");
+	/* closing fastcgi listening socket will force fcgi_accept() exit immediately.
+	 * Not with PHP threads: between the close and the socket() another thread's accept()
+	 * or open() can get the number of the closed descriptor, and then take that file or
+	 * connection for the listening socket. They see the flag within 500 ms, by the receive
+	 * timeout of the socket (plain threads) or the poll timeout (concurrent ones). */
+	if (fpm_php_worker_threads() <= 1) {
+		close(fpm_globals.listening_socket);
+		if (0 > socket(AF_UNIX, SOCK_STREAM, 0)) {
+			zlog(ZLOG_WARNING, "failed to create a new socket");
+		}
 	}
 	fpm_php_soft_quit();
 	errno = saved_errno;

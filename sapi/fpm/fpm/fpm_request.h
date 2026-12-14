@@ -3,6 +3,7 @@
 #ifndef FPM_REQUEST_H
 #define FPM_REQUEST_H 1
 
+#include <stdbool.h>
 #include <time.h>
 #include <sys/time.h>
 #ifdef HAVE_TIMES
@@ -42,6 +43,23 @@ void fpm_request_loop_tick(void);
 void fpm_request_loop_stop(void);
 /* request processed: cleaning current request */
 void fpm_request_finished(void);
+
+/* A child that runs several PHP threads (worker.threads): the scoreboard record of
+ * the child follows what the threads do together, see fpm_request.c. */
+void fpm_request_threads_init(int threads);
+/* the calling thread takes part; returns its index, 0 for the first */
+int fpm_request_thread_start(void);
+/* a thread forks with the lock of the pool held, so that the new process does not get it
+ * held by a thread that does not exist there; both processes release it */
+void fpm_request_fork_prepare(void);
+void fpm_request_fork_release(void);
+/* a request of the calling thread starts (+1) or ends (-1); 0 only publishes what the threads do together */
+void fpm_request_thread_busy(int delta);
+
+struct fpm_scoreboard_proc_s;
+/* A copy of what the access log reports about the request that just ended in this
+ * thread. False when the record cannot be read. */
+bool fpm_request_snapshot(struct fpm_scoreboard_proc_s *out);
 
 struct fpm_child_s;
 struct timeval;

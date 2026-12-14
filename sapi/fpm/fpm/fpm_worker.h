@@ -23,7 +23,14 @@ extern ZEND_EXT_TLS bool fpm_worker_idle;
 /* Serves requests with the pool's worker script until the child has to exit. */
 void fpm_worker_run(fcgi_request *request, const char *script, int max_requests);
 
+#ifdef ZTS
+/* worker.threads > 1: starts the PHP threads, each of which serves requests with its
+ * own copy of the worker script, and returns once all of them have ended. */
+void fpm_worker_run_threads(int listen_fd, const char *script, int max_requests);
+#endif
+
 /* Implemented in fpm_main.c */
+fcgi_request *fpm_main_init_request(int listen_fd);
 void fpm_main_init_request_info(fcgi_request *request);
 void fpm_main_close_request_body(void);
 /* The descriptor of the request body file (REQUEST_BODY_FILE) of the running
