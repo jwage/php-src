@@ -3119,6 +3119,20 @@ int php_openssl_handshake_complete(php_stream *stream, php_openssl_netstream_dat
 	return n;
 }
 
+/* Sends the ciphertext still queued when the SSL layer of a stream ends (the close_notify, and
+ * what a write accepted while the socket had no room), waiting for the socket up to the timeout of
+ * the stream. What is dropped here is data the stream reported as written. */
+static void php_openssl_flush_before_end(php_openssl_netstream_data_t *sslsock)
+{
+	if (sslsock->conn == NULL || php_openssl_conn_tx_empty(sslsock->conn)) {
+		return;
+	}
+
+	php_openssl_deadline dl;
+	php_openssl_deadline_init(&dl, &sslsock->s.timeout);
+	php_openssl_conn_flush(sslsock->conn, &dl);
+}
+
 static int php_openssl_enable_crypto(php_stream *stream,
 		php_openssl_netstream_data_t *sslsock,
 		php_stream_xport_crypto_param *cparam) /* {{{ */
@@ -3201,7 +3215,7 @@ static int php_openssl_enable_crypto(php_stream *stream,
 	} else if (!cparam->inputs.activate && sslsock->ssl_active && !sslsock->busy) {
 		/* deactivate - common for server/client */
 		SSL_shutdown(sslsock->ssl_handle);
-		php_openssl_conn_flush(sslsock->conn, NULL);
+		php_openssl_flush_before_end(sslsock);
 		sslsock->ssl_active = 0;
 	}
 
@@ -3288,7 +3302,7 @@ static int php_openssl_sockop_close(php_stream *stream, int close_handle) /* {{{
 	if (close_handle) {
 		if (sslsock->ssl_active) {
 			SSL_shutdown(sslsock->ssl_handle);
-			php_openssl_conn_flush(sslsock->conn, NULL);
+			php_openssl_flush_before_end(sslsock);
 			sslsock->ssl_active = 0;
 		}
 		if (sslsock->ssl_handle) {
