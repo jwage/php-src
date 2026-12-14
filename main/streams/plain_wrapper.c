@@ -384,6 +384,19 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 	return stream;
 }
 
+/* Called after read()/write() failed with EINTR: runs the pending signal handlers and
+ * tells whether the syscall must be restarted. pcntl_signal() always clears SA_RESTART,
+ * so the kernel no longer restarts these calls on our behalf. errno is EINTR on return. */
+static bool php_stdiop_restart_syscall(php_stream *stream)
+{
+	if (php_stream_check_signals(stream) == ZEND_SIGNAL_RESTART) {
+		return true;
+	}
+
+	errno = EINTR;
+	return false;
+}
+
 static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t count)
 {
 	php_stdio_stream_data *data = (php_stdio_stream_data*)stream->abstract;
@@ -392,11 +405,14 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 	assert(data != NULL);
 
 	if (data->fd >= 0) {
+		do {
 #ifdef PHP_WIN32
-		bytes_written = _write(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
+			bytes_written = _write(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
 #else
-		bytes_written = write(data->fd, buf, count);
+			bytes_written = write(data->fd, buf, count);
 #endif
+		} while (bytes_written < 0 && errno == EINTR && php_stdiop_restart_syscall(stream));
+
 		if (bytes_written < 0) {
 			if (PHP_IS_TRANSIENT_ERROR(errno)) {
 				return 0;
@@ -468,14 +484,11 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 			}
 		}
 #endif
-		ret = read(data->fd, buf,  PLAIN_WRAP_BUF_SIZE(count));
-
-		if (ret == (size_t)-1 && errno == EINTR) {
-			/* Read was interrupted, retry once,
-			   If read still fails, give up with feof==0
-			   so script can retry if desired */
+		/* A signal handler that asks for the call to be interrupted makes
+		   read() give up with feof==0, so that the script can retry if desired */
+		do {
 			ret = read(data->fd, buf,  PLAIN_WRAP_BUF_SIZE(count));
-		}
+		} while (ret == (ssize_t)-1 && errno == EINTR && php_stdiop_restart_syscall(stream));
 
 		if (ret < 0) {
 			if (PHP_IS_TRANSIENT_ERROR(errno)) {
