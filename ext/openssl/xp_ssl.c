@@ -3086,6 +3086,17 @@ static int php_openssl_do_handshake(php_stream *stream, php_openssl_netstream_da
 		: SSL_accept(sslsock->ssl_handle);
 }
 
+/* The wait of the handshake and of the data calls: FAILURE when it was cancelled (the unwind
+ * exception is pending), which ends the call; a timeout or an early return is for the loops
+ * to find out, they look at the clock themselves */
+static zend_result php_openssl_wait_fd(php_stream *stream, php_openssl_netstream_data_t *sslsock,
+		int events, struct timeval *timeout)
+{
+	int n = php_pollfd_for_io(stream, sslsock->s.socket, events, timeout);
+
+	return php_pollfd_io_cancelled(n) ? FAILURE : SUCCESS;
+}
+
 static int php_openssl_enable_crypto(php_stream *stream,
 		php_openssl_netstream_data_t *sslsock,
 		php_stream_xport_crypto_param *cparam) /* {{{ */
@@ -3181,8 +3192,14 @@ static int php_openssl_enable_crypto(php_stream *stream,
 					if (has_timeout) {
 						left_time = php_openssl_subtract_timeval(*timeout, elapsed_time);
 					}
-					php_pollfd_for(sslsock->s.socket, (err == SSL_ERROR_WANT_READ) ?
-						(POLLIN|POLLPRI) : POLLOUT, has_timeout ? &left_time : NULL);
+					if (php_openssl_wait_fd(stream, sslsock, (err == SSL_ERROR_WANT_READ) ?
+							(POLLIN|POLLPRI) : POLLOUT, has_timeout ? &left_time : NULL) == FAILURE) {
+						/* cancelled: the exception is the report, there is no retry */
+						if (sslsock->s.is_blocked != blocked) {
+							php_openssl_set_blocking(sslsock, blocked);
+						}
+						return -1;
+					}
 				}
 			} else {
 				retry = 0;
@@ -3363,11 +3380,23 @@ static ssize_t php_openssl_sockop_io(int read, php_stream *stream, char *buf, si
 				 */
 				if (retry) {
 					if (read) {
-						php_pollfd_for(sslsock->s.socket, (err == SSL_ERROR_WANT_WRITE) ?
-							(POLLOUT|POLLPRI) : (POLLIN|POLLPRI), has_timeout ? &left_time : NULL);
+						if (php_openssl_wait_fd(stream, sslsock, (err == SSL_ERROR_WANT_WRITE) ?
+							(POLLOUT|POLLPRI) : (POLLIN|POLLPRI), has_timeout ? &left_time : NULL) == FAILURE) {
+							/* cancelled: no retry, the exception is the report */
+							if (began_blocked) {
+								php_openssl_set_blocking(sslsock, 1);
+							}
+							return -1;
+						}
 					} else {
-						php_pollfd_for(sslsock->s.socket, (err == SSL_ERROR_WANT_READ) ?
-							(POLLIN|POLLPRI) : (POLLOUT|POLLPRI), has_timeout ? &left_time : NULL);
+						if (php_openssl_wait_fd(stream, sslsock, (err == SSL_ERROR_WANT_READ) ?
+							(POLLIN|POLLPRI) : (POLLOUT|POLLPRI), has_timeout ? &left_time : NULL) == FAILURE) {
+							/* cancelled: no retry, the exception is the report */
+							if (began_blocked) {
+								php_openssl_set_blocking(sslsock, 1);
+							}
+							return -1;
+						}
 					}
 				}
 			} else {
@@ -3382,11 +3411,23 @@ static ssize_t php_openssl_sockop_io(int read, php_stream *stream, char *buf, si
 				/* Otherwise, we need to wait again (up to time_left or we get an error) */
 				if (began_blocked) {
 					if (read) {
-						php_pollfd_for(sslsock->s.socket, (err == SSL_ERROR_WANT_WRITE) ?
-							(POLLOUT|POLLPRI) : (POLLIN|POLLPRI), has_timeout ? &left_time : NULL);
+						if (php_openssl_wait_fd(stream, sslsock, (err == SSL_ERROR_WANT_WRITE) ?
+							(POLLOUT|POLLPRI) : (POLLIN|POLLPRI), has_timeout ? &left_time : NULL) == FAILURE) {
+							/* cancelled: no retry, the exception is the report */
+							if (began_blocked) {
+								php_openssl_set_blocking(sslsock, 1);
+							}
+							return -1;
+						}
 					} else {
-						php_pollfd_for(sslsock->s.socket, (err == SSL_ERROR_WANT_READ) ?
-							(POLLIN|POLLPRI) : (POLLOUT|POLLPRI), has_timeout ? &left_time : NULL);
+						if (php_openssl_wait_fd(stream, sslsock, (err == SSL_ERROR_WANT_READ) ?
+							(POLLIN|POLLPRI) : (POLLOUT|POLLPRI), has_timeout ? &left_time : NULL) == FAILURE) {
+							/* cancelled: no retry, the exception is the report */
+							if (began_blocked) {
+								php_openssl_set_blocking(sslsock, 1);
+							}
+							return -1;
+						}
 					}
 				} else if (err == SSL_ERROR_WANT_READ) {
 					sslsock->last_status = STREAM_CRYPTO_STATUS_WANT_READ;
@@ -3782,7 +3823,7 @@ static int php_openssl_sockop_set_option(php_stream *stream, int option, int val
 						!(stream->flags & PHP_STREAM_FLAG_NO_IO) &&
 						((MSG_DONTWAIT != 0) || !sslsock->s.is_blocked)
 					) ||
-					php_pollfd_for(sslsock->s.socket, PHP_POLLREADABLE|POLLPRI, &tv) > 0
+					php_pollfd_for_io(stream, sslsock->s.socket, PHP_POLLREADABLE|POLLPRI, &tv) > 0
 				) {
 					/* the poll() call was skipped if the socket is non-blocking (or MSG_DONTWAIT is available) and if the timeout is zero */
 					/* additionally, we don't use this optimization if SSL is active because in that case, we're not using MSG_DONTWAIT */
@@ -3860,7 +3901,7 @@ static int php_openssl_sockop_set_option(php_stream *stream, int option, int val
 								if (retry) {
 									/* Now, how much time until we time out? */
 									left_time = php_openssl_subtract_timeval(*timeout, elapsed_time);
-									if (php_pollfd_for(sslsock->s.socket, PHP_POLLREADABLE|POLLPRI|POLLOUT, has_timeout ? &left_time : NULL) <= 0) {
+									if (php_pollfd_for_io(stream, sslsock->s.socket, PHP_POLLREADABLE|POLLPRI|POLLOUT, has_timeout ? &left_time : NULL) <= 0) {
 										retry = 0;
 										alive = 0;
 									};
