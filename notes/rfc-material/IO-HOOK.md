@@ -1,247 +1,215 @@
-# The IO wait hook
+The IO hooks API: what it is, how a provider and a call site use it, who owns a wait.
+Rewritten 2026-12-14 for the API of php/php-src pull request 23997 as lifted into
+`topic/io-hook` and extended by `topic/io-additions` (the earlier `php_io_wait()` handler
+design is not described here; it is kept on the `archive/own-hook-*` branches). The
+authoritative text is the header comments of `main/php_io_hooks.h`, `main/php_deadline.h`,
+`main/php_io_hooks_ext.h` and `main/php_offload.h`; this page explains them and says which
+parts are the pull request's and which are ours (`PR23997-COMPARISON.md`).
 
-> **Status 2026-12-14.** This document was written for the earlier IO hook design (`php_io_wait()` with a `poll()`-shaped handler, claimed by name, abort through `zend_bailout()`). The IO layer has since been rebuilt on the API of php/php-src pull request 23997 (typed operations, `php_io_run()`, a provider). Function names, signatures, the ownership rule and the cancellation rule below are out of date and have not been rewritten; see `README.md` ("Old names and new") and `BRANCHES.md`. Parts about request state, the scheduler's behaviour and FPM worker mode are unchanged. The earlier design is kept on the `archive/own-hook-*` branches.
+PHP waits on IO in many places: reading a socket, a query to the database, a `sleep()`. A
+provider lets whoever runs PHP (a SAPI, an event loop, an embedding application) take over those
+waits. While one request waits, the runtime may run another. The code that waits does not
+change, and with no provider installed it behaves as before.
 
-PHP waits on IO in many places: reading a socket, a query to the database, a
-`sleep()`. The hook lets whoever runs PHP (a SAPI, an event loop, an embedding
-application) take over those waits. While one request waits, the runtime may
-run another. The code that waits does not change.
+FPM async worker mode is one provider: the scheduler in `main/php_scheduler.c`
+(`REQUEST-CONTEXT.md`, "The scheduler"), which any SAPI can reuse. The test providers of
+`ext/zend_test` (`io_hooks.c`, `io_additions.c`) are two more.
 
-FPM async worker mode is one runtime that uses it: its handler is
-`php_scheduler_io_wait()` of the neutral scheduler in `main/php_scheduler.c`
-(REQUEST-CONTEXT.md, "The scheduler"), which any SAPI can reuse instead of writing
-its own. `reactphp-experiment/`
-shows another, an event loop, with a 100-line extension.
+## The model
 
-## The contract
+A call that would wait describes the wait as a `php_io_op` and calls `php_io_run()` (usually
+through a wrapper). Each operation has a type, a descriptor or arguments, and an **absolute
+deadline**.
+
+| Operation | Wrapper | Notes |
+|---|---|---|
+| Poll | `php_io_poll()`, `_ex` | readiness of one descriptor: revents, `0` on timeout, `-1` on error |
+| Timer | `php_io_sleep(dl, &interrupted)` | FAILURE when cancelled |
+| Read, Write | `php_io_read()`, `php_io_write()` (`_at` with an offset) | files and pipes |
+| Recv, Send | `php_io_recv()`, `php_io_send()`, `php_io_recvfrom()`, `php_io_sendto()` (`_ex`) | sockets |
+| Accept, Connect | `php_io_accept()`, `php_io_connect()` (`_ex`) | |
+| GetAddrInfo, GetNameInfo | `php_io_getaddrinfo()`, `php_io_getnameinfo()` | a numeric host never reaches the provider |
+| Fsync | `php_io_fsync()` | |
+| WaitPid, SigWait | `php_io_waitpid()`, `php_io_sigwait()` (POSIX) | |
+| Any | `php_io_op_any()` with `php_io_run()` | several Poll and Timer members; data operations are never members |
+
+- **Deadlines** (`php_deadline`): absolute `zend_hrtime()` nanoseconds. Infinite is `(zend_hrtime_t)-1`;
+  non-blocking is `hrtime == 0` (one readiness check; the provider must answer at once).
+  Helpers: `php_deadline_init*()`, `php_io_deadline_from_ms/_from_ns/_from_timeval/_infinite()`,
+  `php_io_deadline_remaining()`.
+- **Without a provider** the core does what the replaced code did: the syscall first, then a wait on
+  its own poll queue until the deadline, then the syscall again. In this tree the core makes no
+  descriptor non-blocking by itself; a converted call site may change behaviour only while
+  `php_io_hooks_active()` or `php_io_can_yield()` is true (`PR23997-COMPARISON.md`).
+- **Streams.** A stream passed to a wrapper is frozen (`PHP_STREAM_FLAG_IN_USE`) for the call;
+  another access throws "Concurrent access to a stream". Pass `NULL` for a descriptor no stream
+  owns (libpq, ftp). A registrant that is not a stream (an `ext/sockets` socket) passes its handle
+  to the `_ex` forms.
+- **Results.** The wrappers return like the syscall: `-1`/`NULL`-like with `errno` `ETIMEDOUT`
+  (`php_io_poll` returns `0` with `ETIMEDOUT`), `ECANCELED`, `EINTR` or the real errno.
+
+## The provider
 
 ```c
-typedef int (*php_io_wait_func)(struct pollfd *fds, unsigned int nfds, int timeout_ms);
-extern PHPAPI php_io_wait_func php_io_wait_handler;   /* NULL by default */
+typedef struct _php_io_hooks_ops {
+    zend_result (*run)(php_io_hooks *hooks, php_io_op *op, php_io_op_result *result); /* may suspend */
+    void (*add)(php_io_hooks *, php_io_registration *);     /* optional, with the capability flags */
+    void (*remove)(php_io_hooks *, php_io_registration *);
+    void (*dtor)(php_io_hooks *);                           /* unregistered or replaced */
+} php_io_hooks_ops;
+struct _php_io_hooks { const php_io_hooks_ops *ops; uint32_t flags; };  /* embedded first in the provider's struct */
 ```
 
-A runtime installs a handler with `php_io_wait_set_handler()`. The semantics are those of `poll()`:
+- `php_io_hooks_register(hooks)` installs it for this thread; `NULL` uninstalls. It fails when one
+  is already installed (no replacement, no chain) and while `add`, `remove` or `dtor` runs.
+  `php_io_hooks_current()`, `php_io_hooks_active()` read it. The provider is per thread
+  (`FG(io_hooks)`, per thread under ZTS), cleared at request startup and unregistered (its `dtor`
+  runs) at request shutdown (`php_io_hooks_request_shutdown()`).
+- `run()` is called on the stack of the code that waits. It fills `php_io_op_result`:
 
-| argument / result | meaning |
-|---|---|
-| `fds`, `nfds` | descriptors to wait for and the events wanted (`POLLIN`, `POLLOUT`). `nfds == 0` is a plain sleep. |
-| `timeout_ms` | `< 0` waits without limit, `0` does not wait. |
-| return value | number of descriptors with events (their `revents` set), `0` on timeout, `-1` on error. |
+  | status | meaning |
+  |---|---|
+  | `DONE` | the provider performed it: `res` (bytes, fd, revents) and `error` |
+  | `READY` | the descriptor is ready; the core performs the syscall |
+  | `TIMEOUT`, `INTERRUPTED` | as named |
+  | `CANCELLED` | a failure like any other errno |
+  | `UNSUPPORTED` | the core does it itself (its syscall or its own poll queue) |
 
-Rules for a handler:
+  A `DONE` that cannot be right (bytes above the buffer, GetAddrInfo without a list) is an `Error`
+  ("The IO provider completed an operation with an invalid result"). `FAILURE` means an exception
+  is pending (below).
+- **Capability flags** (`php_io_hooks.flags`): `PHP_IO_HOOKS_F_FILES` (regular-file operations and
+  Fsync reach the provider), `F_DIRECT_DATA` (Read, Write, Recv, Send, Connect are submitted without
+  trying the syscall first), `F_DIRECT_ACCEPT`, `F_EDGE_REGISTRATIONS`, `F_LEVEL_REGISTRATIONS`
+  (`add()`/`remove()` are called for registered pairs). With none set, a data operation reaches
+  the provider only after the syscall returned `EAGAIN`, which is how the scheduler uses it.
+- **A provider that wakes early** with nothing ready is a wakeup, not a timeout; the caller's
+  wrapper waits again until the deadline.
+- **Registrations** (`php_io_register_stream()`, `_handle()`, `php_io_unregister()`): a
+  (descriptor, event) pair whose waits repeat, level or edge triggered; for a provider with the
+  capability. The scheduler uses none.
 
-- It is called on the stack of the code that waits, in the request's own
-  context. To let another request run it suspends that context (a fiber, or
-  another stack) and returns when the descriptors are ready or the timeout has
-  passed. Returning early with `0` is allowed; callers loop until their own
-  deadline.
-- It must leave the engine in a state where another request can run, and
-  restore the state of the waiting request before it returns. In FPM this is
-  `php_request_context_suspend()` and `php_request_context_resume()`
-  (see REQUEST-CONTEXT.md and ISOLATION.md).
-- Outside a context it can suspend (the main program, a thread that is not a
-  request), it should do what `poll()` does.
-- It may be called from any place listed below, many times per request.
+### Cancellation
 
-Helpers for code that waits:
+A provider that must cut a wait short (the request is aborted, a timeout, the client is gone)
+throws and returns `FAILURE` from `run()`; it must use `zend_throw_unwind_exit()` or an
+exception, never `zend_bailout()`, which would skip the frame bookkeeping (a stream stays in use,
+the resource keeps its extra reference, `php_io_ops_in_flight()` stays raised). The wrapper
+returns the syscall's failure value with `errno == ECANCELED` and `EG(exception)` set. A wait
+made while an exception is already pending is failed the same way by the core without reaching
+the provider, so a cancellation is not lost.
 
-- `php_io_wait(fd, events, timeout_ms)`: one descriptor; uses the handler, or
-  `poll()` when there is none.
-- `php_pollfd_for_yielding(fd, events, tv)`: the same with a `timeval`.
-- `php_io_wait_can_yield()`: true when a handler is set and the calling thread can
-  give way (see "Threads that are not request threads"). Code uses it to choose a
-  non-blocking client interface when waiting is worth it.
-- `php_offload_run(fn, arg)`: for calls that cannot be polled (name lookups,
-  `pclose`, writes to a pipe). `php_offload_run_copy()` is the same for a call
-  that may wait a long time: it works on a copy of its arguments, so tearing the
-  request down never waits for the thread. `flock` and `waitpid` poll with a
-  pause through the hook and use no thread. Runs `fn` on a helper thread while the
-  request is suspended, and directly when no handler is set.
+What a call site does: check right after the call (`php_io_failed_by_exception(ret)` of the
+additions, or `ret < 0 && errno == ECANCELED && EG(exception)`), before anything changes errno;
+release what it holds; return its failure value; **do not retry, do not treat it as a timeout,
+raise no warning of its own**. The exception is the report. See `EXTENSION-AUTHORS.md`.
 
-## Where PHP uses it
+## The additions (ours, `topic/io-additions`)
 
-| Code | Uses |
-|---|---|
-| `sleep`, `usleep`, `time_nanosleep`, `time_sleep_until` | handler with `nfds == 0` |
-| `stream_select` | handler |
-| TCP, UDP, UNIX and TLS stream sockets (read, write, connect, handshake) | `php_pollfd_for_yielding` |
-| pipes and other non-seekable descriptors (`proc_open`, `popen`) | `php_io_wait`; writes via `php_offload_run` |
-| curl (`curl_exec`, `curl_multi_select`) | handler, with libcurl's descriptor set |
-| pgsql, pdo_pgsql | `php_io_wait` around libpq's non-blocking calls |
-| ext/sockets, ext/ftp | `php_io_wait` |
-| FastCGI request reading and response writing | `php_io_wait` |
-| name lookups, `pclose`, pipe writes | `php_offload_run` / `php_offload_run_copy` |
-| `flock`, `proc_close`, `exec` waits | `php_flock_yielding`, `php_waitpid_yielding` (poll with a pause) |
+Nothing here changes a struct or function of the lifted core.
 
-What does not use it (it blocks the whole process): CPU work, `include` of an
-uncompiled file, ldap, snmp, odbc, oci8, imap, sqlite, memcached and other
-libraries that do their own IO. BLOCKING-IO.md has the full
-list and what to do about each.
+- `php_io_hooks_ext_register(hooks, ext_ops)` / `php_io_hooks_ext_unregister()`: register a
+  provider whose `ops` is the first member of a `php_io_hooks_ext_ops`, which adds
+  `can_yield(hooks)`, an `owner` label and `ext_flags`.
+- `php_io_can_yield()`: per thread; true only when the installed provider was registered through
+  `php_io_hooks_ext_register()`, no fiber switch is blocked, and its `can_yield` callback agrees
+  (or is NULL). A provider installed plainly reads as "cannot yield". Use it, not
+  `php_io_hooks_active()`, to choose a different strategy that only pays when the caller can
+  really be parked: a non-blocking client interface, a call on a helper thread, refusing a
+  persistent connection.
+- `php_io_hooks_owner()`: the label of the installed provider when registered through the
+  additions, else NULL. For messages only.
+- `php_io_failed_by_exception(result)`: the cancellation test above.
+- The helper pool and its siblings (`php_offload_run()`, `php_offload_run_copy()`,
+  `php_flock_yielding()`, `php_waitpid_yielding()`, `php_offload_set_max_threads()`; header
+  `main/php_offload.h`): for calls that cannot be polled.
+- The persistent-connection rule: where `php_io_can_yield()` is true, persistent connections are
+  not shared between suspended requests.
+- `PHP_IO_HOOKS_EXT_F_PERSISTENT` (a provider that survives the request) is reserved and refused.
 
-## Writing a runtime
+## Process wide, per thread
 
-1. Decide what a "request" is for your runtime: a fiber, a coroutine, another
-   thread's stack.
-2. Take the hook with `php_io_wait_claim("your-name", handler, can_yield)`; if it
-   returns false another runtime owns it, and yours must not run requests side by
-   side (see "Who owns a wait"). In the handler: if not inside a request context,
-   call `poll()`; otherwise register the descriptors and timeout with your event
-   loop, suspend the context, and return the events when the loop resumes it.
-3. Separate per-request engine state: one `php_request_context` per request in
-   flight (see REQUEST-CONTEXT.md and EXTENSION-AUTHORS.md). Without that,
-   overlapping requests see each other's globals, ini settings and extension
-   state.
-4. Keep applications honest: request data must not live in statics, globals or
-   shared singletons while another request can run.
-
-`reactphp-experiment/` is a complete small example: `reactio.c` is the handler
-(about 100 lines), `scheduler.php` is the part that talks to ReactPHP.
-
-## Process wide, shared by all threads
-
-The embedder contract, for ZTS builds with several PHP threads:
-
-- `php_io_wait_handler` is one pointer for the process. Install it once, before
-  the PHP threads start, with `php_io_wait_set_handler()`. A debug ZTS build
-  asserts when another thread installs a different one.
-- The handler is called from any PHP thread. It must be safe to call from all of
-  them and must find the calling thread's own scheduler itself, for example through
-  a thread-local pointer; it is given no context argument.
-- The offload helper pool (`php_offload_run()`, `php_offload_set_max_threads()`) is
-  process wide too, shared by all threads. Set its size once, before the PHP
-  threads start. `flock` and `waitpid` poll through the hook and hold no helper
-  thread.
-
-## Threads that are not request threads
-
-The handler is one pointer for the process, so it is also called by PHP threads
-that the runtime knows nothing about: the threads of an extension that runs PHP
-code in a thread of its own (ext-parallel is the common one, see BLOCKING-IO.md),
-or any helper that calls `sleep()`, curl or a socket function from its own
-engine. Such a thread has no scheduler and no request to suspend. The rules:
-
-- The handler must behave as `poll()` for a thread it has no context for. The
-  scheduler's `php_scheduler_io_wait()` does: its state is thread local, a thread
-  without a scheduler has none.
-- `php_io_wait_can_yield()` is per thread. It asks an optional query, installed
-  once with `php_io_wait_set_can_yield_query()` (any thread may install it, it is
-  the same function each time); without a query it is true for every thread while a
-  handler is installed, as it was. The scheduler installs a query that is true for
-  the threads that have a scheduler (`php_scheduler_init()` was called in them).
-  An embedder with its own handler that cannot tell a request thread from a foreign
-  one has to install a query of its own, otherwise a foreign thread is offered a
-  helper thread of the pool (`php_offload_run()` would suspend a caller that cannot
-  be suspended, and runs the call on the pool instead of the caller) and a library
-  is put into non-blocking mode for nothing.
-- Code that calls the handler directly (`sleep`, `stream_select`, curl) does not need
-  the query; code that decides between a blocking and a yielding strategy, or that
-  uses `php_offload_run()`, `php_flock_yielding()` or `php_waitpid_yielding()`,
-  goes through `php_io_wait_can_yield()` and gets the plain blocking call in a
-  foreign thread.
-- Installing the same handler again is not a write. A runtime that installs the
-  handler itself while its loop runs must not take it away again under ZTS: another
-  thread may be about to call it (the scheduler leaves it installed under ZTS).
+- The provider and the additions' record are per thread. Under ZTS each PHP thread installs its own
+  (the scheduler does, in its own thread, while its loop runs). A thread that has none waits as the
+  core does.
+- The offload pool is process wide, shared by all PHP threads; set its size once, before the PHP
+  threads start. Helper threads are detached and are never stopped or joined.
+- A thread that is not a request thread (the threads of an extension that runs PHP in a thread of
+  its own, ext-parallel being the common one) has no provider; `php_io_can_yield()` is false
+  there, so call sites run their blocking versions and nothing is offloaded on its behalf.
 
 ## Who owns a wait
 
-There is one hook for the process, and a wait starts wherever PHP code happens to
-be running: in a request's own fiber, in a userland `Fiber` a request created, in
-an event loop's callback, in a thread that no scheduler knows. This section says
-who decides what happens to each of them. The evidence for it, with the commands,
-is in ECOSYSTEM-COMPATIBILITY.md; what was not run is marked there.
+A wait starts wherever PHP code happens to be running: in a request's own fiber, in a userland
+`Fiber` a request created, in an event loop's callback, in a thread no scheduler knows. This
+section says who decides what happens to each.
 
-### 1. One owner of the hook, by name
+### 1. One provider per thread
 
-A runtime that wants to suspend callers takes the hook with
-`php_io_wait_claim(owner, handler, can_yield)` and gives it back with
-`php_io_wait_release(handler)`. `php_io_wait_owner()` names the holder.
+A second `php_io_hooks_register()` fails and changes nothing; a provider registered through the
+additions can be named with `php_io_hooks_owner()`. The scheduler's own check: when it finds
+another provider installed on the thread it throws an `Error` ("Requests cannot run side by side:
+the IO provider is owned by ..., not by the scheduler") from `php_scheduler_handle_request()`, so
+a pool with `worker.concurrency` above 1 fails at the first request of the script instead of
+running two owners [test: `worker-async-hook-owner.phpt`].
 
-- The claim succeeds when nobody holds the hook, or when the same handler does.
-- It returns `false` and changes nothing when another handler is installed. The
-  caller then does not run requests side by side and says who holds the hook: the
-  scheduler of `main/php_scheduler.c` throws an `Error` from
-  `php_worker_handle_request()` ("Requests cannot run side by side: the IO wait hook
-  is owned by ..."), so a pool with `worker.concurrency` above 1 fails at the first
-  request of the script instead of running with two handlers.
-- The `can_yield` query is part of the claim. It belongs to the handler it was
-  claimed with and goes away with it.
-- `php_io_wait_set_handler()` still works for an embedder that installs one handler
-  once at startup. It names nobody, replaces another unnamed handler as before,
-  but never takes the hook from an owner that claimed it by name: it raises an
-  `E_CORE_WARNING` and returns `false`. `php_io_wait_set_handler(NULL)` clears it.
-- Writing `php_io_wait_handler` directly (the extension in `reactphp-experiment/`
-  does) bypasses all of this and is not supported next to another owner.
+The Scheduler ABI of php-src PR 22561 has the same shape (one scheduler per process, a second
+registration is refused) [read from its source, not run]. If it lands, whichever module registers
+the ABI scheduler would have to be the one provider too; splitting the two between modules would
+have the engine switch a coroutine while the other owner parks a fiber.
 
-The Scheduler ABI of php-src PR 22561 has the same shape: one scheduler per
-process, and a second `zend_async_scheduler_register()` gets a warning naming the
-first and returns `false`. If it lands, the module that registers the ABI
-scheduler is the owner of the hook too, and its handler suspends through the ABI.
-Do not split the two between modules: the engine would switch a coroutine while
-the other owner parks a fiber. The PR was not built for this document, so this is
-read from its source (`Zend/zend_async_API.c`) and not run.
-
-### 2. What the owner does with each caller
-
-The handler gets no context argument. The scheduler decides from the state of
-the calling thread:
+### 2. What the scheduler does with each caller
 
 | Where the wait starts | What happens | Test |
 |---|---|---|
-| a request's own fiber, in a thread with a scheduler | the request is set aside, others run; it continues when its descriptors are ready or its timeout has passed | `worker-async-overlap.phpt` |
-| a userland `Fiber` (or a Fiber in a Fiber) created by a request | the same: the whole chain under the request's fiber is set aside as one unit, and continues inside the `Fiber`. The Fiber stays `running` for the engine meanwhile, so another request that calls `resume()` on it gets a `FiberError`. Fibers of one request do not wait side by side: the request is the unit | `worker-async-userland-fiber.phpt` |
-| an event loop that runs inside a request (Revolt, ReactPHP) | its waits (`stream_select()`, the Poll API, curl) reach the hook like any other and set the request aside. Only one request per thread can be inside such a loop at a time (see ECOSYSTEM-COMPATIBILITY.md) | experiments 1 and 2 there |
-| the script outside a request (boot, between two requests, shutdown) | `poll()` | [no test of a wait there] |
-| a thread without a scheduler (ext-parallel, a helper thread) | `poll()`; `php_io_wait_can_yield()` is false there | `worker-parallel-*.phpt` |
-| fiber switching is blocked (tick functions, pcntl signal handlers, fiber shutdown) | `poll()`; the debug log says so once per request (`wait_not_yielding`) | [no test of a wait there] |
-| a request that is being unwound (client gone, `request_terminate_timeout`) | `poll()` | `worker-async-client-abort.phpt`, `worker-async-terminate-once.phpt` (a Fiber parked in a hooked call at that moment: experiment 2 in ECOSYSTEM-COMPATIBILITY.md, no test) |
-| another owner holds the hook | the scheduler does not start; nothing is overlapped | `worker-async-hook-owner.phpt`, `ext/zend_test/tests/io_wait_claim.phpt` |
+| a request's own fiber, in a thread with a scheduler | the request is set aside, others run; it continues when its descriptors are ready or its deadline has passed | `scheduler_provider_waits.phpt`, `worker-async-overlap.phpt` |
+| a userland `Fiber` created by a request | the same: the chain under the request's fiber is set aside as one unit. The Fiber stays `running` for the engine meanwhile, so another request that calls `resume()` on it gets a `FiberError`. Fibers of one request do not wait side by side | `worker-async-userland-fiber.phpt` |
+| an event loop that runs inside a request (Revolt, ReactPHP) | its waits (`stream_select()`, curl, sockets) reach the provider like any other and set the request aside. Only one request per thread can be inside such a loop at a time (`ECOSYSTEM-COMPATIBILITY.md`, measured on the earlier layout) | experiments 1 and 2 there |
+| the script outside a request (boot, between two requests, shutdown) | `UNSUPPORTED`: the core waits itself. While the scheduler finishes a response, a wait for `POLLOUT` outside a request fails at once with `ETIMEDOUT` so that a client that does not take the rest of its response is dropped | [no test of a wait at boot]; `scheduler_finish_wait_fails.phpt` for the finish case |
+| a thread without a scheduler (ext-parallel, a helper thread) | no provider: the core waits; `php_io_can_yield()` is false | `worker-parallel-thread-io.phpt`, `worker-parallel-offload.phpt` |
+| fiber switching is blocked (tick functions, pcntl signal handlers, fiber shutdown) | `UNSUPPORTED`: the core waits; `wait_not_yielding` is told once per request | [no test of a wait there] |
+| a request that is being unwound (client gone, `request_terminate_timeout`, script end) | the wait fails with `ECANCELED` and the unwind exception pending, and so does every later wait of that request | `scheduler_abort_not_catchable.phpt`, `scheduler_abort_swallowed.phpt`, `worker-async-client-abort.phpt`, `worker-async-terminate-once.phpt` |
+| another provider holds the thread | the scheduler does not start; nothing is overlapped | `worker-async-hook-owner.phpt` |
 
 ### 3. A second runtime in the same process
 
-A second runtime cannot take the hook. It has three honest choices:
+A second runtime cannot take the thread's provider. Its honest choices:
 
-1. Run in a thread that has no scheduler. The hook is `poll()` there and nothing
-   else is needed.
-2. Run on stacks the engine does not know (coroutines with their own stacks, as
-   Swoole and Swow have) inside `zend_fiber_switch_block()` /
-   `zend_fiber_switch_unblock()`. The scheduler checks
-   `zend_fiber_switch_blocked()` and polls instead of switching; the engine uses the
-   same switch for tick functions and signal handlers. Without it a wait on such a
-   stack would save `EG(current_fiber_context)`, which that runtime does not
-   maintain, and resume the wrong stack. Read from the code
-   (`php_scheduler_io_wait()`); not run with ext-swoole or ext-swow.
-3. Own the hook instead (claim it), and not run the FPM scheduler.
+1. Run in a thread that has no scheduler. Waits are the core's there and nothing else is needed.
+2. Run on stacks the engine does not know (coroutines with their own stacks, as Swoole and Swow
+   have) inside `zend_fiber_switch_block()` / `zend_fiber_switch_unblock()`. The scheduler checks
+   `zend_fiber_switch_blocked()` and answers `UNSUPPORTED` instead of switching; the engine uses the
+   same switch for tick functions and signal handlers. Without it a wait on such a stack would save
+   `EG(current_fiber_context)`, which that runtime does not maintain. Read from the code; not run
+   with ext-swoole or ext-swow.
+3. Own the provider instead: register its own and not run the FPM scheduler.
 
-Swoole and Swow replace function and stream handlers and switch their own stacks;
-they do not call `php_io_wait_handler`, so the two do not meet at the hook, they
-meet at the process (see above for the stacks) [unverified].
+Swoole and Swow replace function and stream handlers and switch their own stacks; they do not
+call the IO hooks API, so the two do not meet at the provider [unverified].
 
 ### 4. What is guaranteed
 
-- Every call site that waits has the semantics of `poll()` and works with no
-  handler at all. A handler can always answer with `poll()`'s result, and may
-  return early with 0.
-- A thread or context the owner cannot suspend gets `poll()`; it is never
-  suspended by a handler that does not own it.
-- A wait set aside by the scheduler is resumed on the same stack, and the request's
-  engine state (including `EG(active_fiber)` and the VM stack of a userland Fiber)
-  is the one it left.
-- One owner at a time: a second claim fails with the owner's name; a release by
-  a non-owner does nothing.
+- Every call site that waits works with no provider at all.
+- A thread or context the owner cannot suspend gets the core's wait; it is never suspended by a
+  provider that does not own it.
+- A wait set aside by the scheduler is resumed on the same stack, with the request's engine state
+  (including `EG(active_fiber)` and the VM stack of a userland Fiber) as it left it.
+- One provider per thread at a time; a second registration fails.
 
 ### 5. What is not guaranteed
 
-- That an application is safe for overlapping requests, or that a library that
-  keeps one process wide state (a `{main}` suspension, a connection, a loop)
-  behaves with two requests inside it. Revolt and Amp do not: a second request
-  that suspends while another is inside the loop fails with an `Error`.
-- That a loop leaves nothing behind. Callbacks registered by one request run in
-  the next one that waits (ECOSYSTEM-COMPATIBILITY.md, experiment 2).
-- That a waiting request is not made to run other requests' work by the engine:
-  the garbage collector and its roots are shared by the requests of a thread.
+- That an application is safe for overlapping requests, or that a library that keeps process wide
+  state (a `{main}` suspension, a connection, a loop) behaves with two requests inside it. Revolt
+  and Amp do not: a second request that suspends while another is inside the loop fails with an
+  `Error`.
+- That a loop leaves nothing behind. Callbacks registered by one request run in the next one that
+  waits.
+- That a waiting request is not made to run other requests' work by the engine: the garbage
+  collector and its roots are shared by the requests of a thread.
 
-## What the hook does not do
+## What it does not do
 
-It does not preempt CPU-bound code, and it does not make an application safe
-for overlapping requests. It only turns waiting into a place where another
-request can run.
+It does not preempt CPU-bound code, and it does not make an application safe for overlapping
+requests. It turns waiting into a place where another request can run. The userland `Io\Hooks`
+API, the Ring and the pull request's other userland classes are not part of this tree
+(`PR23997-COMPARISON.md`).

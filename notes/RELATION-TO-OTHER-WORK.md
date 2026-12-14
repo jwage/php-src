@@ -1,6 +1,6 @@
 # Relation to other work
 
-This page says how the FPM worker mode, the scheduler and the IO wait hook
+This page says how the FPM worker mode, the scheduler and the IO provider API
 relate to work that already exists in php-src or around it, and what this work
 deliberately does not do. It is written for reviewers who ask "does this overlap
 with X?".
@@ -20,9 +20,9 @@ on `fpm-async`, not on this branch.
 
 | Work | What it is | Overlap with this work | What this work does about it |
 |---|---|---|---|
-| `Io\Poll` and `main/poll/` (Polling API RFC) | Readiness polling: epoll, kqueue, event ports, WSAPoll, poll backends, internal C API and a userland API | Both wait for descriptors. The hook's handler has the shape of `poll()`; `Io\Poll` is a backend API | Does not replace it. Makes `Io\Poll\Context::wait()` yield under the hook for two backends (below) |
+| `Io\Poll` and `main/poll/` (Polling API RFC) | Readiness polling: epoll, kqueue, event ports, WSAPoll, poll backends, internal C API and a userland API | Both wait for descriptors. The IO provider takes typed operations (poll is one); `Io\Poll` is a backend API | Does not replace it. Makes `Io\Poll\Context::wait()` yield under the hook for two backends (below) |
 | php-src PR 22538, signal handlers before restarting syscalls | Engine change so PHP signal handlers run before an interrupted syscall is restarted | A runtime that suspends in IO needs signals handled at the wait | Not used, not required by the code here. Interaction with signals during waits is [unknown] |
-| Upstream "IO hooks" work | Announced on the mailing list; no RFC page found | Same problem as `php_io_wait_handler` | Shape upstream is [unknown]. This branch's hook is one function pointer; see below |
+| Upstream "IO hooks" work (php-src PR 23997) | A draft pull request with an RFC page (`wiki.php.net/rfc/io_hooks`, read 2026-12-13) | Same problem; this work is built on its API | See `PR23997-COMPARISON.md` and `UPSTREAM-SYNC.md` |
 | Scheduler ABI RFC and php-src PR 22561 | Engine notification points so an extension can register a scheduler for coroutines | Both put a scheduler between the engine and IO | `main/php_scheduler.c` is a separate, SAPI-neutral scheduler that does not use that ABI. Whether they can share code is [unknown] |
 | True Async RFC (canceled) and its engine API RFC | Userland coroutines, scopes, cancellation, reactor | Overlap only in goal (many requests per process) | No userland API, so none of its API questions apply here |
 | ext-parallel | Threads with their own engine, ZTS | Different mechanism (threads, not fibers) | Tested alongside: a request can hand blocking work to a thread and poll for it |
@@ -51,9 +51,9 @@ waits, which `Io\Poll`'s context object (add, modify, wait on a set that lives
 across calls) does not do.
 
 What this work changes in it (4 files, 54 lines added, 2 removed against the base
-[code]): when a handler is installed and the caller can give way
-(`php_io_wait_can_yield()`), `Io\Poll\Context::wait()` with a non-zero timeout waits through
-the handler instead of blocking the child.
+[code]): when a provider is installed and the caller can give way
+(`php_io_can_yield()`), `Io\Poll\Context::wait()` waits through
+the provider instead of blocking the child (on `topic/fpm-worker` and above; `REVIEW-DEFERRED.md` D5 says the opposite and is not reconciled).
 
 - **epoll backend**: the wait is made on the epoll descriptor itself (readable when
   events are pending) through the handler, then the pending events are fetched
@@ -79,12 +79,11 @@ draft on 2026-12-12) named as a prerequisite. No RFC page for IO hooks was found
 The details of that design are [unknown] to this work, so nothing here claims
 compatibility with it.
 
-What this branch has [code]: one process-wide pointer, `php_io_wait_handler`
-(`main/php_network.h`), with `poll()` semantics, installed through
-`php_io_wait_set_handler()`; helper functions `php_io_wait()`,
-`php_pollfd_for_yielding()`, `php_io_wait_can_yield()`; and a helper-thread pool
+What this branch has [code]: the typed-operation API of php-src PR 23997 (`php_io_run()`, a provider
+installed per thread with `php_io_hooks_register()`), our additions (`php_io_hooks_ext_register()`,
+`php_io_can_yield()`, `php_io_hooks_owner()`), and a helper-thread pool
 (`php_offload_run()`, `php_offload_run_copy()`) for calls that cannot be polled.
-With no handler installed each call falls back to the call it replaced. The
+With no provider installed each call falls back to the call it replaced. The
 contract is in `IO-HOOK.md`; the list of places that use it is
 `SUSPENSION-POINTS.md`.
 
@@ -190,7 +189,7 @@ requests took 0.87 s, served one at a time [ran].
 **As an ABI provider.** A 278-line throwaway provider (10 of 22 slots; a fiber per
 coroutine, a poll loop shaped like `php_scheduler.c`, per-coroutine state swap) ran five
 overlapping 100 ms waits in 101 ms and woke an fd wait [ran]. It does not use
-`php_io_wait_claim()` (our hook API and their ABI header are on different branches), would
+`php_io_hooks_ext_register()` (our IO API and their ABI header are on different branches), would
 not pass the core's 115 tests and leaves a 16-byte debug-build leak. A provider passing
 those tests is about the size of the reference (about 2,200 lines) [read].
 

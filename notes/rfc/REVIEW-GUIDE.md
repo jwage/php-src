@@ -1,6 +1,6 @@
 # Reviewing these drafts
 
-The files `01-io-wait-hook.md` to `06-parallel-compat.md` are drafts of proposals for php-src.
+The files `01-io-hooks.md` to `06-parallel-compat.md` are drafts of proposals for php-src.
 They are not posted to the internals list and are not RFCs yet. This page says what feedback
 is useful, how to read the claims in them, and what is decided and what is open. Comments
 can go on the pull request that holds this branch or on the pull requests of the topic

@@ -1,6 +1,6 @@
 # Writing an extension that works in worker and async worker mode
 
-> **Status 2026-12-14.** This document was written for the earlier IO hook design (`php_io_wait()` with a `poll()`-shaped handler, claimed by name, abort through `zend_bailout()`). The IO layer has since been rebuilt on the API of php/php-src pull request 23997 (typed operations, `php_io_run()`, a provider). Function names, signatures, the ownership rule and the cancellation rule below are out of date and have not been rewritten; see `README.md` ("Old names and new") and `BRANCHES.md`. Parts about request state, the scheduler's behaviour and FPM worker mode are unchanged. The earlier design is kept on the `archive/own-hook-*` branches.
+Updated 2026-12-14 for the IO layer on the API of php/php-src pull request 23997 (`IO-HOOK.md`). Names are those of `main/php_io_hooks.h`, `main/php_io_hooks_ext.h` and `main/php_offload.h`.
 
 Worker mode does not run `RINIT` and `RSHUTDOWN` for each request: the child
 boots once. Async mode also switches between requests while they wait. An
@@ -100,33 +100,56 @@ fields only at the end and keep zero as "not set".
 
 ## 3. Wait without holding the child
 
-The hook is process wide, and so is the helper pool behind `php_offload_run()`. A
-runtime installs the handler once with `php_io_wait_set_handler()`, before its PHP
-threads start; the handler is called from every PHP thread and must find the
-calling thread's scheduler itself (a thread-local pointer, say; `php_scheduler_io_wait()`
-does), because it gets
-no context argument. The pool (`php_offload_set_max_threads()`) is shared by all
-threads; `flock` and `waitpid` poll through the hook and hold no helper thread.
-A debug ZTS build asserts when a second thread installs a different handler.
+There is one IO provider per PHP thread, installed by whoever runs the thread (the scheduler does,
+for FPM async mode) with `php_io_hooks_ext_register()`. An extension does not register a
+provider; it describes its waits as operations, and the provider decides what to do with them.
+Without a provider the same calls wait as plain code does. The helper pool behind `php_offload_run()`
+is process wide (`php_offload_set_max_threads()` is for the runtime to call, before its threads
+start); `flock` and `waitpid` pause with a Timer operation and hold no helper thread. A thread
+that no scheduler runs has no provider and `php_io_can_yield()` is false there.
 
 A call that waits for the network or a file should let other requests run.
 
 - PHP streams already do. Use them when you can.
-- For your own sockets or a client library with a non-blocking interface, wait on
-  the descriptor with `php_io_wait(fd, events, timeout_ms)` instead of `poll()`.
-  Without a worker it is a plain poll. `php_io_wait_can_yield()` tells you whether
-  it can run something else, so that you can choose the non-blocking interface only
-  then. `ext/pgsql/php_pgsql_async.h` and `ext/sockets/sockets.c` show both.
+- For your own sockets or a client library with a non-blocking interface, wait on the descriptor
+  with `php_io_poll()` (pass `NULL` as the stream for a descriptor no stream owns) instead of
+  `poll()`; `php_io_poll_ex()` takes the handle of a registrant that is not a stream. For other
+  calls use the wrappers of the same family: `php_io_recv()`, `php_io_send()`, `php_io_connect()`,
+  `php_io_accept()`, `php_io_sleep()`, `php_io_waitpid()`, `php_io_getaddrinfo()`. Deadlines are
+  absolute (`php_deadline`, built with `php_io_deadline_from_ms()` and the like); a provider that
+  wakes early with nothing ready is a wakeup, not a timeout, so wait again until the deadline.
+  `php_io_can_yield()` tells you whether the caller can be parked now, so that you choose the
+  non-blocking interface only then. `ext/pgsql/php_pgsql_async.h` and `ext/sockets/sockets.c` show
+  both.
 - For a call that cannot be made non-blocking (a name lookup, a library function),
-  `php_offload_run(fn, arg)` runs it on a helper thread. A call that can wait for
-  a long time (another request or a process decides when it ends) must not use up
-  the small pool: poll it with a pause (see `php_flock_yielding()`) or use
-  `php_offload_run_copy()`. `fn`
-  must use plain C only: no Zend allocator, no PHP errors, no globals. Copy what
-  it needs into `arg` first.
+  `php_offload_run(fn, arg)` runs it on a helper thread while the caller is parked. A call that can
+  wait for a long time (another request or a process decides when it ends) must not use up the
+  small pool: poll it with a pause (see `php_flock_yielding()`) or use `php_offload_run_copy()`
+  (the job works on a copy and is abandoned, with a callback, if the request is torn down).
+  `fn` must use plain C only: no Zend allocator, no PHP errors, no globals. Copy what it needs into
+  `arg` first. Both return false when the wait was cancelled: the exception is pending and the
+  output is not to be read.
+- Persistent connections: where `php_io_can_yield()` is true, do not share one between requests
+  that can be suspended in the middle of a conversation (the core opens a normal connection for
+  `pfsockopen`, `pg_pconnect` and PDO persistent for that reason).
 
-If none of these fits, say so in the extension's documentation: such a call holds
-every request of the child while it runs.
+### Cancellation
+
+A wait can be cut short: the request is being aborted, a time limit expired, the client left. The
+call then returns its failure value with `errno == ECANCELED` and an exception (the unwind
+exception of `exit()`) pending. What to do, in this order:
+
+1. Check right after the call, before anything changes `errno`: `php_io_failed_by_exception(ret)`
+   (or `ret < 0 && errno == ECANCELED && EG(exception)`).
+2. Release what you hold (locks, buffers, the library's connection state; close a connection that
+   is in the middle of a command instead of waiting for the server).
+3. Return failure.
+4. Do not retry, do not treat it as a timeout, do not raise a warning or an error of your own.
+   The exception is the report; a second message hides it.
+
+Nothing may be locked across a wait that can be cancelled without a path that unlocks it. Do not
+use `zend_bailout()` for your own cancellation inside a provider. A wait made while an exception
+is already pending fails at once, so a loop that waits again after catching nothing ends.
 
 ## 4. The check for blocking calls
 
@@ -137,7 +160,8 @@ libpq, libmysqlclient and so on), and compares them with
 `sapi/fpm/tests/check-blocking-io-allowlist.php`. Every call site has a row there
 with a class and a reason:
 
-- `HOOKED`: waits through `php_io_wait()` or a helper built on it.
+- `HOOKED`: waits through an IO operation (`php_io_poll()` and the other wrappers) or a helper built on it.
+  (The tool and its allowlist still use the names of the earlier design; see `README.md`.)
 - `THREAD`: runs on a helper thread (`php_offload_run[_copy]()`).
 - `CANNOT BLOCK`: cannot wait for anything outside the process.
 - `LISTED`: blocks, and `BLOCKING-IO.md` says so.
@@ -148,7 +172,7 @@ another tree). It exits 1 for a call that no row accounts for, for a row that
 matches nothing (stale), and for a row whose call count is no longer right. Run it
 on the tree with all topics merged: a branch without its siblings lacks some of the
 code the rows name. When you add an extension that does IO, make the new calls wait
-through the hook, or add rows that say why they need not; do not widen a pattern to
+through the IO wrappers, or add rows that say why they need not; do not widen a pattern to
 silence the check.
 
 ## 5. Waiting for work that your own threads do, and running PHP in a thread
@@ -157,20 +181,20 @@ An extension that hands work to threads of its own (ext-parallel's `Runtime`, a
 thread pool for a library) and lets the request wait for the result has two
 problems in async mode, both about the waiting request, not the thread.
 
-**The wait must go through the hook.** `pthread_cond_wait()` on the thread's result
+**The wait must go through the provider.** `pthread_cond_wait()` on the thread's result
 holds the whole child: the scheduler is not told, and the other requests of the
 thread stop for as long as the work takes (measured with ext-parallel: three
 `Future::value()` on 400 ms tasks take 1.2 s). Ways to do it, cheapest first:
 
 1. *Let the user poll.* A cheap `done()` that never blocks, and `usleep()` in a
-   loop, gives way through the hook with no change to the extension.
+   loop, gives way through the provider with no change to the extension.
    BLOCKING-IO.md ("Running blocking code in parallel threads") has the numbers:
    the cost is the pause (latency) and a few microseconds of CPU per poll.
 2. *Wait in `php_offload_run()`.* `value()` can run the condition-variable wait on a
    helper thread of the pool while the request is suspended:
 
    ```c
-   if (php_io_wait_can_yield()) {
+   if (php_io_can_yield()) {
        php_offload_run(wait_fn, &wait);   /* wait_fn: lock, pthread_cond_wait, unlock; plain C */
    } else {
        /* the blocking wait it has now */
@@ -187,7 +211,7 @@ thread stop for as long as the work takes (measured with ext-parallel: three
    on elsewhere).
 3. *A waker descriptor.* Give the object something the scheduler can poll: an
    `eventfd` (Linux) or a pipe that the finishing thread writes to, and wait with
-   `php_io_wait(fd, POLLIN, timeout_ms)`. No helper thread, no latency beyond the
+   `php_io_poll(NULL, fd, POLLIN, &deadline)` (a `php_deadline`). No helper thread, no latency beyond the
    scheduler's, any number of waiters. Sketch of the contract an extension needs
    (not in php-src: nothing in the tree would use it, and an extension has to
    change to call it either way):
@@ -196,10 +220,13 @@ thread stop for as long as the work takes (measured with ext-parallel: three
    /* in the waiter, request thread */
    lock(obj);
    while (!obj->ready) {
-       if (!php_io_wait_can_yield()) { cond_wait(obj); continue; }
+       if (!php_io_can_yield()) { cond_wait(obj); continue; }
        obj->waker_fd = ensure_waker(obj);     /* created once, closed with obj */
        unlock(obj);
-       php_io_wait(obj->waker_fd, POLLIN, -1);  /* the request is set aside */
+       int ret = php_io_poll(NULL, obj->waker_fd, POLLIN, &infinite);  /* the request is set aside */
+       if (php_io_failed_by_exception(ret)) {
+           return;                              /* cancelled: nothing locked, no retry */
+       }
        drain(obj->waker_fd);
        lock(obj);
    }
@@ -209,7 +236,7 @@ thread stop for as long as the work takes (measured with ext-parallel: three
    lock(obj); obj->ready = true; cond_broadcast(obj); if (obj->waker_fd >= 0) write(obj->waker_fd, &one, 8); unlock(obj);
    ```
 
-   `php_io_wait()` can bail out (the request is being torn down): nothing may be
+   The wait can be cancelled (the request is being torn down): nothing may be
    locked across it, and the descriptor must belong to an object that outlives the
    thread's write, as above. Do the same for the destructor that joins a thread
    (a `Runtime` with a running task), which otherwise blocks the child.
@@ -217,9 +244,8 @@ thread stop for as long as the work takes (measured with ext-parallel: three
 **A PHP thread of your own is not a request thread.** If the extension runs PHP in
 a thread (it calls `php_request_startup()` and executes user code there):
 
-- The IO wait handler is called from that thread too and is `poll()` there;
-  `php_io_wait_can_yield()` is false (see IO-HOOK.md, "Threads that are not request
-  threads"). A thread that uses a scheduler-aware API (`php_offload_run()`,
+- That thread has no IO provider (the provider is per thread), so its waits are the core's own and
+  `php_io_can_yield()` is false (see IO-HOOK.md, "Process wide, per thread"). A thread that uses a scheduler-aware API (`php_offload_run()`,
   `php_flock_yielding()`) runs the call itself; it never uses the pool.
 - Do not copy `SG(server_context)` from the request into the thread. It is the
   request's connection and belongs to the request's thread, a request can be over and
@@ -240,7 +266,7 @@ a thread (it calls `php_request_startup()` and executes user code there):
 - Is the state shared on purpose? Register it with `PHP_REQUEST_STATE_SHARED`, so it is
   documented.
 - Is there a `poll`, `select`, blocking `recv`/`connect` or a library call that waits?
-  Use `php_io_wait` or `php_offload_run`.
+  Use `php_io_poll` (or another wrapper) or `php_offload_run`, and handle a cancelled wait (section 3).
 - Does it keep a connection in a global and share it? Under concurrency two
   requests must not use one connection at once.
 - Test it with two overlapping requests: `sapi/fpm/tests/worker-async-*.phpt`.

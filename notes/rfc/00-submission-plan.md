@@ -14,7 +14,7 @@ IO hook of our own: the core is lifted at a pinned commit, our call sites are wr
 our additions are a separate layer (`BRANCHES.md`, `UPSTREAM-SYNC.md`). The review pull
 requests on the fork are numbered as in `BRANCHES.md` (1 core, 14 additions, 3, 5, 15 to 21
 call sites, 2 request state, 7 scheduler, 8 FPM worker, 9 threads, 10 parallel, 12 combined,
-13 these notes). The text of `rfc/01-io-wait-hook.md` and the contact drafts below describe
+13 these notes). `rfc/01-io-hooks.md` was rewritten for this layout; the contact drafts below describe
 the earlier hook and have not been rewritten; where a sentence here conflicts with
 `BRANCHES.md`, `BRANCHES.md` is current. Which form piece 1 takes (a pull request on top of
 23997's work, or after it) is not decided and depends on what the PR author wants.
@@ -79,7 +79,7 @@ Suggested order in time (all dates are targets, not promises):
 
 | # | Piece | Branch | Depends on | Form | Draft |
 |---|---|---|---|---|---|
-| 1 | IO operations on the API of 23997: lifted core, additions (can-yield, helper pool), call sites | io-hook, io-additions, io-streams, io-files, io-sockets, io-dns, io-process, io-time-select, io-ftp, io-curl, io-pgsql (PRs 1, 14, 3, 15 to 21, 5) | none; builds on 23997's API | undecided: depends on the state and wishes of the PR author. A PR plus internals post is the likely form; RFC text for the earlier design exists (`01` Part D, out of date) | `01-io-wait-hook.md` (earlier design) |
+| 1 | IO operations on the API of 23997: lifted core, additions (can-yield, helper pool), call sites | io-hook, io-additions, io-streams, io-files, io-sockets, io-dns, io-process, io-time-select, io-ftp, io-curl, io-pgsql (PRs 1, 14, 3, 15 to 21, 5) | none; builds on 23997's API | undecided: depends on the state and wishes of the PR author. A PR plus internals post is the likely form; RFC text for the earlier design exists (`01` Part D, out of date) | `01-io-hooks.md` (earlier design) |
 | 2 | Request state registry, worker lifecycle | request-state | none in code, but its branch is based on `topic/io-all` (a CI base) | RFC (C API only, so a PR is allowed by the unverified 2025 policy, but 27 extensions change and it needs a sponsor) | `02-request-state-registry.md` |
 | 3 | SAPI-neutral scheduler | worker-scheduler | 1, 2 | not alone; a section of 4 | `03-worker-scheduler.md` |
 | 4 | FPM worker mode and async worker mode | fpm-worker | 1, 2, 3 | RFC (new PHP function in FPM, new pool directives: user-facing) | `04-fpm-worker-mode.md` |

@@ -53,7 +53,7 @@ branches on 2026-12-14.
 | D2 | Provider that outlives the request | **Not implemented.** The worker is one engine request, so the provider can be installed from the worker entry and removed at its end, per thread under ZTS. `PHP_IO_HOOKS_EXT_F_PERSISTENT` is reserved and `php_io_hooks_ext_register()` refuses it. Revisit if a SAPI runs many engine requests per thread. |
 | D3 | Selector for the non-blocking libpq path | `ext/pgsql` and `ext/pdo_pgsql` select it with `php_io_can_yield()` (the additions layer), not with "a provider is installed". |
 | D4 | `php_network_gethostbyname()`: keep `gethostbyname_r` or replace it | `gethostbyname_r` stays in `main/network.c`; the lookup goes through the provider (GetAddrInfo / GetNameInfo) or an offload to a helper thread. A separate commit reports the resolver error in `h_errno` and can be dropped if a strict no-change is preferred. |
-| D5 | `Io\Poll\Context::wait()` through the provider | **Not yielding.** It follows the pull request, which leaves it as the provider's own wait. See the limitations below. |
+| D5 | `Io\Poll\Context::wait()` through the provider | **Documented as not yielding; the code on `topic/fpm-worker` and above yields (commit af7184f3f0, test `poll_wait_scheduler.phpt`).** The two disagree and the intent is not recorded. See the limitations below. |
 | D6 | Curl | The pull request's engine (`curl_multi_socket_action` plus one Any operation) is lifted and built on this tree's core (`topic/io-curl`). |
 | D7 | Shared helpers across branches | Resolved by grouping into themed branches: `ext/sockets` message calls and IPv6 names are in `io-sockets`; `mail()` and the reaper are in `io-process`; pgsql is one branch on `io-additions`. |
 | D8 | `io-select` as one branch or three | One branch, `io-time-select`: the sleep functions, `php_select_yielding()` and its three callers (`stream_select()`, `socket_select()`, `mysqli_poll()`). |
@@ -65,7 +65,7 @@ round; *Open question* = needs a decision from reviewers.
 
 | Item | Kind | Detail |
 |---|---|---|
-| `Io\Poll\Context::wait()` does not yield | Limitation | A script that runs its own event loop on `Io\Poll` blocks the thread in `wait()` under a scheduler. Same policy as the pull request. An opt-in is possible later. |
+| `Io\Poll\Context::wait()` does not yield (per this row; contradicted by the code, see D5) | Limitation | A script that runs its own event loop on `Io\Poll` blocks the thread in `wait()` under a scheduler. Same policy as the pull request. An opt-in is possible later. |
 | The persistent-connection rule does not cover mysqli `p:` connections | Limitation | pdo and pgsql are covered. Needs a live server to test. |
 | Multi-host pgsql failover uses one connect deadline for all hosts | Limitation | libpq has no public call to move to the next host from outside. If the first host never answers, the attempt fails at the end of the whole `connect_timeout` budget without trying the next host. Hosts that refuse or fail are still skipped. |
 | Large objects (`pg_lo_*`) are not offloaded | Limitation | They stay on the query path. |

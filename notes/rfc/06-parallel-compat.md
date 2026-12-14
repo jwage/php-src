@@ -1,11 +1,10 @@
 # Piece 6: PHP threads started by an extension (ext-parallel) in worker mode
 
-> **Status 2026-12-14.** This document was written for the earlier IO hook design (`php_io_wait()` with a `poll()`-shaped handler, claimed by name, abort through `zend_bailout()`). The IO layer has since been rebuilt on the API of php/php-src pull request 23997 (typed operations, `php_io_run()`, a provider). Function names, signatures, the ownership rule and the cancellation rule below are out of date and have not been rewritten; see `README.md` ("Old names and new") and `BRANCHES.md`. Parts about request state, the scheduler's behaviour and FPM worker mode are unchanged. The earlier design is kept on the `archive/own-hook-*` branches.
-
-DRAFT. Not posted, not sent. Written 2026-12-13 from `topic/parallel-compat`
-(about +1,540/-6 on top of `topic/fpm-threads`: 22 files, of which 17 are tests; the
-non-test change is 52 added lines in `main/fastcgi.c`, `main/fastcgi.h` and
-`sapi/fpm/fpm/fpm_main.c`; 16 `worker-parallel-*.phpt` files).
+DRAFT. Not posted, not sent. Written 2026-12-13, updated 2026-12-14 for the IO layer rebuilt on
+the API of php/php-src pull request 23997 (per-thread providers; see `BRANCHES.md`). From
+`topic/parallel-compat` c54a83ca3c (23 files, +1,658/-17 on top of `topic/fpm-threads`
+433d3b7cbd; 17 `worker-parallel-*.phpt` files; the non-test change is `main/fastcgi.c` +21,
+`main/fastcgi.h` +6 and `sapi/fpm/fpm/fpm_main.c` +58/-17, plus `NEWS` and `UPGRADING.INTERNALS`).
 
 Tags: **verified** = confirmed by reading a public source or by a recorded run on the
 date given; **code** = true of the code at the named tip; **test** = covered by a named test
@@ -16,20 +15,16 @@ another project that are not verified are not in the body; they are collected un
 
 ## Verified against
 
-Date: 2026-12-13. Base `a994c624f0` (php-src master when the work began; later master commits are not merged in).
-Branch `topic/parallel-compat` tip 60f04d94ca (pushed; 22 files, +1,544/-6 on top of
-`topic/fpm-threads`). Integration `fpm-async` c4758cff73. Per-branch results ran at the
-earlier tip 8c661afab3. ext-parallel: upstream commit f8b0003 (not a "yield" variant).
-Not in the pushed tips (local commits, not pushed): `bd23809ffe` (zend_test builds on
-Windows without the POSIX-only hook), `62162031a3` (C11 atomics instead of GCC builtins for the
-lazy fiber page size, which the pushed patch writes with `__atomic_*`), `5815703a30` (macOS
-environment access in `proc_open`). Statements about Windows and macOS rest on reading, not
-on a build.
+Date: 2026-12-14. Base `a994c624f0`. Branch `topic/parallel-compat` c54a83ca3c (same tree as
+`fpm-async`). ext-parallel: upstream commit f8b0003 (not a "yield" variant), as recorded for the
+earlier runs. The test results below were recorded on the earlier layout (own IO hook) on
+2026-12-13 and have not been re-run on the rebuilt stack, except where `REVIEW-DEFERRED.md` says
+otherwise. Statements about Windows and macOS rest on reading, not on a build.
 
 | # | Claim | Tag | Basis |
 |---|---|---|---|
-| 1 | The non-test change is 52 added lines in `main/fastcgi.c`, `main/fastcgi.h`, `sapi/fpm/fpm/fpm_main.c` | code | `git diff --stat` of the branch |
-| 2 | The branch builds alone and passes: NTS `sapi/fpm/tests` 237 of 237; ZTS with `parallel.so` 271 of 271; `ext/zend_test` 177 of 178 (known failure) on both | verified | per-branch run 2026-12-13, debug builds; all 16 `worker-parallel-*` tests pass with ext-parallel |
+| 1 | The non-test change is `main/fastcgi.c` +21, `main/fastcgi.h` +6, `sapi/fpm/fpm/fpm_main.c` +58/-17 (and `NEWS`, `UPGRADING.INTERNALS`) | code | `git diff --numstat topic/fpm-threads...topic/parallel-compat` |
+| 2 | On the earlier layout the branch built alone and passed: NTS `sapi/fpm/tests` 237 of 237; ZTS with `parallel.so` 271 of 271; all `worker-parallel-*` tests passed with ext-parallel | verified (earlier layout) | per-branch run 2026-12-13, debug builds; not re-run on the rebuilt stack (the ext-parallel yield variant is not ported to the new API, `REVIEW-DEFERRED.md`) |
 | 3 | A foreign PHP thread does not write to the request's connection, read its FastCGI environment or use its FastCGI log in worker mode | test | `worker-parallel-*.phpt`, ZTS with ext-parallel only; skipped without it. No php-src-runnable test exists |
 | 4 | Under ThreadSanitizer 15 of these tests fail at shutdown for a reason that is not a defect | verified | SIGTERM `raise()` does not end the process under TSAN, so the child waits for `process_control_timeout` = 10 s; with 1 s, 13 of 15 pass (see `05`) |
 | 5 | The other TSAN failures of these tests (longjmp aborts) came from missing fiber annotations | verified | fixed by `fe7ddc82ae` in piece 5; `worker-parallel-terminate` and `-execution-time` were two of the eight tests that aborted with "can't find longjmp buf"; not re-run on c4758cff73 |
@@ -50,7 +45,7 @@ Not an RFC. It is a bug fix plus tests, and most of it cannot go into php-src as
   thread's output goes to the child's stderr [code]. This is a real hazard, not only a
   compatibility nicety: the connection belongs to its own thread and can already belong to
   another client.
-- All 16 `worker-parallel-*.phpt` files run an **external** extension (ext-parallel, third
+- All 17 `worker-parallel-*.phpt` files run an **external** extension (ext-parallel, third
   party, ZTS only [verified: working notes]) and skip without it. php-src CI does not build it, so
   those tests would never run there. **Recommended:** submit the fix with one test that does
   not need ext-parallel (not written yet, **gap**: a `zend_test` function that starts a PHP
@@ -79,7 +74,7 @@ written to the connection. Classic FPM keeps its behaviour.
 Documented in `UPGRADING.INTERNALS` ("a PHP thread that an extension starts ... is not a
 request thread") and `NEWS`.
 
-Tests: the 16 `worker-parallel-*.phpt` files in the branch need ext-parallel; the test
+Tests: the 17 `worker-parallel-*.phpt` files in the branch need ext-parallel; the test
 that does not (**gap**) is to be added.
 
 ## What the ext-parallel tests show (for the discussion, not as a claim about php-src)
@@ -91,14 +86,16 @@ inside a thread, `request_terminate_timeout`, fork and exec, reload and stop, th
 pgsql in a thread, and a request that outlives its runtime [test:
 `worker-parallel-{yield,yield-threads,blocking-wait,thread-io,execution-time,terminate,
 terminate-wedge,fork,ini,state,events,sync,pgsql,offload,outlive,shutdown}.phpt`]. Full ZTS
-`worker-*.phpt` with ext-parallel on the integrated tree, 2026-12-13: all 16 `worker-parallel-*`
+`worker-*.phpt` with ext-parallel on the integrated tree, 2026-12-13: all `worker-parallel-*` (16 files then)
 pass; `sapi/fpm/tests` 271 of 271 on the branch alone, 245 of 245 (39 skipped) as a normal
 user on c4758cff73 without it. Under ThreadSanitizer 15 of them fail at shutdown for a
 diagnosed, non-product reason (SIGTERM `raise()` under TSAN plus a 10 s
 `process_control_timeout`); see `05-fpm-threads.md`.
 
-Facts for extension authors (these are in `UPGRADING.INTERNALS`): the IO wait handler acts
-as `poll()` in a thread without a scheduler and `php_io_wait_can_yield()` is false there;
+Facts for extension authors (the provider part is in `UPGRADING.INTERNALS`): the IO provider is
+per thread, so a PHP thread that no scheduler runs has none: its waits are the core's own and
+`php_io_can_yield()` is false there, so the helper pool and the non-blocking client interfaces
+are not used on its behalf;
 the wait for a result held by a thread of the extension (`Future::value()`,
 `Channel::recv()`, a blocking `Events::poll()`) holds the whole child
 [test: `worker-parallel-blocking-wait.phpt`]; polling `done()` with `usleep()` yields
@@ -125,8 +122,8 @@ client's response.
 
 ## Relationship to Io\Poll and the Scheduler ABI RFC
 
-Not relevant to the fix itself. The tests rely on the hook acting as `poll()` in a thread
-without a scheduler (`01-io-wait-hook.md`). Nothing here depends on the Scheduler ABI.
+Not relevant to the fix itself. The tests rely on a thread without a scheduler having no IO
+provider and waiting as the core does (`01-io-hooks.md`, `03-worker-scheduler.md`). Nothing here depends on the Scheduler ABI.
 
 ## Open Questions during discussion (to be empty at the vote)
 

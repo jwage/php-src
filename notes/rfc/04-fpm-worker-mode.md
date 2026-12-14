@@ -77,7 +77,7 @@ worker.concurrency = 16        ; optional: up to 16 requests per child at once
 
 With `worker.concurrency` above 1 a child serves several requests at once, one fiber per
 request; a request gives way to the others only while it waits for IO that goes through the
-IO wait hook (sockets, streams, `sleep()`, curl, PostgreSQL and the other calls listed in
+IO provider of the thread (sockets, streams, `sleep()`, curl, PostgreSQL and the other calls listed in
 the header of `www.conf.in`). Application code stays synchronous: there is no `await`, no
 event loop and no new PHP API besides one function, `php_worker_handle_request()`, which
 exists only in the FPM SAPI and only for the script of a worker pool.
@@ -345,7 +345,7 @@ maintainers carry the review.
 - **Scheduler ABI RFC and php-src PR 22561** [verified: draft v0.9, PR open, 2026-12-12].
   FPM worker mode uses the scheduler of piece 3, which does not use that ABI. Both could
   exist; whether both can be active in one process is not known. If the ABI lands, the
-  question of which module owns the IO wait hook has to be settled with its author.
+  question of which module is the IO provider of a thread has to be settled with its author (a thread has one).
 
 ## Open Questions during discussion (to be empty at the vote)
 

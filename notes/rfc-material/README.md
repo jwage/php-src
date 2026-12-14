@@ -181,7 +181,7 @@ CPU at a high rate of short requests, more with more threads. See [ISOLATION.md]
 
 | Part | Files | Knows |
 |---|---|---|
-| IO wait hook | `main/php_network.h`, `main/network.c`, `main/php_offload.h`, `main/offload.c` | nothing about requests |
+| IO provider API and helper pool | `main/php_network.h`, `main/network.c`, `main/php_offload.h`, `main/offload.c` | nothing about requests |
 | Request state registry and contexts | `main/php_request_context.{c,h}`, one entry per module | what a request is, not who runs it |
 | Worker lifecycle (begin, end, abort, counters) | `main/php_worker.{c,h}` | no FastCGI, no fibers |
 | Scheduler: fibers, run queue, park and resume on an fd or deadline, the handler behind the hook, per thread | `main/php_scheduler.{c,h}` | no FastCGI, no process manager; the SAPI supplies `php_scheduler_ops` |

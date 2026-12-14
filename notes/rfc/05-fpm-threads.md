@@ -231,7 +231,7 @@ TSAN), 2026-12-13, on 43d299b208 with the patches below applied:
 
 Not directly relevant: this piece changes how many PHP threads a child runs, not how a
 request waits. The hook is installed once for the process before the threads start
-(`01-io-wait-hook.md`, claim of ownership), and each thread has its own scheduler
+(`01-io-hooks.md`, claim of ownership), and each thread has its own scheduler
 (`03-worker-scheduler.md`). The Scheduler ABI RFC [verified: draft v0.9, PR 22561 open,
 read 2026-12-12] does not mention a per-thread SAPI model that was found; whether a scheduler
 on it would run per thread is not known.

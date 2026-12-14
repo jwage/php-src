@@ -1,6 +1,6 @@
 # Design: one place that moves a request in and out of the process
 
-> **Status 2026-12-14.** This document was written for the earlier IO hook design (`php_io_wait()` with a `poll()`-shaped handler, claimed by name, abort through `zend_bailout()`). The IO layer has since been rebuilt on the API of php/php-src pull request 23997 (typed operations, `php_io_run()`, a provider). Function names, signatures, the ownership rule and the cancellation rule below are out of date and have not been rewritten; see `README.md` ("Old names and new") and `BRANCHES.md`. Parts about request state, the scheduler's behaviour and FPM worker mode are unchanged. The earlier design is kept on the `archive/own-hook-*` branches.
+Updated 2026-12-14: the IO parts describe the scheduler as a provider on the API of php/php-src pull request 23997 (`IO-HOOK.md`). The request state parts are unchanged.
 
 Status: built (`main/php_request_context.{c,h}`, `main/php_worker.{c,h}`,
 `main/php_scheduler.{c,h}`).
@@ -208,24 +208,24 @@ calls instead. Nothing in that repository was changed by this work.
 | `fa_take_exception()`, late exception, out of memory | `php_worker_take_exception()`, `php_worker_report_late_exception()`, `php_worker_ran_out_of_memory()` |
 | `fa_release_superglobals()`, importing the superglobals | `php_worker_release_superglobals()`, `php_worker_import_superglobals()` |
 | the request counter and `max_requests` | `php_worker_counter` |
-| `fa_slot` array, the fiber per request, the run queue, `fa_io_wait()` and its poll set, the `max_execution_time` slice, `fa_abort()` | `php_scheduler_init()`, `php_scheduler_handle_request()`, `php_scheduler_abort()` with `php_scheduler_io_wait` as the handler; or keep the prototype's own loop and use only the rows above |
+| `fa_slot` array, the fiber per request, the run queue, its IO wait and poll set, the `max_execution_time` slice, `fa_abort()` | `php_scheduler_init()`, `php_scheduler_handle_request()`, `php_scheduler_abort()`, with the scheduler as the thread's IO provider; or keep the prototype's own loop and use only the rows above |
 | how a request reaches a thread and how it ends on the Go side | the `accept`, `bind`, `read_request` and `finish` callbacks of `php_scheduler_ops`, if the port uses the scheduler |
 | `frankenphp_env_save()` / the sandboxed env, the Go side, queues, the fiber | stays in FrankenPHP |
 
 A SAPI that uses the scheduler supplies `php_scheduler_ops` (see "The scheduler");
 one that has its own loop only needs the context and `php_worker_*` rows. The rest of the contract: call `php_worker_boot_done()` once after the worker
 script has booted (a request that ends while others are in flight records the
-baseline again, `php_worker_request_end()` does it); install the IO wait handler once with
-`php_io_wait_set_handler()` before the PHP threads start, and make it find the
-calling thread's scheduler itself (IO-HOOK.md); under ZTS a context is only
+baseline again, `php_worker_request_end()` does it); the scheduler installs the IO provider of its
+thread itself while its loop runs (IO-HOOK.md), and a SAPI that does not use it installs its own with
+`php_io_hooks_ext_register()` on each thread; under ZTS a context is only
 suspended and resumed by the thread that created it.
 
 ## The scheduler
 
 `main/php_scheduler.{c,h}` is the run queue that sits on top of the context API:
 the fibers of the requests of one PHP thread, parking a request on descriptors or
-a deadline and resuming it, the handler behind `php_io_wait_set_handler()`
-(`php_scheduler_io_wait()`), `max_execution_time` per slice, the response flush in
+a deadline and resuming it, the IO provider of the thread
+(`php_scheduler_io_run()`, registered with `php_io_hooks_ext_register()`), `max_execution_time` per slice, the response flush in
 the request's own fiber, the unwind of the requests still in flight when the script
 ends, and the warning for a request that runs without waiting. It does not know
 FastCGI, a process manager or a scoreboard. A SAPI gives it a
@@ -233,7 +233,7 @@ FastCGI, a process manager or a scoreboard. A SAPI gives it a
 functions:
 
 ```c
-php_scheduler_init(&ops, concurrency, process_wide_handler);  /* once per thread, idempotent */
+php_scheduler_init(&ops, concurrency);  /* once per thread, idempotent */
 php_scheduler_handle_request(&fcc);   /* the loop: returns true when a request completed,
                                          false when draining with nothing in flight */
 php_scheduler_abort();                /* the script ends: unwind what is still in flight */
@@ -255,11 +255,10 @@ What the SAPI supplies, as callbacks:
 | `blocking_limit_ms()`, `blocking_warning()`, `wait_not_yielding()` | the blocking warning and the "a wait could not give way" notice |
 
 Per thread: every variable of the scheduler is `ZEND_TLS`, so with `worker.threads`
-each PHP thread creates its own scheduler and loops over its own slots. The one
-process wide thing is the IO wait handler, a single pointer: install
-`php_scheduler_io_wait` once before the threads start and pass
-`process_wide_handler = true`; it finds the calling thread's scheduler through the
-thread local. Without threads the scheduler installs it while its loop runs.
+each PHP thread creates its own scheduler and loops over its own slots. The IO provider is per
+thread too: each scheduler installs its own while its loop runs and removes it when the loop ends
+or on abort; it throws an `Error` when another provider already holds the thread. The helper pool
+(`main/offload.c`) is the one process wide thing.
 `php_request_context_set_idle()` stays the SAPI's, as the idle state (what "no
 request is running" means) is the SAPI's to define.
 
@@ -345,8 +344,8 @@ the code paths FPM uses are built and tested.
 | Piece | Linux | macOS / BSD | Windows |
 |---|---|---|---|
 | `main/php_request_context.c`, `php_worker.c` | built, tested | no OS calls; `ZEND_TLS` and `pecalloc` only. Not built | no OS calls; in `win32/build/config.w32`. Not built |
-| `main/php_scheduler.c` | built, tested (NTS and ZTS) | uses `zend_hrtime()` for the clock (mach on macOS), `poll()` through `php_poll2()`, fibers (`zend_fibers`), `ZEND_TLS`. No atomics, no `clock_gettime()`, no pthread calls. Not built | the IO wait hook it sits on is `#ifndef PHP_WIN32` in `php_network.h`, so the file and the header now compile to nothing there. It was listed in `config.w32` and would not have compiled. FPM does not exist on Windows, so nothing is lost |
-| `main/offload.c` (hook) | built, tested | `pthread`, `poll`, `pipe`, `waitpid`: portable, `kqueue` is not used. Not built | stubs that call the function inline (`php_offload_run`, `php_flock_yielding`); `php_waitpid_yielding` has no stub, which is fine as long as no Windows code calls it |
+| `main/php_scheduler.c` | built, tested (NTS and ZTS) | uses `zend_hrtime()` for the clock (mach on macOS), `poll()` through `php_poll2()`, fibers (`zend_fibers`), `ZEND_TLS`. No atomics, no `clock_gettime()`, no pthread calls. Not built | the file and its header are wrapped in `#ifndef PHP_WIN32` (the IO operations it parks on are POSIX), so the file and the header now compile to nothing there. It was listed in `config.w32` and would not have compiled. FPM does not exist on Windows, so nothing is lost |
+| `main/offload.c` (helper pool) | built, tested | `pthread`, `poll`, `pipe`, `waitpid`: portable, `kqueue` is not used. Not built | stubs that call the function inline (`php_offload_run`, `php_flock_yielding`); `php_waitpid_yielding` has no stub, which is fine as long as no Windows code calls it |
 | FPM (`fpm_worker.c`, `fastcgi.c`) | built, tested | `MSG_NOSIGNAL` is guarded (commit "do not rely on MSG_NOSIGNAL"), `clock_gettime(CLOCK_MONOTONIC)` exists on macOS 10.12+. `accept()` on a non-blocking listen socket that an other child also polls: the behaviour of the busy loop on BSD kqueue is untested | not built (no FPM) |
 | `epoll`/`EPOLLEXCLUSIVE` | not used (see FAQ) | | |
 

@@ -96,8 +96,9 @@ the fork: `fpm-worker-async` (the original single long branch), `topic/benchmark
 (its documents now live in this directory), and `review/*` base refs. None of these is
 maintained.
 
-The documents in `rfc/` and `rfc-material/` were written for the earlier design. See
-`README.md` for which are current.
+The documents in `rfc/` and `rfc-material/` were rewritten on 2026-12-14 for this layout. The
+IO draft is `rfc/01-io-hooks.md` (renamed from `01-io-wait-hook.md`). `README.md` lists what
+still carries earlier names.
 
 ## Keeping the branches in step
 

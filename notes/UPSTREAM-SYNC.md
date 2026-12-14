@@ -15,7 +15,7 @@ not, and how an update is ported (the hybrid lift approach).
 | Pull request 22538 head last read | `14f5b7fe6dc51a70a6d55459400137572717abaa` (draft; not an ancestor of 23997) |
 | Date read | 2026-12-13 |
 | Where the lift lives | `topic/io-hook` (pull request 1 on the fork); the curl engine is lifted separately on `topic/io-curl` |
-| Mapping of our sites to theirs | `PR23997-COMPARISON.md` (written for the earlier layout; see its banner) |
+| Mapping of our sites to theirs | `PR23997-COMPARISON.md` |
 
 The pin has not been re-read since 2026-12-13. Nothing in these notes says the pull
 request is unchanged after that date.
@@ -71,5 +71,5 @@ the pinned commit. Nothing is taken without saying so.
 | How an aborted request unwinds out of a wait | **We follow.** A wait that is cut short returns failure with `ECANCELED` and an exception pending, not `zend_bailout()`. The scheduler throws `zend_throw_unwind_exit()` | Their frame bookkeeping (stream in use, operations in flight) is undone only on the exception path; a bailout skips it. The exception is not catchable by the request's own `catch` blocks. |
 | Provider lifetime | **Per request, as in the pull request.** `php_io_hooks_request_shutdown()` clears the provider at RSHUTDOWN. A reserved flag (`PHP_IO_HOOKS_EXT_F_PERSISTENT`) is refused today | The worker is one engine request, so installing at the worker entry works; under ZTS each worker thread installs its own. See decision D2 in `REVIEW-DEFERRED.md`. |
 | Provider ownership | The pull request's rule: a second `php_io_hooks_register()` is refused. Our `php_io_hooks_owner()` only names the holder for messages | Replaces the earlier claim/release functions. |
-| `Io\Poll\Context::wait()` | **We follow.** It is not routed through the provider (the pull request leaves it as the provider's own wait) | Opt-in is a possible later addition; see D5. |
+| `Io\Poll\Context::wait()` | **Documented as following; the code on `topic/fpm-worker` differs.** The text said it is not routed through the provider. Commit af7184f3f0 (test `ext/standard/tests/poll/poll_wait_scheduler.phpt`) makes the poll backends wait through the provider when the thread can yield. Which of the two is intended is not settled in these notes. | See D5 and `rfc/01-io-hooks.md`, open question 4. |
 | curl | **We lift their engine** (`curl_multi_socket_action` plus one Any operation) and keep `curl_exec()` unchanged while no provider is installed | Their engine is the more complete one; our earlier curl code was dropped. |
