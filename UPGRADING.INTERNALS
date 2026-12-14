@@ -109,6 +109,25 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . php_post_entries is now exposed as a symbol. Anything replacing POST
     handlers should use this when switching back to PHP's defaults, rather
     than having a copy of it.
+  . Additions to the IO hooks API (main/php_io_hooks_ext.h and main/php_offload.h,
+    not part of php/php-src#23997). A provider registers through
+    php_io_hooks_ext_register() with a php_io_hooks_ext_ops whose first member
+    is the ops table of php_io_hooks, adding a can_yield callback and an owner
+    label; no structure of the hooks API changes. php_io_can_yield() answers
+    whether the code that is about to wait can be parked by the installed
+    provider now (false without a provider, for a provider registered
+    plainly, and while a fiber switch is blocked), where php_io_hooks_active()
+    only says that a provider is installed. php_io_hooks_owner() names the
+    provider. php_offload_run() and php_offload_run_copy() run a blocking C
+    call on a pool of helper threads while the caller is suspended (a Poll
+    operation on a notification pipe) where php_io_can_yield() is true, and
+    in the caller elsewhere; they return false when the wait was cancelled
+    with the unwind exception of exit() pending (see
+    php_io_failed_by_exception()), and the abandon callback of
+    php_offload_run_copy() releases what the job produced. php_flock_yielding()
+    and php_waitpid_yielding() poll without blocking and pause with a Timer
+    operation. The pool needs POSIX threads, so configure links libpthread
+    when it is found, also in NTS builds.
 
 - Deprecated:
   . ZEND_LONG_INT_OVFL(), ZEND_LONG_INT_UDFL(), ZEND_LONG_EXCEEDS_INT(),
