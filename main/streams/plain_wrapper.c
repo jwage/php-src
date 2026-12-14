@@ -21,6 +21,9 @@
 #include "ext/standard/php_filestat.h"
 #include <stddef.h>
 #include <fcntl.h>
+#ifndef PHP_WIN32
+# include <poll.h>
+#endif
 #ifdef HAVE_SYS_WAIT_H
 #include <sys/wait.h>
 #endif
@@ -33,6 +36,7 @@
 #include "SAPI.h"
 
 #include "php_io.h"
+#include "php_io_hooks.h"
 #include "php_streams_int.h"
 #ifdef PHP_WIN32
 # include "win32/winutil.h"
@@ -140,7 +144,9 @@ typedef struct {
 	unsigned is_pipe_blocking:1; /* allow blocking read() on pipes, currently Windows only */
 	unsigned no_forced_fstat:1;  /* Use fstat cache even if forced */
 	unsigned is_seekable:1;		/* don't try and seek, if not set */
-	unsigned _reserved:26;
+	unsigned fifo_checked:1;	/* is_fifo is known */
+	unsigned is_fifo:1;			/* a pipe or FIFO: written in pieces that fit, see php_stdio_write_io() */
+	unsigned _reserved:24;
 
 	int lock_flag;			/* stores the lock state */
 	zend_string *temp_name;	/* if non-null, this is the path to a temporary file that
@@ -384,6 +390,100 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 	return stream;
 }
 
+#ifndef PHP_WIN32
+/* A pipe, a FIFO or a terminal while an IO provider is installed: the process does not block in
+ * read() or write(), the wait for the descriptor is the provider's (a poll operation). Nothing here
+ * changes how a descriptor without a provider is read and written. */
+static bool php_stdio_is_fifo(php_stdio_stream_data *data)
+{
+	if (!data->fifo_checked) {
+		zend_stat_t sb;
+
+		data->is_fifo = zend_fstat(data->fd, &sb) == 0 && S_ISFIFO(sb.st_mode);
+		data->fifo_checked = 1;
+	}
+	return data->is_fifo;
+}
+
+/* Cancelled by the provider: errno is ECANCELED and the unwind exception is pending. The caller
+ * does not report it and does not go on to a blocking call. */
+static bool php_stdio_io_cancelled(void)
+{
+	return errno == ECANCELED && EG(exception);
+}
+
+/* The read of a non-seekable descriptor: wait until read() has something to return (data, the end
+ * of the file or an error), then read at once. The wait ends only when poll(2) agrees, so a
+ * provider that returns early does not make read() block, and a wait that fails never falls
+ * through to a read(): the failure is returned with its errno (EINTR is retried by the caller). */
+static ssize_t php_stdio_read_io(php_stream *stream, php_stdio_stream_data *data, char *buf, size_t count)
+{
+	int flags = fcntl(data->fd, F_GETFL);
+
+	if (flags >= 0 && !(flags & O_NONBLOCK)) {
+		int n = php_pollfd_for_io(stream, data->fd, POLLIN, NULL);
+
+		if (n < 0) {
+			return -1;
+		}
+	}
+	return read(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
+}
+
+/* A pipe is written in pieces of PIPE_BUF, which cannot block once the pipe has said it is writable
+ * (it is writable when at least PIPE_BUF bytes fit), so the wait for a reader that does not read is
+ * the provider's and not the thread's. A piece is written without asking the provider for as long as
+ * the pipe takes them; when it is full after some bytes the call returns what it wrote and the
+ * caller writes the rest when it is called again. Another writer to the same pipe can still fill it
+ * between the check and the write: the descriptor is shared on purpose (stderr), nothing can tell.
+ * A descriptor that is not a pipe (a terminal, a device) is written as it always was. */
+static ssize_t php_stdio_write_io(php_stream *stream, php_stdio_stream_data *data, const char *buf, size_t count)
+{
+	size_t done = 0;
+	int flags;
+
+	if (!php_stdio_is_fifo(data)) {
+		return write(data->fd, buf, count);
+	}
+	flags = fcntl(data->fd, F_GETFL);
+	if (flags < 0 || (flags & O_NONBLOCK)) {
+		/* the caller polls: the write returns what fits, or EAGAIN */
+		return write(data->fd, buf, count);
+	}
+
+	while (done < count) {
+		int n = done == 0
+			? php_pollfd_for_io(stream, data->fd, POLLOUT, NULL)
+			: php_pollfd_for_ms(data->fd, POLLOUT, 0);
+
+		if (n == 0) {
+			break; /* the pipe is full: the caller writes the rest when it is called again */
+		}
+		if (n < 0) {
+			if (errno == EINTR && done == 0) {
+				continue;
+			}
+			return done ? (ssize_t) done : -1;
+		}
+
+		size_t piece = count - done < PIPE_BUF ? count - done : PIPE_BUF;
+		ssize_t w = write(data->fd, buf + done, piece);
+
+		if (w < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			if (done > 0) {
+				break; /* reported by the next call */
+			}
+			return -1;
+		}
+		done += (size_t) w;
+	}
+	return (ssize_t) done;
+}
+#endif
+
 static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t count)
 {
 	php_stdio_stream_data *data = (php_stdio_stream_data*)stream->abstract;
@@ -395,7 +495,14 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 #ifdef PHP_WIN32
 		bytes_written = _write(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
 #else
-		bytes_written = write(data->fd, buf, count);
+		if (!data->is_seekable && php_io_hooks_active()) {
+			bytes_written = php_stdio_write_io(stream, data, buf, count);
+			if (bytes_written < 0 && php_stdio_io_cancelled()) {
+				return -1;
+			}
+		} else {
+			bytes_written = write(data->fd, buf, count);
+		}
 #endif
 		if (bytes_written < 0) {
 			if (PHP_IS_TRANSIENT_ERROR(errno)) {
@@ -468,6 +575,19 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 			}
 		}
 #endif
+#ifndef PHP_WIN32
+		if (!data->is_seekable && php_io_hooks_active()) {
+			ret = php_stdio_read_io(stream, data, buf, count);
+			if (ret < 0 && errno == EINTR) {
+				/* as below, through the same path: the wait is the provider's again */
+				ret = php_stdio_read_io(stream, data, buf, count);
+			}
+			if (ret < 0 && php_stdio_io_cancelled()) {
+				return -1;
+			}
+		} else
+#endif
+		{
 		ret = read(data->fd, buf,  PLAIN_WRAP_BUF_SIZE(count));
 
 		if (ret == (size_t)-1 && errno == EINTR) {
@@ -475,6 +595,7 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 			   If read still fails, give up with feof==0
 			   so script can retry if desired */
 			ret = read(data->fd, buf,  PLAIN_WRAP_BUF_SIZE(count));
+		}
 		}
 
 		if (ret < 0) {
