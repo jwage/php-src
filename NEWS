@@ -63,6 +63,8 @@ PHP                                                                        NEWS
     script.
   . request_terminate_timeout now also ends a child of an async worker pool
     whose requests never give way.
+  . In worker mode a PHP thread started by an extension, such as ext-parallel,
+    no longer writes to the FastCGI connection of the request that started it.
 
 - GD:
   . Fixed imagecolormatch() and imagejpeg() ValueError messages. (lacatoire)

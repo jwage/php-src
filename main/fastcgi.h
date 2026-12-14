@@ -139,6 +139,12 @@ void fcgi_set_logger(fcgi_logger lg);
 
 int   fcgi_has_env(fcgi_request *req);
 char* fcgi_getenv(fcgi_request *req, const char* var, int var_len);
+
+/* True (ZTS) when the calling thread is not the one that created the request: a
+ * PHP thread that only holds a copy of the request's server context (such as a
+ * thread of ext-parallel) must not use the request's connection or environment.
+ * Always false without ZTS. */
+bool fcgi_request_is_foreign_thread(const fcgi_request *req);
 char* fcgi_putenv(fcgi_request *req, char* var, int var_len, char* val);
 char* fcgi_quick_getenv(fcgi_request *req, const char* var, int var_len, unsigned int hash_value);
 char* fcgi_quick_putenv(fcgi_request *req, char* var, int var_len, unsigned int hash_value, char* val);

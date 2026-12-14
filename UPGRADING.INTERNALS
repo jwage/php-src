@@ -475,6 +475,16 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   threads share in sapi/fpm (the shutdown flag, the request counter, the
   scoreboard) is atomic or locked; the per thread state of fpm_worker.c is
   ZEND_TLS.
+  A PHP thread that an extension starts and that runs PHP code on its own
+  (ext-parallel is the usual one) is not a request thread: it has no scheduler,
+  so it has no IO provider (each request thread installs its own) and
+  php_io_can_yield() is false there: its waits are the core's own. In a worker pool such a thread does not use
+  the FastCGI connection or environment of the request whose server context it copied
+  (fcgi_request_is_foreign_thread(), main/fastcgi.h, ZTS only): its output goes
+  to the child's stderr and it gets no FastCGI environment and no FastCGI log.
+  An extension must not copy SG(server_context) into such a thread to share the
+  connection, and must not call php_request_context_suspend() or _resume()
+  from it.
 
 - tsrm_shutdown() and the bundled library-unload hooks automatically disarm
   thread-exit cleanup. Embedders must stop and join all PHP worker threads
