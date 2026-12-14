@@ -19,7 +19,7 @@ $t = microtime(true);
 var_dump(fread($a, 10));
 var_dump(microtime(true) - $t >= 0.15, stream_get_meta_data($a)['timed_out'], $calls()['poll']);
 $s = zend_test_io_provider_stats();
-var_dump($s['last']['poll']['events'] === ZEND_TEST_IO_POLL_READ);
+var_dump($s['last']['poll']['events'] === 1 /* PHP_POLL_READ */);
 
 /* accept */
 zend_test_io_provider_reset();
@@ -43,7 +43,7 @@ zend_test_io_provider_reset();
 $payload = str_repeat('x', 32 * 1024 * 1024);
 var_dump(fwrite($peer_conn, $payload) === strlen($payload));
 $s = zend_test_io_provider_stats();
-var_dump($s['calls']['poll'] >= 1, $s['last']['poll']['events'] === ZEND_TEST_IO_POLL_WRITE);
+var_dump($s['calls']['poll'] >= 1, $s['last']['poll']['events'] === 2 /* PHP_POLL_WRITE */);
 fclose($peer_conn);
 var_dump((int) stream_get_contents($pipes[1]) === strlen($payload));
 proc_close($reader);

@@ -19,7 +19,7 @@ $calls = fn() => zend_test_io_provider_stats()['calls'];
 $p = proc_open(['sh', '-c', 'sleep 0.4; echo piped'], [1 => ['pipe', 'w']], $pipes);
 $t = microtime(true);
 var_dump(fgets($pipes[1]), microtime(true) - $t >= 0.3, $calls()['poll'] >= 1);
-var_dump(zend_test_io_provider_stats()['last']['poll']['events'] === ZEND_TEST_IO_POLL_READ);
+var_dump(zend_test_io_provider_stats()['last']['poll']['events'] === 1 /* PHP_POLL_READ */);
 proc_close($p);
 
 /* a provider that wakes up without readiness does not make the read block: it asks again */
@@ -38,7 +38,7 @@ $reader = proc_open(['sh', '-c', 'sleep 0.5; cat > "$0"', $out], [0 => ['pipe', 
 $t = microtime(true);
 var_dump(fwrite($pipes[0], $data) === strlen($data), microtime(true) - $t >= 0.3);
 $s = zend_test_io_provider_stats();
-var_dump($s['calls']['poll'] >= 1, $s['last']['poll']['events'] === ZEND_TEST_IO_POLL_WRITE);
+var_dump($s['calls']['poll'] >= 1, $s['last']['poll']['events'] === 2 /* PHP_POLL_WRITE */);
 fclose($pipes[0]);
 proc_close($reader);
 var_dump(file_get_contents($out) === $data);
