@@ -2189,7 +2189,18 @@ mysqlnd_stream_array_from_fd_set(MYSQLND ** conn_array, fd_set * fds)
 
 
 #ifndef PHP_WIN32
-#define php_select(m, r, w, e, t)	select(m, r, w, e, t)
+#include "main/php_io_select.h"
+#include "main/php_io_hooks.h"
+/* select(), but with an IO provider installed the connections are waited for through it, so
+ * that other work can run. Returns like select(). */
+static int mysqlnd_select(php_socket_t nfds, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *tv_p)
+{
+	if (php_io_hooks_active()) {
+		return php_select_yielding(nfds, rfds, wfds, efds, tv_p);
+	}
+	return select(nfds, rfds, wfds, efds, tv_p);
+}
+#define php_select(m, r, w, e, t)	mysqlnd_select(m, r, w, e, t)
 #else
 #include "win32/select.h"
 #endif
@@ -2257,6 +2268,10 @@ mysqlnd_poll(MYSQLND **r_array, MYSQLND **e_array, MYSQLND ***dont_poll, long se
 	retval = php_select(max_fd + 1, &rfds, &wfds, &efds, tv_p);
 
 	if (retval == -1) {
+		if (EG(exception)) {
+			/* The wait was cancelled: the exception is the report */
+			DBG_RETURN(FAIL);
+		}
 		php_error_docref(NULL, E_WARNING, "Unable to select [%d]: %s (max_fd=" PHP_SOCKET_FMT ")",
 						errno, strerror(errno), max_fd);
 		DBG_RETURN(FAIL);
