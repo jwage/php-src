@@ -600,15 +600,11 @@ PHPAPI void php_io_freeaddrinfo(struct addrinfo *res)
 	freeaddrinfo(res);
 }
 
+/* Called by fork() paths with the child's pid: a provider that holds per-child state of the parent
+ * drops it here. The core keeps none */
 PHPAPI void php_io_child_forget(pid_t pid)
 {
-#ifdef HAVE_IOR
-	if (pid == 0) {
-		php_io_ring_after_fork();
-	}
-#else
 	(void) pid;
-#endif
 }
 
 PHPAPI uint32_t php_io_ops_in_flight(void)
@@ -1116,7 +1112,7 @@ static int php_io_poll_result_to_revents(const php_io_op_result *result, uint32_
 }
 
 /* The stream is frozen for the duration; a queue keeping the op past this
- * frame (the ring on an abnormal exit) keeps it frozen until the op settled */
+ * frame (a provider that finishes it later) keeps it frozen until the op settled */
 typedef struct php_io_frame {
 	php_stream *stream;
 	zend_resource *res;
@@ -2038,7 +2034,7 @@ static pid_t php_io_waitpid_sync(pid_t pid, int *status, php_deadline *dl)
 	return ret;
 }
 
-/* The wait is the provider's where there is one: a ring serves it from a process handle, the
+/* The wait is the provider's where there is one: a provider may serve it from a process handle, the
  * poll queue has no source for it and answers Unsupported, and the core waits itself then. pid
  * names any process, not only a child, and options are ignored: a non-blocking deadline is the
  * WNOHANG of this platform. */
@@ -2089,7 +2085,7 @@ PHPAPI pid_t php_io_waitpid(zend_object *handle, pid_t pid, int *status, int opt
 
 #ifndef PHP_WIN32
 /* The wait is the provider's and collecting the child is the core's. After Ready the core collects
- * with waitpid(WNOHANG) and waits again when nothing changed yet. A Done names a child the ring
+ * with waitpid(WNOHANG) and waits again when nothing changed yet. A Done names a child the provider
  * observed without collecting it: the core collects that pid, and waits again when another waiter
  * collected it first. The op's descriptor is the process or signal source, so the poll queue
  * completes it Ready without a handle object. */
@@ -2109,6 +2105,15 @@ PHPAPI pid_t php_io_waitpid(zend_object *handle, pid_t pid, int *status, int opt
 #endif
 		if (pid > 0 && !(options & watchable)) {
 			pidfd = php_poll_process_source_open(pid);
+			if (pidfd < 0) {
+				/* Nothing to watch: the child is gone (collected by someone else: ECHILD) or
+				 * cannot be watched. Ask the system once without waiting; the wait goes on with
+				 * the provider only for a child that is still there. */
+				ret = waitpid(pid, status, options | WNOHANG);
+				if (ret != 0) {
+					return ret;
+				}
+			}
 		}
 
 		for (;;) {

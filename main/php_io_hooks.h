@@ -21,6 +21,27 @@
 
 BEGIN_EXTERN_C()
 
+/* Contract of this tree (not part of php/php-src#23997)
+ *
+ * No behavior change without a provider. Every wrapper below, with no provider installed, does
+ * what the code it replaces did: the syscall first, then a wait on the core's own queue (poll(2))
+ * for the deadline, then the syscall again. The core makes no descriptor non-blocking by itself;
+ * the pin does so in its call sites (a socket stream, a pipe), and those conversions are not part
+ * of this core. A branch that converts a call site to a wrapper must keep that call site's
+ * behavior unchanged while no provider is installed (blocking mode, timeouts, errno, warnings),
+ * and may change it only while php_io_hooks_active() is true.
+ *
+ * Cancellation is an exception. A provider that must cut a wait short (the request is aborted, a
+ * timeout, the client is gone) throws and returns FAILURE from run(); the wrapper then reports
+ * ECANCELED to the caller, which unwinds like any other failing call. Nothing here is built for a
+ * zend_bailout() across run(): it skips the frame bookkeeping (a stream stays in use, the
+ * resource keeps its extra reference, php_io_ops_in_flight() stays raised) which only the request
+ * shutdown repairs. A provider must use zend_throw_unwind_exit() or an exception, never a bailout.
+ *
+ * A provider is per thread and per request: FG(io_hooks) lives in the file globals, is zeroed at
+ * request startup and unregistered (dtor) at request shutdown.
+ */
+
 /* Operations */
 
 typedef enum {
@@ -377,7 +398,7 @@ PHPAPI int php_io_sigwait(zend_object *handle, const php_sigset_t *set, php_sigi
 /* Active php_io_run() frames */
 PHPAPI uint32_t php_io_ops_in_flight(void);
 
-/* pid as fork() returned it: the child drops what the parent's ring had */
+/* pid as fork() returned it: the child drops what the parent's provider had */
 PHPAPI void php_io_child_forget(pid_t pid);
 
 /* A stream whose in-flight op a queue kept after its frame ended */
