@@ -2718,7 +2718,11 @@ static zend_result php_openssl_conn_attach(php_stream *stream, php_openssl_netst
 	if (sslsock->s.is_dgram && GET_VER_OPT("dtls_link_mtu")) {
 		zend_long mtu = zval_get_long(val);
 		if (mtu > 0) {
-			DTLS_set_link_mtu(sslsock->ssl_handle, (long) mtu);
+			if (DTLS_set_link_mtu(sslsock->ssl_handle, (long) mtu) <= 0) {
+				php_stream_warn(stream, InvalidParam, "The dtls_link_mtu of " ZEND_LONG_FMT
+						" is below the minimum OpenSSL accepts", mtu);
+				return FAILURE;
+			}
 			SSL_set_options(sslsock->ssl_handle, SSL_OP_NO_QUERY_MTU);
 			sslsock->conn->link_mtu = (unsigned) mtu;
 		}

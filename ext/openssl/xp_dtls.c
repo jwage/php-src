@@ -583,6 +583,16 @@ int php_openssl_dtls_listen(php_stream *stream, php_openssl_netstream_data_t *ss
 	if (GET_VER_OPT("dtls_link_mtu")) {
 		zend_long mtu = zval_get_long(val);
 		if (mtu > 0) {
+			/* Every peer applies it: try it once here, where it can still fail the listen */
+			SSL *probe = SSL_new(sslsock->ctx);
+			bool usable = probe != NULL && DTLS_set_link_mtu(probe, (long) mtu) > 0;
+			SSL_free(probe);
+			if (!usable) {
+				php_stream_warn(stream, InvalidParam, "The dtls_link_mtu of " ZEND_LONG_FMT
+						" is below the minimum OpenSSL accepts", mtu);
+				efree(port);
+				return -1;
+			}
 			port->link_mtu = (unsigned) mtu;
 		}
 	}
