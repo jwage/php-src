@@ -54,6 +54,7 @@
 #endif
 
 #include "php_network.h"
+#include "php_io_hooks.h"
 
 #if defined(PHP_WIN32) || defined(__riscos__)
 #undef AF_UNIX
@@ -322,6 +323,53 @@ static inline void php_network_set_limit_time(struct timeval *limit_time,
 }
 #endif
 
+/* See php_network.h */
+PHPAPI int php_pollfd_for_io(php_stream *stream, php_socket_t fd, int events, struct timeval *timeouttv)
+{
+	if (!php_io_hooks_active()) {
+		return php_pollfd_for(fd, events, timeouttv);
+	}
+
+	uint32_t io_events = 0;
+
+	if (events & (POLLIN|POLLPRI)) {
+		io_events |= PHP_POLL_READ;
+	}
+	if (events & POLLOUT) {
+		io_events |= PHP_POLL_WRITE;
+	}
+	if (io_events == 0) {
+		io_events = PHP_POLL_READ;
+	}
+
+	php_deadline dl = php_io_deadline_from_timeval(timeouttv);
+
+	for (;;) {
+		/* Readiness now answers the wait; the provider is asked only when there is none */
+		int ready = php_pollfd_for_ms(fd, events, 0);
+
+		if (ready != 0) {
+			return ready;
+		}
+		if (dl.hrtime == 0
+				|| (!php_deadline_is_infinite(&dl) && php_deadline_to_timeout_ms(&dl) == 0)) {
+			return 0;
+		}
+
+		int n = php_io_poll_ex(stream, NULL, fd, io_events, &dl, PHP_IO_OP_F_CHECKED);
+
+		if (n < 0) {
+			/* EINTR, ECANCELED with the exception pending, or the failure */
+			return -1;
+		}
+		if (n == 0 && !php_deadline_is_infinite(&dl) && php_deadline_to_timeout_ms(&dl) == 0) {
+			return 0;
+		}
+		/* Ready by the provider's word: poll(2) is asked again, so that a wakeup without
+		 * readiness (or a timeout before the deadline) waits on until the deadline */
+	}
+}
+
 /* Connect to a socket using an interruptible connect with optional timeout.
  * Optionally, the connect can be made asynchronously, which will implicitly
  * enable non-blocking mode on the socket.
@@ -342,6 +390,40 @@ PHPAPI int php_network_connect_socket(php_socket_t sockfd,
 	int ret = 0;
 
 	SET_SOCKET_BLOCKING_MODE(sockfd, orig_flags);
+
+	if (!asynchronous && php_io_hooks_active()) {
+		/* The provider connects, or waits for the connect to finish: Connect operation,
+		 * with the deadline of the timeout. Nothing else of the code below differs. */
+		php_deadline dl = php_io_deadline_from_timeval(timeout);
+
+		for (;;) {
+			n = php_io_connect(NULL, sockfd, addr, addrlen, &dl);
+			if (n == 0) {
+				break;
+			}
+			error = php_socket_errno();
+			if (error == EINTR && !php_deadline_is_infinite(&dl) && php_deadline_to_timeout_ms(&dl) == 0) {
+				error = PHP_TIMEOUT_ERROR_VALUE;
+			} else if (error == EINTR) {
+				/* a signal: the connect is under way, wait for it again */
+				continue;
+			}
+			break;
+		}
+		/* also when cancelled (ECANCELED, the exception pending): the socket is left as found
+		 * and the failure is returned at once, the exception being the report */
+		RESTORE_SOCKET_BLOCKING_MODE(sockfd, orig_flags);
+		if (error_code) {
+			*error_code = n == 0 ? 0 : error;
+		}
+		if (n != 0) {
+			if (error_string) {
+				*error_string = php_socket_error_str(error);
+			}
+			return -1;
+		}
+		return 0;
+	}
 
 	if ((n = connect(sockfd, addr, addrlen)) != 0) {
 		error = php_socket_errno();
@@ -859,7 +941,8 @@ PHPAPI php_socket_t php_network_accept_incoming_ex(php_socket_t srvsock,
 	php_sockaddr_storage sa;
 	socklen_t sl;
 
-	n = php_pollfd_for(srvsock, PHP_POLLREADABLE, timeout);
+	/* With a provider the wait ends only when poll(2) agrees, right before accept() */
+	n = php_pollfd_for_io(NULL, srvsock, PHP_POLLREADABLE, timeout);
 
 	if (n == 0) {
 		error = PHP_TIMEOUT_ERROR_VALUE;

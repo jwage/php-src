@@ -194,6 +194,32 @@ static inline int php_pollfd_for(php_socket_t fd, int events, struct timeval *ti
 	return n;
 }
 
+struct _php_stream;
+
+/* php_pollfd_for() for the waits of the stream layer. Without an IO hooks provider installed it is
+ * php_pollfd_for(). With one, the wait is a Poll operation of the provider, through
+ * php_io_poll_ex(), and the result is the same: the events (as poll(2) reports them) at least one
+ * of which is ready, 0 on timeout, -1 on error with errno set.
+ *
+ * Two parts of the provider contract are met here, so that callers need no loop of their own:
+ *  - an early return of the provider without readiness is a wakeup, not a timeout: the wait is
+ *    made again until the (absolute) deadline has passed, and a result of "ready" is taken once
+ *    poll(2) agrees, with no suspension between that look and the caller's syscall;
+ *  - a cancelled wait returns -1 with errno ECANCELED and the unwind exception pending
+ *    (EG(exception)). The caller releases what it holds, does not wait again and does not report
+ *    it (the exception is the report). EINTR is returned as it is.
+ * stream may be NULL for a descriptor no stream owns. */
+PHPAPI int php_pollfd_for_io(struct _php_stream *stream, php_socket_t fd, int events,
+		struct timeval *timeouttv);
+
+/* Whether a failed php_pollfd_for_io() was a cancellation: read it right after the call, before
+ * anything that can change errno */
+#ifdef PHP_WIN32
+# define php_pollfd_io_cancelled(result) ((result) < 0 && php_socket_errno() == WSAECANCELLED && EG(exception))
+#else
+# define php_pollfd_io_cancelled(result) ((result) < 0 && php_socket_errno() == ECANCELED && EG(exception))
+#endif
+
 static inline int php_pollfd_for_ms(php_socket_t fd, int events, int timeout)
 {
 	php_pollfd p;

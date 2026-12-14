@@ -106,6 +106,15 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . ZEND_IN_RANGE_OF(x, T) was added to check whether the value of an integer
     x is representable in the integer type T.
   . ZEND_TYPE_MIN(T) and ZEND_TYPE_MAX(T) were added.
+  . php_pollfd_for_io() was added: php_pollfd_for() for the waits of the stream
+    layer. With an IO hooks provider installed the wait is a Poll operation of
+    the provider, otherwise it is php_pollfd_for(). A wait the provider ends
+    early is made again until the deadline, and a wait it cancels returns -1
+    with errno ECANCELED and the exception pending (php_pollfd_io_cancelled()):
+    the caller must not retry it, report it with a warning or go on to a
+    blocking call. Socket, TLS and plain pipe streams, php_network_connect_socket()
+    (Connect operation) and php_network_accept_incoming_ex() wait through it.
+    Nothing changes while no provider is installed.
   . php_post_entries is now exposed as a symbol. Anything replacing POST
     handlers should use this when switching back to PHP's defaults, rather
     than having a copy of it.
