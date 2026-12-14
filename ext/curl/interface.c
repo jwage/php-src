@@ -197,10 +197,13 @@ void _php_curl_verify_handlers(php_curl *ch, bool reporterror) /* {{{ */
 /* }}} */
 
 /* fclose() frees the FILE* even while the handle holds the stream; under
- * IO hooks another fiber may close it while curl_exec() waits */
+ * IO hooks another fiber may close it while curl_exec() waits. Only a provider
+ * lets that happen, so without one the callbacks work with the stream as they
+ * always did. */
 static bool php_curl_stream_closed(zval *stream)
 {
-	return Z_TYPE_P(stream) == IS_RESOURCE
+	return php_io_hooks_active()
+		&& Z_TYPE_P(stream) == IS_RESOURCE
 		&& zend_fetch_resource2_ex(stream, NULL, php_file_le_stream(), php_file_le_pstream()) == NULL;
 }
 
@@ -2965,15 +2968,18 @@ PHP_FUNCTION(curl_exec)
 
 	_php_curl_cleanup_handle(ch);
 
-	if (php_io_hooks_active()) {
+	const bool through_provider = php_io_hooks_active();
+	if (through_provider) {
 		error = php_curl_exec_multi(ch);
 	} else {
 		error = curl_easy_perform(ch->cp);
 	}
 	SAVE_CURL_ERROR(ch, error);
 
-	/* A stream closed during the transfer failed it, or outlived it */
-	_php_curl_verify_handlers(ch, /* reporterror */ true);
+	if (through_provider) {
+		/* A stream closed during the transfer failed it, or outlived it */
+		_php_curl_verify_handlers(ch, /* reporterror */ true);
+	}
 
 	if (error != CURLE_OK) {
 		smart_str_free(&ch->handlers.write->buf);
