@@ -25,6 +25,7 @@
 /* PHP Includes */
 #include "ext/standard/info.h"
 #include "main/php_network.h"
+#include "main/php_io_hooks_ext.h"
 
 /* for fileno() */
 #include <stdio.h>
@@ -228,11 +229,17 @@ PHP_BZ2_API php_stream *_php_stream_bz2open(php_stream_wrapper *wrapper,
 		return NULL;
 	}
 
-	/* try and open it directly first */
-	bz_file = BZ2_bzopen(path_copy, mode);
+	/* Try and open it directly first. Not when requests are interleaved: the
+	 * library opens and reads the file on its own, which could block the process
+	 * (a FIFO, say), so the stream layer opens it below. That helps for a FIFO,
+	 * which is read to the end through the stream layer first; a regular file is
+	 * still read by the library, as no wait can be put around its reads. */
+	if (!php_io_can_yield()) {
+		bz_file = BZ2_bzopen(path_copy, mode);
 
-	if (opened_path && bz_file) {
-		*opened_path = zend_string_init(path_copy, strlen(path_copy), 0);
+		if (opened_path && bz_file) {
+			*opened_path = zend_string_init(path_copy, strlen(path_copy), 0);
+		}
 	}
 
 #ifdef VIRTUAL_DIR
@@ -241,7 +248,13 @@ PHP_BZ2_API php_stream *_php_stream_bz2open(php_stream_wrapper *wrapper,
 
 	if (bz_file == NULL) {
 		/* that didn't work, so try and get something from the network/wrapper */
-		stream = php_stream_open_wrapper(path, mode, options | STREAM_WILL_CAST, opened_path);
+		/* The library reads the descriptor itself. When requests are interleaved a
+		 * stream that is not a file (a socket, a pipe) is first read to the end
+		 * through the stream layer, which yields, into a temporary file that the
+		 * library then reads. */
+		stream = php_stream_open_wrapper(path, mode,
+				options | STREAM_WILL_CAST | ((mode[0] == 'r' && php_io_can_yield()) ? STREAM_MUST_SEEK : 0),
+				opened_path);
 
 		if (stream) {
 			php_socket_t fd;
@@ -385,6 +398,7 @@ PHP_FUNCTION(bzopen)
 		/* If it is a resource, than its a stream resource */
 		php_socket_t fd;
 		size_t stream_mode_len;
+		php_stream *spool = NULL;
 
 		php_stream_from_res(stream, Z_RES_P(file));
 		stream_mode_len = strlen(stream->mode);
@@ -428,12 +442,37 @@ unsupported_mode:
 			default: ZEND_UNREACHABLE();
 		}
 
+		/* as in _php_stream_bz2open(): the library reads the descriptor itself, so a
+		 * stream that cannot seek (a socket, a pipe) is copied first, through the
+		 * stream layer, which yields, when requests are interleaved. The copy
+		 * replaces the stream, which stays open for its owner to close. */
+		if (mode[0] == 'r' && php_io_can_yield()
+				&& (!stream->ops->seek || (stream->flags & PHP_STREAM_FLAG_NO_SEEK))) {
+			spool = php_stream_fopen_tmpfile();
+
+			if (!spool) {
+				RETURN_FALSE;
+			}
+			if (FAILURE == php_stream_copy_to_stream_ex(stream, spool, PHP_STREAM_COPY_ALL, NULL)
+					|| php_stream_rewind(spool) != 0) {
+				php_stream_close(spool);
+				RETURN_FALSE;
+			}
+			stream = spool;
+		}
+
 		if (FAILURE == php_stream_cast(stream, PHP_STREAM_AS_FD, (void *) &fd, REPORT_ERRORS)) {
+			if (spool) {
+				php_stream_close(spool);
+			}
 			RETURN_FALSE;
 		}
 
 		bz = php_bz2_bzdopen(fd, mode);
 		if (!bz) {
+			if (spool) {
+				php_stream_close(spool);
+			}
 			RETURN_FALSE;
 		}
 
