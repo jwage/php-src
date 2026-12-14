@@ -48,7 +48,11 @@ bool php_set_inet6_addr(struct sockaddr_in6 *sin6, zend_string *string, php_sock
 #else
 		hints.ai_flags = AI_ADDRCONFIG;
 #endif
-		getaddrinfo(ZSTR_VAL(string), NULL, &hints, &addrinfo);
+		php_sock_getaddrinfo(ZSTR_VAL(string), NULL, &hints, &addrinfo);
+		if (UNEXPECTED(EG(exception))) {
+			/* cancelled by the provider: the exception is the report */
+			return false;
+		}
 		if (!addrinfo) {
 #ifdef PHP_WIN32
 			PHP_SOCKET_ERROR(php_sock, "Host lookup failed", WSAGetLastError());
@@ -59,12 +63,12 @@ bool php_set_inet6_addr(struct sockaddr_in6 *sin6, zend_string *string, php_sock
 		}
 		if (addrinfo->ai_family != PF_INET6 || addrinfo->ai_addrlen != sizeof(struct sockaddr_in6)) {
 			php_error_docref(NULL, E_WARNING, "Host lookup failed: Non AF_INET6 domain returned on AF_INET6 socket");
-			freeaddrinfo(addrinfo);
+			php_io_freeaddrinfo(addrinfo);
 			return false;
 		}
 
 		memcpy(&(sin6->sin6_addr.s6_addr), ((struct sockaddr_in6*)(addrinfo->ai_addr))->sin6_addr.s6_addr, sizeof(struct in6_addr));
-		freeaddrinfo(addrinfo);
+		php_io_freeaddrinfo(addrinfo);
 
 #else
 		/* No IPv6 specific hostname resolution is available on this system? */
@@ -107,6 +111,10 @@ bool php_set_inet_addr(struct sockaddr_in *sin, zend_string *string, php_socket 
 		sin->sin_addr.s_addr = tmp.s_addr;
 	} else {
 		if (ZSTR_LEN(string) > MAXFQDNLEN || ! (host_entry = php_network_gethostbyname(ZSTR_VAL(string)))) {
+			if (UNEXPECTED(EG(exception))) {
+				/* cancelled by the IO provider: the exception is the report */
+				return false;
+			}
 			/* Note: < -10000 indicates a host lookup error */
 #ifdef PHP_WIN32
 			PHP_SOCKET_ERROR(php_sock, "Host lookup failed", WSAGetLastError());
