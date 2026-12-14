@@ -10,7 +10,7 @@
  * @strict-properties
  * @not-serializable
  */
-final class CurlSocketPollWeakHandle implements Io\Poll\WeakHandle
+final class CurlSocketPollWeakHandle
 {
     private function __construct() {}
 

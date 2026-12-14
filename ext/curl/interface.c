@@ -33,14 +33,11 @@
 #include <curl/easy.h>
 
 #include "zend_smart_str.h"
-#include "zend_enum.h"
 #include "ext/standard/info.h"
 #include "ext/standard/file.h"
 #include "ext/standard/url.h"
-#include "ext/standard/io_poll.h"
-#include "ext/standard/io_poll_decl.h"
 #include "main/php_poll.h"
-#include "php_io.h"
+#include "php_io_hooks.h"
 #include "curl_private.h"
 #include "curl_socket_handle_arginfo.h"
 
@@ -208,14 +205,8 @@ static bool php_curl_stream_closed(zval *stream)
 }
 
 /* {{{ curl_module_entry */
-static const zend_module_dep curl_deps[] = {
-	ZEND_MOD_REQUIRED("standard")
-	ZEND_MOD_END
-};
-
 zend_module_entry curl_module_entry = {
-	STANDARD_MODULE_HEADER_EX, NULL,
-	curl_deps,
+	STANDARD_MODULE_HEADER,
 	"curl",
 	ext_functions,
 	PHP_MINIT(curl),
@@ -422,8 +413,7 @@ PHP_MINIT_FUNCTION(curl)
 
 	curlfile_register_class();
 
-	php_curl_socket_weak_handle_ce = register_class_CurlSocketPollWeakHandle(
-		php_io_poll_weak_handle_class_entry);
+	php_curl_socket_weak_handle_ce = register_class_CurlSocketPollWeakHandle();
 	php_curl_socket_weak_handle_ce->create_object = php_curl_socket_handle_create_object;
 	memcpy(&php_curl_socket_handle_object_handlers, &std_object_handlers,
 		sizeof(zend_object_handlers));
@@ -2581,7 +2571,6 @@ static void php_curl_socket_entry_invalidate(php_curl_socket_entry *e)
 {
 	php_poll_handle_object *h = PHP_POLL_HANDLE_OBJ_FROM_ZOBJ(e->handle);
 	((php_curl_socket_handle_data *)h->handle_data)->socket = CURL_SOCKET_BAD;
-	php_poll_handle_invalidate(e->handle);
 }
 
 static void php_curl_socket_entry_free(php_curl_socket_entry *e)
