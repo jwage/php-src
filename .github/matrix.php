@@ -187,7 +187,12 @@ function select_jobs($repository, $trigger, $nightly, $labels, $php_version, $re
             ? ['zts' => [true, false]]
             : ['zts' => [false]];
     }
-    return $jobs;
+    return experiment_jobs($jobs);
+}
+
+/** Temporary: only measure the sharded macOS job. */
+function experiment_jobs(array $jobs): array {
+    return ['MACOS' => $jobs['MACOS']];
 }
 
 $trigger = $argv[1] ?? 'schedule';
