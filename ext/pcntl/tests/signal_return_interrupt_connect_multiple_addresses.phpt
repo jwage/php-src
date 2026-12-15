@@ -6,7 +6,9 @@ posix
 sockets
 --SKIPIF--
 <?php
-if (PHP_OS_FAMILY === 'Windows') die("skip not for Windows");
+// A connection attempt to a listener whose accept queue is full hangs on Linux, which drops it; other
+// systems refuse it at once, so there is nothing for a signal to interrupt
+if (PHP_OS_FAMILY !== 'Linux') die("skip a full accept queue hangs a connection attempt on Linux only");
 $infos = @socket_addrinfo_lookup('localhost', null, ['ai_socktype' => SOCK_STREAM]);
 $families = [];
 foreach ($infos ?: [] as $info) {
