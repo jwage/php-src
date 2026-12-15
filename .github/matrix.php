@@ -47,6 +47,22 @@ function get_current_version(): array {
     return [$major, $minor];
 }
 
+/**
+ * The slowest jobs run their tests in several slices on separate runners, see
+ * the --shard option of run-tests.php. The jobs of the first slice also run the
+ * steps that are not sharded.
+ */
+const LINUX_X64_ASAN_SHARDS = 3;
+const MACOS_SHARDS = 2;
+
+function shard_entries(array $entry, int $count): array {
+    $entries = [];
+    for ($i = 1; $i <= $count; $i++) {
+        $entries[] = $entry + ['shard' => "$i/$count", 'label' => "_SHARD_{$i}_OF_{$count}"];
+    }
+    return $entries;
+}
+
 function select_jobs($repository, $trigger, $nightly, $labels, $php_version, $ref, $all_variations) {
     $no_jobs = in_array('CI: No jobs', $labels, true);
     $all_jobs = in_array('CI: All jobs', $labels, true) || $nightly;
@@ -99,6 +115,7 @@ function select_jobs($repository, $trigger, $nightly, $labels, $php_version, $re
         $jobs['LINUX_PPC64'] = true;
     }
     if ($all_jobs || !$no_jobs || $test_linux_x64) {
+        $asan = ['name' => '_ASAN', 'asan' => true, 'debug' => true, 'repeat' => false, 'variation' => false, 'zts' => true];
         $jobs['LINUX_X64']['matrix'] = $all_variations
             ? [
                 'name' => [''],
@@ -108,14 +125,17 @@ function select_jobs($repository, $trigger, $nightly, $labels, $php_version, $re
                 'variation' => [false],
                 'zts' => [true, false],
                 'include' => [
-                    ['name' => '_ASAN', 'asan' => true, 'debug' => true, 'repeat' => false, 'variation' => false, 'zts' => true],
+                    ...shard_entries($asan, LINUX_X64_ASAN_SHARDS),
                     ['name' => '_REPEAT', 'asan' => false, 'debug' => true, 'repeat' => true, 'variation' => false, 'zts' => false],
                     ['name' => '_VARIATION', 'asan' => false, 'debug' => true, 'repeat' => false, 'variation' => true, 'zts' => true],
                 ],
             ]
             : ['include' => [
-                ['name' => '', 'asan' => false, 'debug' => false, 'repeat' => false, 'variation' => false, 'zts' => false],
-                ['name' => '_ASAN', 'asan' => true, 'debug' => true, 'repeat' => false, 'variation' => false, 'zts' => true],
+                // The interpreter and JIT test runs of the release build are
+                // independent, so they run as two jobs.
+                ['name' => '', 'asan' => false, 'debug' => false, 'repeat' => false, 'variation' => false, 'zts' => false, 'phase' => 'interpreter', 'label' => '_INTERPRETER'],
+                ['name' => '', 'asan' => false, 'debug' => false, 'repeat' => false, 'variation' => false, 'zts' => false, 'phase' => 'jit', 'label' => '_JIT'],
+                ...shard_entries($asan, LINUX_X64_ASAN_SHARDS),
             ]];
         $jobs['LINUX_X64']['config']['variation_enable_zend_max_execution_timers'] = version_compare($php_version, '8.3', '>=');
     }
@@ -125,9 +145,11 @@ function select_jobs($repository, $trigger, $nightly, $labels, $php_version, $re
             : ['debug' => [true], 'zts' => [true]];
     }
     if ($all_jobs || !$no_jobs || $test_macos) {
-        $jobs['MACOS']['matrix'] = $all_variations
-            ? ['arch' => ['ARM64'], 'debug' => [true, false], 'zts' => [true, false]]
-            : ['include' => [['arch' => 'ARM64', 'debug' => true, 'zts' => false]]];
+        $macos = [];
+        foreach ($all_variations ? [[true, true], [true, false], [false, true], [false, false]] : [[true, false]] as [$debug, $zts]) {
+            array_push($macos, ...shard_entries(['arch' => 'ARM64', 'debug' => $debug, 'zts' => $zts], MACOS_SHARDS));
+        }
+        $jobs['MACOS']['matrix'] = ['include' => $macos];
         $jobs['MACOS']['config']['version'] = version_compare($php_version, '8.4', '>=') ? '26' : '15';
     }
     if ($all_jobs || $test_msan) {

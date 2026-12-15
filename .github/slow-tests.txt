@@ -1,0 +1,32 @@
+# Tests that run for a long time, relative to the source root. run-tests.php
+# --run-first starts these before all others in a parallel run so the longest
+# test does not begin when the other workers are already out of work.
+# Order: longest first. Durations measured with --asan (CI: LINUX_X64_ASAN).
+ext/mbstring/tests/oom_mb_strcut_filter.phpt # 142.537s
+ext/xml/tests/oom_xml_parse_attributes.phpt # 43.608s
+ext/mbstring/tests/oom_mb_parse_str_vars.phpt # 34.859s
+tests/basic/oom_rfc1867_field_name.phpt # 18.617s
+tests/basic/oom_rfc1867_mb_encoding.phpt # 16.624s
+Zend/tests/oom_unserialize_004.phpt # 15.274s
+Zend/tests/oom_unserialize_012.phpt # 14.985s
+Zend/tests/oom_call_function_003.phpt # 12.925s
+ext/mbstring/tests/oom_mb_eregi_replace.phpt # 12.741s
+ext/mbstring/tests/oom_mb_ereg_replace.phpt # 12.491s
+Zend/tests/oom_unserialize_016.phpt # 12.134s
+Zend/tests/oom_unserialize_001.phpt # 11.856s
+tests/run-test/automatic_worker_limit.phpt # 10.162s
+tests/basic/oom_rfc1867_long_header_line.phpt # 9.831s
+Zend/tests/oom_unserialize_014.phpt # 8.674s
+Zend/tests/oom_unserialize_003.phpt # 8.644s
+Zend/tests/oom_unserialize_002.phpt # 8.385s
+Zend/tests/oom_unserialize_005.phpt # 7.620s
+tests/basic/oom_rfc1867_array_upload_name.phpt # 6.692s
+Zend/tests/exit/exit_values.phpt # 6.395s
+tests/basic/oom_rfc1867_header_continuation.phpt # 6.097s
+tests/basic/oom_rfc1867_early_report.phpt # 6.020s
+Zend/tests/oom_unserialize_006.phpt # 5.944s
+ext/json/tests/json_encode_oom_partial_output.phpt # 5.835s
+ext/soap/tests/oom_soapclient_dorequest_close.phpt # 5.823s
+ext/soap/tests/oom_soapclient_response_headers.phpt # 5.765s
+Zend/tests/gc/gh9993.phpt # 5.555s
+tests/run-test/redirected_parallel.phpt # 5.336s

@@ -49,6 +49,7 @@ runs:
           -d opcache.jit_buffer_size=64M \
           -j$(/usr/bin/nproc) \
           -g FAIL,BORK,LEAK,XLEAK \
+          --run-first .github/slow-tests.txt \
           --no-progress \
           --offline \
           --show-diff \
