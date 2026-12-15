@@ -5,6 +5,8 @@ openssl
 --SKIPIF--
 <?php
 if (!function_exists('proc_open')) die('skip proc_open() not available');
+// it builds and checks 24 MB one 32-bit counter at a time: too slow for the time the tests are given
+if (getenv('SKIP_ASAN') || getenv('SKIP_MSAN')) die('skip too slow in a sanitizer build');
 ?>
 --FILE--
 <?php
