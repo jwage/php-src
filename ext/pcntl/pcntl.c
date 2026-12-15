@@ -354,6 +354,19 @@ PHP_FUNCTION(pcntl_alarm)
 		PHP_RUSAGE_COMMON(from, to); \
 	}
 
+/* Called after a wait*() call failed with EINTR. pcntl_signal() always installs handlers
+ * without SA_RESTART, so the kernel does not restart the call on our behalf: run the pending
+ * handlers and tell whether the call must be restarted. errno is EINTR on return. */
+static bool pcntl_restart_wait(void)
+{
+	if (zend_signal_interrupt_function() == ZEND_SIGNAL_RESTART) {
+		return true;
+	}
+
+	errno = EINTR;
+	return false;
+}
+
 /* {{{ Waits on or returns the status of a forked child as defined by the waitpid() system call */
 PHP_FUNCTION(pcntl_waitpid)
 {
@@ -382,13 +395,19 @@ PHP_FUNCTION(pcntl_waitpid)
 			RETURN_THROWS();
 		}
 
-		memset(&rusage, 0, sizeof(struct rusage));
-		child_id = wait4((pid_t) pid, &status, options, &rusage);
+		do {
+			memset(&rusage, 0, sizeof(struct rusage));
+			child_id = wait4((pid_t) pid, &status, options, &rusage);
+		} while (child_id < 0 && errno == EINTR && pcntl_restart_wait());
 	} else {
-		child_id = waitpid((pid_t) pid, &status, options);
+		do {
+			child_id = waitpid((pid_t) pid, &status, options);
+		} while (child_id < 0 && errno == EINTR && pcntl_restart_wait());
 	}
 #else
-	child_id = waitpid((pid_t) pid, &status, options);
+	do {
+		child_id = waitpid((pid_t) pid, &status, options);
+	} while (child_id < 0 && errno == EINTR && pcntl_restart_wait());
 #endif
 
 	if (child_id < 0) {
@@ -429,6 +448,7 @@ PHP_FUNCTION(pcntl_waitid)
 		Z_PARAM_ZVAL(z_rusage)
 	ZEND_PARSE_PARAMETERS_END();
 
+restart_waitid:
 	errno = 0;
 	memset(&siginfo, 0, sizeof(siginfo_t));
 
@@ -458,6 +478,10 @@ PHP_FUNCTION(pcntl_waitid)
 #else /* POSIX */
 	status = waitid((idtype_t) idtype, (id_t) id, &siginfo, (int) options);
 #endif
+
+	if (status == -1 && errno == EINTR && pcntl_restart_wait()) {
+		goto restart_waitid;
+	}
 
 	if (status == -1) {
 		PCNTL_G(last_error) = errno;
@@ -496,15 +520,23 @@ PHP_FUNCTION(pcntl_wait)
 			RETURN_THROWS();
 		}
 
-		memset(&rusage, 0, sizeof(struct rusage));
-		child_id = wait3(&status, options, &rusage);
+		do {
+			memset(&rusage, 0, sizeof(struct rusage));
+			child_id = wait3(&status, options, &rusage);
+		} while (child_id < 0 && errno == EINTR && pcntl_restart_wait());
 	} else if (options) {
-		child_id = wait3(&status, options, NULL);
+		do {
+			child_id = wait3(&status, options, NULL);
+		} while (child_id < 0 && errno == EINTR && pcntl_restart_wait());
 	} else {
-		child_id = wait(&status);
+		do {
+			child_id = wait(&status);
+		} while (child_id < 0 && errno == EINTR && pcntl_restart_wait());
 	}
 #else
-	child_id = wait(&status);
+	do {
+		child_id = wait(&status);
+	} while (child_id < 0 && errno == EINTR && pcntl_restart_wait());
 #endif
 	if (child_id < 0) {
 		PCNTL_G(last_error) = errno;

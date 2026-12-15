@@ -898,6 +898,7 @@ php_socket_t php_network_connect_socket_to_host_ex(php_stream *stream, const cha
 		)
 {
 	int num_addrs, n, fatal = 0;
+	int connect_error = 0;
 	php_socket_t sock;
 	struct sockaddr **sal, **psal, *sa;
 	struct timeval working_timeout;
@@ -1073,10 +1074,20 @@ php_socket_t php_network_connect_socket_to_host_ex(php_stream *stream, const cha
 
 		n = php_network_connect_socket(stream, sock, sa, socklen, asynchronous,
 				timeout ? &working_timeout : NULL,
-				error_string, error_code);
+				error_string, &connect_error);
+
+		if (error_code) {
+			*error_code = connect_error;
+		}
 
 		if (n != -1) {
 			goto connected;
+		}
+
+		if (connect_error == EINTR) {
+			/* A signal handler asked to interrupt the connection attempt: do not
+			 * try the remaining addresses. */
+			fatal = 1;
 		}
 
 		/* adjust timeout for next attempt */
