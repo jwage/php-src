@@ -52,7 +52,7 @@ function get_current_version(): array {
  * the --shard option of run-tests.php. The jobs of the first slice also run the
  * steps that are not sharded.
  */
-const LINUX_X64_ASAN_SHARDS = 3;
+const LINUX_X64_ASAN_SHARDS = 4;
 const MACOS_SHARDS = 2;
 const WINDOWS_SHARDS = 2;
 
