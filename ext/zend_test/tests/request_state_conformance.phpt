@@ -180,12 +180,14 @@ $cases['json'] = [
     [JSON_ERROR_SYNTAX, JSON_ERROR_NONE, JSON_ERROR_SYNTAX],
 ];
 
-$cases['libxml'] = [
-    function () { libxml_use_internal_errors(true); return libxml_use_internal_errors(); },
-    fn() => libxml_use_internal_errors(),
-    fn() => libxml_use_internal_errors(),
-    [true, false, true],
-];
+if (extension_loaded('libxml')) {
+    $cases['libxml'] = [
+        function () { libxml_use_internal_errors(true); return libxml_use_internal_errors(); },
+        fn() => libxml_use_internal_errors(),
+        fn() => libxml_use_internal_errors(),
+        [true, false, true],
+    ];
+}
 
 $cases['pcre'] = [
     function () { @preg_match('/./u', "\xff"); return preg_last_error(); },
@@ -279,7 +281,7 @@ if (extension_loaded('odbc')) {
 
 if (extension_loaded('posix')) {
     $cases['posix'] = [
-        function () { @posix_kill(PHP_INT_MAX >> 40, 0); return posix_get_last_error(); },
+        function () { @posix_kill(0x7fffff, 0); return posix_get_last_error(); },
         fn() => posix_get_last_error(),
         fn() => posix_get_last_error(),
         [3, 0, 3],

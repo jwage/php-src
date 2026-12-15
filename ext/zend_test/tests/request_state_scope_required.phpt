@@ -19,9 +19,15 @@ if (file_exists("$dir/zend_test." . PHP_SHLIB_SUFFIX)) {
 }
 array_push($args, '-d', 'zend_test.register_entry_without_scope=1', '-r', 'echo "started\n";');
 
-$process = proc_open($args, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-$out = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+/* The process stops half way through its startup, which a sanitizer build reports as leaks: a long
+ * report that would hide the message (and, with the two streams in two pipes, block on the one
+ * that is not read). So it does not look for leaks, and both streams go to one pipe. */
+$sanitizer = getenv('ASAN_OPTIONS');
+putenv('ASAN_OPTIONS=' . ($sanitizer ? "$sanitizer:" : '') . 'detect_leaks=0');
+$process = proc_open($args, [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes);
+$out = stream_get_contents($pipes[1]);
 $status = proc_close($process);
+putenv($sanitizer === false ? 'ASAN_OPTIONS' : "ASAN_OPTIONS=$sanitizer");
 
 var_dump($status !== 0);
 var_dump(str_contains($out, 'started'));
