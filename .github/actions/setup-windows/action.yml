@@ -11,7 +11,9 @@ runs:
         mysql --port=3306 --user=root --password="" -e "ALTER USER 'root'@'localhost' IDENTIFIED BY 'Password12!'; FLUSH PRIVILEGES;"
     - name: Setup MSSQL
       shell: pwsh
-      run: .github/scripts/windows/setup-mssql.ps1
+      # Runs in the background while the build compiles, see the "Wait for
+      # MSSQL" step of the job.
+      run: .github/scripts/windows/mssql-background.ps1 start
     - name: Setup PostgreSQL
       shell: pwsh
       run: |

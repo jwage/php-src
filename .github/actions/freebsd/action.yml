@@ -14,6 +14,8 @@ runs:
       with:
         release: '14.4'
         usesh: true
+        # The runner has 4 vCPUs, the VM gets all of them.
+        cpu: 4
         copyback: false
         disable-cache: true
         # Temporarily disable sqlite, as FreeBSD ships it with disabled double quotes. We'll need to fix our tests.
@@ -93,7 +95,7 @@ runs:
             --with-config-file-scan-dir=/etc/php.d \
             ${{ inputs.configurationParameters }}
 
-          gmake -j2
+          gmake -j4
           mkdir /etc/php.d
           gmake install > /dev/null
           echo opcache.enable_cli=1 > /etc/php.d/opcache.ini
@@ -107,7 +109,7 @@ runs:
           export STACK_LIMIT_DEFAULTS_CHECK=1
           export RUN_RESOURCE_HEAVY_TESTS=1
           sapi/cli/php run-tests.php \
-            -P -q -j2 \
+            -P -q -j4 \
             -g FAIL,BORK,LEAK,XLEAK \
             --no-progress \
             --offline \
