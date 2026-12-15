@@ -13,10 +13,12 @@ require_once __DIR__ . '/tester.inc';
 
 /* Compiles a shim that is LD_PRELOADed into php-fpm and makes the libc calls
  * a request cannot poll (name lookups, unlink) as slow as a broken resolver or a
- * network file system would. IOSHIM_MS is the delay. Returns null without a compiler. */
+ * network file system would. IOSHIM_MS is the delay. Returns null without a compiler, and in a
+ * sanitizer build: the runtime of a sanitizer has to be the first library loaded, so a library
+ * preloaded into php-fpm stops it from starting. */
 function worker_io_shim(string $dir): ?string
 {
-    if (PHP_OS_FAMILY !== 'Linux') {
+    if (PHP_OS_FAMILY !== 'Linux' || getenv('SKIP_ASAN') || getenv('SKIP_MSAN')) {
         return null;
     }
     $src = $dir . '/worker-io-shim.c';

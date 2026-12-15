@@ -5,7 +5,7 @@ FPM: worker mode - the garbage collection of the session files lets the other re
 include "skipif.inc";
 require_once "worker-io.inc";
 if (PHP_OS_FAMILY !== 'Linux' || !extension_loaded('session')) die("skip Linux with session");
-if (!worker_io_shim(sys_get_temp_dir())) die("skip no C compiler for the slow file system shim");
+if (!worker_io_shim(sys_get_temp_dir())) die("skip no C compiler for the slow file system shim (not in a sanitizer build)");
 ?>
 --FILE--
 <?php
