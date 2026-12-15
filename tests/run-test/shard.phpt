@@ -39,9 +39,10 @@ function runTests(array $arguments): array
     fclose($pipes[1]);
     proc_close($process);
 
-    preg_match_all('/^PASS .*\[.*?([^\/\\\\]+\/[^\/\\\\]+\.phpt)\]/m', $output, $matches);
-    sort($matches[1]);
-    return [$matches[1], $output];
+    preg_match_all('/^PASS .*\[.*?([^\/\\\\]+)[\/\\\\]([^\/\\\\]+\.phpt)\]/m', $output, $matches, PREG_SET_ORDER);
+    $tests = array_map(fn($match) => "$match[1]/$match[2]", $matches);
+    sort($tests);
+    return [$tests, $output];
 }
 
 $root = __DIR__ . '/shard_' . getmypid();
