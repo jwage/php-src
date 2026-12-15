@@ -187,7 +187,30 @@ function select_jobs($repository, $trigger, $nightly, $labels, $php_version, $re
             ? ['zts' => [true, false]]
             : ['zts' => [false]];
     }
-    return $jobs;
+    return experiment_jobs($jobs);
+}
+
+/** Temporary: measure the effect of ASAN's malloc_context_size. */
+function experiment_jobs(array $jobs): array {
+    $asan = ['name' => '_ASAN', 'asan' => true, 'debug' => true, 'repeat' => false, 'variation' => false, 'zts' => true];
+    $include = [];
+    $add = function (int $depth, string $shard, string $repetition) use (&$include, $asan): void {
+        $options = $depth === 30 ? '' : "malloc_context_size=$depth";
+        $include[] = $asan + [
+            'shard' => "$shard/4",
+            'asan_options' => $options,
+            'label' => "_D{$depth}_S{$shard}_{$repetition}",
+        ];
+    };
+    foreach ([30, 10, 5] as $depth) {
+        foreach (['A', 'B', 'C'] as $repetition) {
+            $add($depth, '1', $repetition);
+        }
+    }
+    foreach (['2', '3', '4'] as $shard) {
+        $add(10, $shard, 'A');
+    }
+    return ['LINUX_X64' => ['matrix' => ['include' => $include], 'config' => $jobs['LINUX_X64']['config']]];
 }
 
 $trigger = $argv[1] ?? 'schedule';

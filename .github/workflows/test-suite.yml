@@ -142,6 +142,8 @@ jobs:
     name: "LINUX_X64${{ matrix.name }}_${{ matrix.debug && 'DEBUG' || 'RELEASE' }}_${{ matrix.zts && 'ZTS' || 'NTS' }}${{ matrix.label }}"
     runs-on: ubuntu-${{ fromJson(inputs.branch).config.ubuntu_version }}${{ matrix.asan && fromJson(inputs.branch).config.sanitizer_runner_suffix || '' }}
     timeout-minutes: 180
+    env:
+      ASAN_OPTIONS: ${{ matrix.asan_options }}
     steps:
       - name: git checkout
         uses: actions/checkout@v7
