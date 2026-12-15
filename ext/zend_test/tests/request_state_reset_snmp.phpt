@@ -7,7 +7,8 @@ snmp
 <?php
 
 /* One copy for the process (the library's own options), put back when the last request ends:
- * what RSHUTDOWN(snmp) does for a script that serves one request. */
+ * what RSHUTDOWN(snmp) does for a script that serves one request. Under ZTS other threads run their
+ * own requests at any time, so the options are left alone: a change made by a request stays. */
 
 $state = fn() => [snmp_get_quick_print(), snmp_get_valueretrieval()];
 $boot = $state();
@@ -25,7 +26,7 @@ $results = zend_test_request_context_probe(
 var_dump($results[0] === $results[1]);
 var_dump($results[1] === $results[2]);
 var_dump($results[0] !== $boot);
-var_dump($state() === $boot);
+var_dump(PHP_ZTS ? $state() === $results[0] : $state() === $boot);
 ?>
 --EXPECT--
 bool(true)
