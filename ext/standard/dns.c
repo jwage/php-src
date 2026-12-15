@@ -479,10 +479,18 @@ static int php_dns_search_offloaded(void *handle, const char *name, int type, ui
 	return ret;
 }
 
+/* The resolver state the offloaded search needs to report its failure into. There is none (and
+ * no `handle` in the caller) for a plain res_search(). */
+# if defined(HAVE_RES_NSEARCH) && !defined(HAVE_DNS_SEARCH)
+#  define PHP_DNS_OFFLOAD_HANDLE(handle) ((void *) (handle))
+# else
+#  define PHP_DNS_OFFLOAD_HANDLE(handle) ((void *) NULL)
+# endif
+
 /* var = the search; the offloaded one where requests are interleaved */
 # define PHP_DNS_SEARCH(var, handle, name, type, answer, anslen) do { \
 		if (php_io_can_yield()) { \
-			var = php_dns_search_offloaded((void *) (handle), name, type, answer, anslen); \
+			var = php_dns_search_offloaded(PHP_DNS_OFFLOAD_HANDLE(handle), name, type, answer, anslen); \
 		} else { \
 			var = php_dns_search(handle, name, C_IN, type, answer, anslen); \
 		} \

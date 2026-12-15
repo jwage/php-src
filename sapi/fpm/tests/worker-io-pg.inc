@@ -25,6 +25,12 @@ function pgio_skipif(): void
     if (!getenv('PGSQL_TEST_CONNSTR')) {
         die('skip PGSQL_TEST_CONNSTR is not set');
     }
+    // CI sets it whether or not a server is there: the ext/pgsql tests skip the same way
+    $connection = @pg_connect(getenv('PGSQL_TEST_CONNSTR'));
+    if (!$connection) {
+        die('skip no PostgreSQL server reachable through PGSQL_TEST_CONNSTR');
+    }
+    pg_close($connection);
 }
 
 /** The settings of PGSQL_TEST_CONNSTR as host, port, dbname, user, password. */

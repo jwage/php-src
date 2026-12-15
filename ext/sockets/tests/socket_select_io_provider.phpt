@@ -11,7 +11,7 @@ if (PHP_OS_FAMILY === 'Windows') die('skip no provider select on Windows');
 --FILE--
 <?php
 
-function ms(int $since): float { return (hrtime(true) - $since) / 1e6; }
+function ms(int|float $since): float { return (hrtime(true) - $since) / 1e6; }
 function any_ops(): int { return zend_test_io_provider_active() ? zend_test_io_provider_stats()['calls']['any'] : 0; }
 
 function pair(): array {

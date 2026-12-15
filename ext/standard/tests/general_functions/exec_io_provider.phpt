@@ -37,8 +37,9 @@ var_dump($plain[0], $plain[2], $plain[3]);
 var_dump(zend_test_io_provider_install());
 $with = run();
 $stats = zend_test_io_provider_stats();
-// one operation for each of the 8 commands
-var_dump($stats['calls']['waitpid']);
+// at least one operation for each of the 8 commands (where a process cannot be waited for through a
+// descriptor, one command takes several: the wait is repeated)
+var_dump($stats['calls']['waitpid'] >= 8);
 var_dump($stats['last']['waitpid']['infinite'], $stats['last']['waitpid']['nonblocking'], $stats['last']['waitpid']['handle']);
 var_dump(zend_test_io_provider_uninstall());
 
@@ -58,7 +59,7 @@ string(3) "two"
 int(0)
 int(3)
 bool(true)
-int(8)
+bool(true)
 bool(true)
 bool(false)
 bool(false)

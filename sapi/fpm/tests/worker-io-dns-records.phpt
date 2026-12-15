@@ -5,7 +5,7 @@ FPM: worker mode - dns_get_record(), dns_check_record() and getmxrr() let the ot
 include "skipif.inc";
 require_once "worker-io.inc";
 if (PHP_OS_FAMILY !== 'Linux') die("skip Linux");
-if (!worker_io_shim(sys_get_temp_dir())) die("skip no C compiler for the slow resolver shim");
+if (!worker_io_shim(sys_get_temp_dir())) die("skip no C compiler for the slow resolver shim (not in a sanitizer build)");
 ?>
 --FILE--
 <?php
