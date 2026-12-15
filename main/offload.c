@@ -14,6 +14,7 @@
 #include "php_io_hooks.h"
 #include "php_io_hooks_ext.h"
 #include "php_offload.h"
+#include "php_network.h"
 #include "main/flock_compat.h"
 
 #ifdef PHP_WIN32
@@ -494,7 +495,7 @@ PHPAPI int php_flock_yielding(int fd, int operation)
 		if (flock(fd, operation | LOCK_NB) == 0) {
 			return 0;
 		}
-		if (errno != EAGAIN && errno != EWOULDBLOCK) {
+		if (!PHP_IS_TRANSIENT_ERROR(errno)) {
 			return -1;
 		}
 		if (!php_offload_pause(&ms)) {
