@@ -6,6 +6,8 @@ pcntl
 --SKIPIF--
 <?php
 if (PHP_OS_FAMILY === 'Windows') die("skip no IO hooks harness on Windows");
+// a process with helper threads that forks: the leak check of the sanitizer reports "thread was not suspended"
+if (getenv('SKIP_ASAN') || getenv('SKIP_MSAN')) die("skip fork with helper threads under a sanitizer");
 ?>
 --FILE--
 <?php
