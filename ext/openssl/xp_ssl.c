@@ -2458,10 +2458,30 @@ static zend_result php_openssl_apply_client_session_data(php_stream *stream,
 	return SUCCESS;
 }
 
+bool php_openssl_crypto_method_fits(php_stream *stream, const php_openssl_netstream_data_t *sslsock,
+		int method_flags)
+{
+	if (sslsock->s.is_dgram && (method_flags & PHP_OPENSSL_TLS_METHOD_MASK)) {
+		php_stream_warn(stream, InvalidParam, "The crypto method is for a stream transport (TLS) "
+				"and cannot be used on a datagram socket");
+		return false;
+	}
+	if (!sslsock->s.is_dgram && (method_flags & PHP_OPENSSL_DTLS_METHOD_MASK)) {
+		php_stream_warn(stream, InvalidParam, "The crypto method is for a datagram transport (DTLS) "
+				"and cannot be used on a stream socket");
+		return false;
+	}
+	return true;
+}
+
 zend_result php_openssl_create_server_ctx(php_stream *stream,
 		php_openssl_netstream_data_t *sslsock, int method_flags)
 {
 	zval *val;
+
+	if (!php_openssl_crypto_method_fits(stream, sslsock, method_flags)) {
+		return FAILURE;
+	}
 
 	const SSL_METHOD *method;
 	bool dgram = sslsock->s.is_dgram;
@@ -2698,7 +2718,11 @@ static zend_result php_openssl_conn_attach(php_stream *stream, php_openssl_netst
 	if (sslsock->s.is_dgram && GET_VER_OPT("dtls_link_mtu")) {
 		zend_long mtu = zval_get_long(val);
 		if (mtu > 0) {
-			DTLS_set_link_mtu(sslsock->ssl_handle, (long) mtu);
+			if (DTLS_set_link_mtu(sslsock->ssl_handle, (long) mtu) <= 0) {
+				php_stream_warn(stream, InvalidParam, "The dtls_link_mtu of " ZEND_LONG_FMT
+						" is below the minimum OpenSSL accepts", mtu);
+				return FAILURE;
+			}
 			SSL_set_options(sslsock->ssl_handle, SSL_OP_NO_QUERY_MTU);
 			sslsock->conn->link_mtu = (unsigned) mtu;
 		}
@@ -2727,6 +2751,10 @@ static zend_result php_openssl_setup_crypto(php_stream *stream,
 	 * so let's remember which method was selected */
 	sslsock->is_client = cparam->inputs.method & STREAM_CRYPTO_IS_CLIENT;
 	int method_flags = cparam->inputs.method & ~STREAM_CRYPTO_IS_CLIENT;
+
+	if (!php_openssl_crypto_method_fits(stream, sslsock, method_flags)) {
+		return FAILURE;
+	}
 
 	/* Re-use SSL_CTX if session is set */
 	if (cparam->inputs.session) {
@@ -2966,6 +2994,11 @@ typedef int (*php_openssl_ssl_op)(php_stream *stream, php_openssl_netstream_data
 
 static void php_openssl_transport_error(php_stream *stream, const char *what)
 {
+	php_openssl_netstream_data_t *sslsock = (php_openssl_netstream_data_t *) stream->abstract;
+
+	if (sslsock->quiet) {
+		return;
+	}
 	char *estr = php_socket_strerror(errno, NULL, 0);
 	php_stream_warn(stream, ProtocolError, "SSL: %s failed: %s", what, estr);
 	efree(estr);
@@ -3000,12 +3033,14 @@ static int php_openssl_pump_loop(php_stream *stream, php_openssl_netstream_data_
 			errno = 0;
 			return -1;
 		}
+		if (n > 0) {
+			/* The call took its data: a flush that timed out leaves the rest queued for the next
+			 * call, reporting a timeout here would make the caller send the data a second time */
+			return n;
+		}
 		if (flushed == 0 && errno == ETIMEDOUT) {
 			*timed_out = true;
 			return -1;
-		}
-		if (n > 0) {
-			return n;
 		}
 
 		if (err == SSL_ERROR_WANT_WRITE) {
@@ -3035,7 +3070,11 @@ static int php_openssl_pump_loop(php_stream *stream, php_openssl_netstream_data_
 			return -1;
 		}
 
-		php_openssl_handle_ssl_error(stream, sslsock, n);
+		if (sslsock->quiet) {
+			ERR_clear_error();
+		} else {
+			php_openssl_handle_ssl_error(stream, sslsock, n);
+		}
 		errno = 0;
 		return n;
 	}
@@ -3115,6 +3154,20 @@ int php_openssl_handshake_complete(php_stream *stream, php_openssl_netstream_dat
 		X509_free(peer_cert);
 	}
 	return n;
+}
+
+/* Sends the ciphertext still queued when the SSL layer of a stream ends (the close_notify, and
+ * what a write accepted while the socket had no room), waiting for the socket up to the timeout of
+ * the stream. What is dropped here is data the stream reported as written. */
+static void php_openssl_flush_before_end(php_openssl_netstream_data_t *sslsock)
+{
+	if (sslsock->conn == NULL || php_openssl_conn_tx_empty(sslsock->conn)) {
+		return;
+	}
+
+	php_openssl_deadline dl;
+	php_openssl_deadline_init(&dl, &sslsock->s.timeout);
+	php_openssl_conn_flush(sslsock->conn, &dl);
 }
 
 static int php_openssl_enable_crypto(php_stream *stream,
@@ -3199,7 +3252,7 @@ static int php_openssl_enable_crypto(php_stream *stream,
 	} else if (!cparam->inputs.activate && sslsock->ssl_active && !sslsock->busy) {
 		/* deactivate - common for server/client */
 		SSL_shutdown(sslsock->ssl_handle);
-		php_openssl_conn_flush(sslsock->conn, NULL);
+		php_openssl_flush_before_end(sslsock);
 		sslsock->ssl_active = 0;
 	}
 
@@ -3286,7 +3339,7 @@ static int php_openssl_sockop_close(php_stream *stream, int close_handle) /* {{{
 	if (close_handle) {
 		if (sslsock->ssl_active) {
 			SSL_shutdown(sslsock->ssl_handle);
-			php_openssl_conn_flush(sslsock->conn, NULL);
+			php_openssl_flush_before_end(sslsock);
 			sslsock->ssl_active = 0;
 		}
 		if (sslsock->ssl_handle) {
@@ -3676,8 +3729,10 @@ static int php_openssl_sockop_set_option(php_stream *stream, int option, int val
 						/* A zero timeout asks without waiting, as the poll above did */
 						bool wait = sslsock->s.is_blocked && (tv.tv_sec > 0 || tv.tv_usec > 0);
 						php_openssl_deadline_init(&dl, &tv);
+						sslsock->quiet = 1;
 						int n = php_openssl_pump(stream, sslsock, php_openssl_op_peek, &io,
 								wait ? &dl : NULL, &timed_out);
+						sslsock->quiet = 0;
 						if (n <= 0) {
 							alive = !timed_out && errno == EAGAIN;
 						}

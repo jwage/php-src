@@ -40,6 +40,12 @@
 #define STREAM_CRYPTO_METHOD_DTLSv1_2      (1<<7)
 #define STREAM_CRYPTO_METHOD_DTLSv1_3      (1<<8)
 
+/* The methods of stream transports (SSLv2 to TLSv1.3) and of datagram transports */
+#define PHP_OPENSSL_TLS_METHOD_MASK \
+	(STREAM_CRYPTO_METHOD_SSLv2 | STREAM_CRYPTO_METHOD_SSLv3 | STREAM_CRYPTO_METHOD_TLSv1_0 \
+	| STREAM_CRYPTO_METHOD_TLSv1_1 | STREAM_CRYPTO_METHOD_TLSv1_2 | STREAM_CRYPTO_METHOD_TLSv1_3)
+#define PHP_OPENSSL_DTLS_METHOD_MASK (STREAM_CRYPTO_METHOD_DTLSv1_2 | STREAM_CRYPTO_METHOD_DTLSv1_3)
+
 #ifndef OPENSSL_NO_TLS1_METHOD
 #define HAVE_TLS1 1
 #endif
@@ -228,7 +234,9 @@ typedef struct _php_openssl_netstream_data_t {
 	unsigned peek_only:1;
 	/* An SSL call of the stream is under way */
 	unsigned busy:1;
-	unsigned _spare:29;
+	/* The call only asks whether the peer is there: its errors are the answer, not warnings */
+	unsigned quiet:1;
+	unsigned _spare:28;
 } php_openssl_netstream_data_t;
 
 /* xp_ssl.c, for the DTLS port */
@@ -236,6 +244,11 @@ typedef struct _php_openssl_netstream_data_t {
 extern const php_stream_ops php_openssl_dgram_socket_ops;
 
 int php_openssl_get_ssl_stream_data_index(void);
+/* A DTLS method belongs on a datagram transport and a TLS method on a stream one: warns and
+ * returns false for the other combination, which would otherwise end up as a protocol range of
+ * the wrong family */
+bool php_openssl_crypto_method_fits(php_stream *stream, const php_openssl_netstream_data_t *sslsock,
+		int method_flags);
 /* Builds the SSL_CTX of the stream from its context options */
 zend_result php_openssl_create_server_ctx(php_stream *stream, php_openssl_netstream_data_t *sslsock,
 		int method_flags);
