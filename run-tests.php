@@ -126,6 +126,17 @@ Options:
                 Run the tests multiple times in the same process and check the
                 output of the last execution (CLI SAPI only).
 
+    --shard <i>/<n>
+                Run only the <i>th of <n> disjoint, similarly sized slices of
+                the selected tests (1 <= i <= n). Tests are grouped by their
+                directory, so tests sharing fixtures or a CONFLICTS file stay
+                together. Running every slice runs every test exactly once.
+
+    --run-first <file>
+                Start the tests listed in <file> (one path relative to the
+                source root per line, '#' starts a comment) before all others,
+                so long-running tests do not extend the end of a parallel run.
+
     --bless     Bless failed tests using scripts/dev/bless_tests.php.
 
 HELP;
@@ -153,7 +164,7 @@ function main(): void
            $temp_source, $temp_target, $test_cnt,
            $test_files, $test_idx, $test_results, $testfile,
            $valgrind, $sum_results, $shuffle, $file_cache, $num_repeats,
-           $show_progress;
+           $show_progress, $shard, $run_first;
     // Parallel testing
     global $workers, $workerID;
     global $context_line_count;
@@ -354,6 +365,8 @@ function main(): void
     $preload = false;
     $file_cache = null;
     $shuffle = false;
+    $shard = null;
+    $run_first = [];
     $bless = false;
     $workers = null;
     $workersExplicit = false;
@@ -591,6 +604,12 @@ function main(): void
                     $num_repeats = (int) $argv[++$i];
                     $environment['SKIP_REPEAT'] = 1;
                     break;
+                case '--shard':
+                    $shard = parse_shard($argv[++$i] ?? '');
+                    break;
+                case '--run-first':
+                    $run_first = read_run_first_list($argv[++$i] ?? '');
+                    break;
                 case '--bless':
                     $bless = true;
                     break;
@@ -710,6 +729,7 @@ function main(): void
 
     $test_files = array_unique($test_files);
     $test_files = array_merge($test_files, $redir_tests);
+    $test_files = select_shard($test_files, $shard);
 
     // Run selected tests.
     $test_cnt = count($test_files);
@@ -777,6 +797,7 @@ function main(): void
         }
 
         $test_files = array_unique($test_files);
+        $test_files = select_shard($test_files, $shard);
         usort($test_files, "test_sort");
 
         $start_timestamp = time();
@@ -1236,6 +1257,127 @@ function test_name($name): string
  * @param array|string $a
  * @param array|string $b
  */
+/**
+ * Parses the argument of --shard, "<i>/<n>", into [index (0-based), count].
+ *
+ * @return array{int, int}
+ */
+function parse_shard(string $spec): array
+{
+    if (!preg_match('~^([1-9]\d*)/([1-9]\d*)$~', $spec, $m) || (int) $m[1] > (int) $m[2]) {
+        error("'$spec' is not a valid shard, use --shard <i>/<n> with 1 <= i <= n, e.g. --shard 2/3");
+    }
+
+    return [(int) $m[1] - 1, (int) $m[2]];
+}
+
+/**
+ * Keeps only the tests belonging to the selected shard.
+ *
+ * Tests are grouped by directory, because tests in one directory may depend on
+ * each other, on a common CONFLICTS file or on the same fixtures. Groups are
+ * assigned largest first to the currently smallest shard, with ties broken by
+ * path, so every invocation computes the same partition from the same tree.
+ *
+ * @param array<int, string|array> $test_files
+ * @param array{int, int}|null $shard
+ * @return array<int, string|array>
+ */
+function select_shard(array $test_files, ?array $shard): array
+{
+    if ($shard === null) {
+        return $test_files;
+    }
+
+    [$index, $count] = $shard;
+
+    $groups = [];
+    $others = [];
+    foreach ($test_files as $test) {
+        if (is_string($test)) {
+            $groups[dirname($test)][] = $test;
+        } else {
+            // Tests redirected from another directory run with the first shard.
+            $others[] = $test;
+        }
+    }
+
+    uksort($groups, function (string $a, string $b) use ($groups): int {
+        return count($groups[$b]) <=> count($groups[$a]) ?: strcmp($a, $b);
+    });
+
+    $load = array_fill(0, $count, 0);
+    $selected = $index === 0 ? $others : [];
+    foreach ($groups as $files) {
+        $target = array_search(min($load), $load, true);
+        $load[$target] += count($files);
+        if ($target === $index) {
+            array_push($selected, ...$files);
+        }
+    }
+
+    return $selected;
+}
+
+/**
+ * Reads the list of tests to start first (see --run-first).
+ *
+ * @return array<string, int> Path relative to the source root => rank
+ */
+function read_run_first_list(string $file): array
+{
+    $lines = $file === '' ? false : @file($file, FILE_IGNORE_NEW_LINES);
+    if ($lines === false) {
+        error("Cannot read the --run-first list '$file'.");
+    }
+
+    $rank = [];
+    foreach ($lines as $line) {
+        $line = trim(preg_replace('/#.*$/', '', $line));
+        if ($line !== '') {
+            $rank[$line] = count($rank);
+        }
+    }
+
+    return $rank;
+}
+
+/**
+ * Moves the tests of the --run-first list to the end of the queue, which is
+ * consumed from the back, so they are handed to the workers first and in the
+ * order of the list.
+ *
+ * @param array<int, string> $queue
+ * @return array<int, string>
+ */
+function start_listed_tests_first(array $queue): array
+{
+    global $run_first;
+
+    if (!$run_first) {
+        return $queue;
+    }
+
+    $prefix = TEST_PHP_SRCDIR . DIRECTORY_SEPARATOR;
+    $prefixLength = strlen($prefix);
+    $listed = [];
+    $rest = [];
+    foreach ($queue as $test) {
+        $relative = is_string($test)
+            ? str_replace('\\', '/', str_starts_with($test, $prefix) ? substr($test, $prefixLength) : $test)
+            : null;
+        if ($relative !== null && isset($run_first[$relative])) {
+            $listed[$run_first[$relative]] = $test;
+        } else {
+            $rest[] = $test;
+        }
+    }
+
+    krsort($listed);
+
+    return array_merge($rest, $listed);
+}
+
 function test_sort($a, $b): int
 {
     $a = test_name($a);
@@ -1584,6 +1726,7 @@ function run_all_tests_parallel(array $test_files, array $env, ?string $redir_te
     // for tests with a common conflict key.
     if (!$shuffle) {
         $test_files = array_reverse($test_files);
+        $test_files = start_listed_tests_first($test_files);
     }
 
     // Don't start more workers than test files.
