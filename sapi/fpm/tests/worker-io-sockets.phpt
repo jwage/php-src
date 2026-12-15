@@ -6,7 +6,7 @@ include "skipif.inc";
 require_once "worker-io.inc";
 if (PHP_OS_FAMILY !== 'Linux' || !extension_loaded('sockets')) die("skip Linux with sockets");
 if (!worker_io_php()) die("skip no CLI binary for the peer processes");
-if (!worker_io_shim(sys_get_temp_dir())) die("skip no C compiler for the slow resolver shim");
+if (!worker_io_shim(sys_get_temp_dir())) die("skip no C compiler for the slow resolver shim (not in a sanitizer build)");
 ?>
 --FILE--
 <?php
