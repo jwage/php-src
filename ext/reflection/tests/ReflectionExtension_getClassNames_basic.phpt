@@ -39,5 +39,6 @@ StreamErrorMode
 StreamErrorStore
 StreamException
 StreamPollHandle
+StreamPollWeakHandle
 __PHP_Incomplete_Class
 php_user_filter
