@@ -193,6 +193,7 @@ jobs:
         if: ${{ (inputs.all_variations || !matrix.asan) && matrix.phase != 'jit' }}
         uses: ./.github/actions/test-linux
         with:
+          workers: ${{ matrix.workers }}
           runTestsParameters: >-
             ${{ matrix.shard && format('--shard {0}', matrix.shard) || '' }}
             ${{ matrix.asan && '--asan' || '' }}
@@ -202,6 +203,7 @@ jobs:
         if: ${{ (inputs.all_variations || matrix.asan) && matrix.phase != 'interpreter' }}
         uses: ./.github/actions/test-linux
         with:
+          workers: ${{ matrix.workers }}
           enableOpcache: true
           jitType: tracing
           runTestsParameters: >-
@@ -214,6 +216,7 @@ jobs:
         if: ${{ inputs.all_variations && matrix.phase != 'jit' }}
         uses: ./.github/actions/test-linux
         with:
+          workers: ${{ matrix.workers }}
           enableOpcache: true
           runTestsParameters: >-
             ${{ matrix.shard && format('--shard {0}', matrix.shard) || '' }}
@@ -226,6 +229,7 @@ jobs:
         if: ${{ !matrix.asan && matrix.phase != 'interpreter' }}
         uses: ./.github/actions/test-linux
         with:
+          workers: ${{ matrix.workers }}
           enableOpcache: true
           jitType: function
           runTestsParameters: >-

@@ -187,7 +187,23 @@ function select_jobs($repository, $trigger, $nightly, $labels, $php_version, $re
             ? ['zts' => [true, false]]
             : ['zts' => [false]];
     }
-    return $jobs;
+    return experiment_jobs($jobs);
+}
+
+/** Temporary: only measure the effect of the number of test workers. */
+function experiment_jobs(array $jobs): array {
+    $asan = ['name' => '_ASAN', 'asan' => true, 'debug' => true, 'repeat' => false, 'variation' => false, 'zts' => true];
+    $release = ['name' => '', 'asan' => false, 'debug' => false, 'repeat' => false, 'variation' => false, 'zts' => false];
+    $include = [];
+    foreach ([4, 6, 8, 12] as $workers) {
+        foreach (['A', 'B'] as $repetition) {
+            $include[] = $asan + ['shard' => '1/4', 'workers' => $workers, 'label' => "_SHARD_1_OF_4_J{$workers}_{$repetition}"];
+        }
+    }
+    foreach ([4, 6, 8] as $workers) {
+        $include[] = $release + ['phase' => 'interpreter', 'workers' => $workers, 'label' => "_INTERPRETER_J{$workers}"];
+    }
+    return ['LINUX_X64' => ['matrix' => ['include' => $include], 'config' => $jobs['LINUX_X64']['config']]];
 }
 
 $trigger = $argv[1] ?? 'schedule';
