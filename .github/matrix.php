@@ -54,6 +54,7 @@ function get_current_version(): array {
  */
 const LINUX_X64_ASAN_SHARDS = 3;
 const MACOS_SHARDS = 2;
+const WINDOWS_SHARDS = 2;
 
 function shard_entries(array $entry, int $count): array {
     $entries = [];
@@ -170,7 +171,11 @@ function select_jobs($repository, $trigger, $nightly, $labels, $php_version, $re
                 $matrix[] = ['asan' => false, 'opcache' => true, 'x64' => true, 'zts' => true, 'clang' => true];
             }
         }
-        $jobs['WINDOWS']['matrix'] = ['include' => $matrix];
+        $windows = [];
+        foreach ($matrix as $entry) {
+            array_push($windows, ...shard_entries($entry, WINDOWS_SHARDS));
+        }
+        $jobs['WINDOWS']['matrix'] = ['include' => $windows];
         $jobs['WINDOWS']['config'] = match (true) {
             version_compare($php_version, '8.6', '>=') => ['vs_crt_version' => 'vs18', 'runs_on' => 'windows-2025-vs2026'],
             version_compare($php_version, '8.4', '>=') => ['vs_crt_version' => 'vs17', 'runs_on' => 'windows-2022'],
