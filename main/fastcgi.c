@@ -1002,7 +1002,7 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 		if (fcgi_concurrent) {
 			/* never blocks: a client that does not read gives way to the others */
 			ret = send(req->fd, ((char*)buf)+n, count-n, MSG_DONTWAIT | FCGI_MSG_NOSIGNAL);
-			if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (ret < 0 && PHP_IS_TRANSIENT_ERROR(errno)) {
 				int events = fcgi_wait(req->fd, PHP_POLL_WRITE, FCGI_CONCURRENT_WRITE_TIMEOUT);
 
 				if (events <= 0) {

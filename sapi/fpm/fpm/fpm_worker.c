@@ -597,7 +597,7 @@ static php_scheduler_slot *fpm_async_accept(const struct pollfd *ready)
 	int accepted = fcgi_accept_request(slot->request);
 	/* lost the race for a connection to another child, or the peer went
 	 * away before sending anything: nothing is wrong */
-	bool benign = accepted < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == 0);
+	bool benign = accepted < 0 && (PHP_IS_TRANSIENT_ERROR(errno) || errno == 0);
 	if (accepted == -2) {
 		/* connected, nothing read yet: it comes back when the socket is readable */
 		slot->pending_since = php_scheduler_now_ms();
