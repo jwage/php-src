@@ -27,7 +27,7 @@ function zend_test_ioa_set_yield(bool $yield): void {}
 /** The next wait of the provider (a descriptor or a timer) fails after a short while, once, with the unwind exception */
 function zend_test_ioa_cancel_once(): void {}
 
-/** @return array{polls: int, timers: int} The waits the provider has performed since it was installed */
+/** Returns array{polls: int, timers: int} The waits the provider has performed since it was installed */
 function zend_test_ioa_stats(): array {}
 
 function zend_test_ioa_can_yield(): bool {}
