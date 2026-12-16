@@ -11,7 +11,7 @@ if (PHP_OS_FAMILY === 'Windows') die("skip no IO hooks harness on Windows");
 register_shutdown_function(function () {
     // the abandon callback ran on the calling thread, right when the cancellation was handled
     var_dump(zend_test_offload_abandoned());
-    usleep(600000);
+    usleep(1400000);
     // the withdrawn job never ran, and nothing runs it later or abandons it again
     var_dump(zend_test_offload_abandoned());
     zend_test_ioa_provider_uninstall();
@@ -19,8 +19,8 @@ register_shutdown_function(function () {
 });
 
 zend_test_ioa_provider_install();
-// every helper thread of the pool (4 by default) is busy for 400 ms
-zend_test_offload_occupy(4, 400);
+// every helper thread of the pool (4 by default) is busy for a second
+zend_test_offload_occupy(4, 1000);
 var_dump(zend_test_offload_abandoned());
 
 // the job is queued behind them; the wait is cancelled after 30 ms
