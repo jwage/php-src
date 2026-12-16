@@ -14,6 +14,7 @@
 
 #include "php_poll_internal.h"
 #include "php_io.h"
+#include "zend_hrtime.h"
 #ifndef PHP_WIN32
 # include <unistd.h>
 #endif
@@ -266,6 +267,11 @@ PHPAPI zend_result php_poll_set_max_events_hint(php_poll_ctx *ctx, int max_event
 }
 
 /* Initialize poll context */
+PHPAPI void php_poll_set_yield_waits(php_poll_ctx *ctx, bool yield)
+{
+	ctx->yield_waits = yield;
+}
+
 PHPAPI zend_result php_poll_init(php_poll_ctx *ctx)
 {
 	if (UNEXPECTED(!ctx)) {
@@ -741,3 +747,118 @@ PHPAPI const char *php_poll_error_string(php_poll_error error)
 			return "Unknown error";
 	}
 }
+
+#ifndef PHP_WIN32
+static uint32_t php_poll_yield_events(short events)
+{
+	return ((events & POLLIN) ? PHP_POLL_READ : 0) | ((events & POLLOUT) ? PHP_POLL_WRITE : 0)
+			| ((events & POLLPRI) ? PHP_POLL_PRI : 0);
+}
+
+static short php_poll_yield_revents(uint32_t revents)
+{
+	return (short) (((revents & PHP_POLL_READ) ? POLLIN : 0) | ((revents & PHP_POLL_WRITE) ? POLLOUT : 0)
+			| ((revents & PHP_POLL_PRI) ? POLLPRI : 0) | ((revents & PHP_POLL_ERROR) ? POLLERR : 0)
+			| ((revents & PHP_POLL_HUP) ? POLLHUP : 0));
+}
+
+int php_poll_yield_wait(struct pollfd *fds, unsigned int nfds, zend_long timeout_ms)
+{
+	php_deadline dl;
+
+	if (timeout_ms < 0) {
+		dl = php_io_deadline_infinite();
+	} else {
+		dl = php_io_deadline_from_ns((zend_hrtime_t) MIN(timeout_ms, ZEND_LONG_MAX / 1000000) * 1000000ULL);
+	}
+
+	for (;;) {
+		int ret;
+
+		if (nfds == 0) {
+			bool interrupted = false;
+
+			if (php_io_sleep(dl, &interrupted) == FAILURE) {
+				errno = ECANCELED;
+				return -1;
+			}
+			if (interrupted) {
+				errno = EINTR;
+				return -1;
+			}
+			ret = 0;
+		} else if (nfds == 1) {
+			/* a descriptor that is not valid is what poll() reports: POLLNVAL */
+			uint32_t events = php_poll_yield_events(fds[0].events);
+
+			errno = 0;
+			ret = php_io_poll(NULL, fds[0].fd, events ? events : PHP_POLL_READ, &dl);
+			if (ret > 0) {
+				fds[0].revents = php_poll_yield_revents((uint32_t) ret);
+				ret = 1;
+			}
+		} else {
+			php_io_op *ops = safe_emalloc(nfds + 1, sizeof(php_io_op), 0);
+			php_io_op **members = safe_emalloc(nfds + 1, sizeof(php_io_op *), 0);
+			php_io_op_result *results = safe_emalloc(nfds + 1, sizeof(php_io_op_result), 0);
+			php_io_op any;
+			php_io_op_result result;
+			uint32_t n = 0;
+
+			for (unsigned int i = 0; i < nfds; i++) {
+				uint32_t events = php_poll_yield_events(fds[i].events);
+
+				php_io_op_poll(&ops[n], NULL, fds[i].fd, events ? events : PHP_POLL_READ, dl);
+				members[n] = &ops[n];
+				n++;
+			}
+			php_io_op_any(&any, members, n, results);
+			any.deadline = dl;
+
+			errno = 0;
+			if (php_io_run(&any, &result) == FAILURE) {
+				errno = ECANCELED;
+				ret = -1;
+			} else if (result.status == PHP_IO_DONE && result.error) {
+				errno = result.error;
+				ret = -1;
+			} else if (result.status == PHP_IO_UNSUPPORTED) {
+				int ms = timeout_ms < 0 ? -1 : (int) MIN(timeout_ms, INT_MAX);
+
+				/* the provider cannot wait for them: the thread does */
+				ret = poll(fds, nfds, ms);
+				efree(ops);
+				efree(members);
+				efree(results);
+				return ret;
+			} else {
+				ret = 0;
+				for (unsigned int i = 0; i < nfds; i++) {
+					fds[i].revents = 0;
+				}
+				for (uint32_t k = 0; k < any.u.any.n_results; k++) {
+					if (results[k].status == PHP_IO_DONE && results[k].index < nfds
+							&& results[k].res) {
+						fds[results[k].index].revents = php_poll_yield_revents((uint32_t) results[k].res);
+						ret++;
+					}
+				}
+			}
+			efree(ops);
+			efree(members);
+			efree(results);
+		}
+
+		if (ret != 0) {
+			return ret;
+		}
+		/* nothing is ready: the deadline has passed, or the wakeup was early */
+		if (php_deadline_is_infinite(&dl)) {
+			continue;
+		}
+		if (zend_hrtime() >= dl.hrtime) {
+			return 0;
+		}
+	}
+}
+#endif

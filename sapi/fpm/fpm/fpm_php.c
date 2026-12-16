@@ -15,11 +15,16 @@
 
 #include "fpm.h"
 #include "fpm_php.h"
+#include "php_offload.h"
 #include "fpm_cleanup.h"
 #include "fpm_worker_pool.h"
 #include "zlog.h"
 
 static char **limit_extensions = NULL;
+static char *worker_script = NULL;
+static int worker_concurrency = 1;
+static int worker_terminate_timeout = 0;
+static int worker_blocking_warning = 0;
 
 static int fpm_php_zend_ini_alter_master(char *name, int name_length, char *new_value, int new_value_length, int mode, int stage) /* {{{ */
 {
@@ -206,8 +211,51 @@ int fpm_php_init_main(void)
 	return 0;
 }
 
+int fpm_php_worker_blocking_warning(void)
+{
+	return worker_blocking_warning;
+}
+
+int fpm_php_worker_terminate_timeout(void)
+{
+	return worker_terminate_timeout;
+}
+
+int fpm_php_worker_concurrency(void)
+{
+	return worker_concurrency;
+}
+
+const char *fpm_php_worker_script(void)
+{
+	return worker_script;
+}
+
+bool fpm_php_worker_pool_is_concurrent(const struct fpm_worker_pool_s *wp)
+{
+	return wp->config->worker_script && *wp->config->worker_script && wp->config->worker_concurrency > 1;
+}
+
 int fpm_php_init_child(struct fpm_worker_pool_s *wp) /* {{{ */
 {
+	if (wp->config->worker_script && *wp->config->worker_script) {
+		/* the pool configuration is freed in the child */
+		worker_script = strdup(wp->config->worker_script);
+		if (!worker_script) {
+			return -1;
+		}
+		/* the limits of the settings were checked when the configuration was read */
+		if (fpm_php_worker_pool_is_concurrent(wp)) {
+			worker_concurrency = wp->config->worker_concurrency;
+			worker_terminate_timeout = wp->config->request_terminate_timeout;
+			worker_blocking_warning = wp->config->worker_blocking_warning_ms;
+		}
+		if (wp->config->worker_max_helper_threads > 0) {
+			/* helper threads for calls that cannot be polled (name lookups, files); see main/php_offload.h */
+			php_offload_set_max_threads(wp->config->worker_max_helper_threads);
+		}
+	}
+
 	if (0 > fpm_php_apply_defines(wp) ||
 		0 > fpm_php_set_allowed_clients(wp)) {
 		return -1;

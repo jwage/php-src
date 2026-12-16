@@ -58,6 +58,60 @@ void fpm_request_accepting(void)
 	fpm_scoreboard_update_commit(1, -1, 0, 0, 0, 0, 0, 0, FPM_SCOREBOARD_ACTION_INC, NULL);
 }
 
+/* A child that runs requests side by side (worker.concurrency above 1) accepts a connection only
+ * once one is ready, so after its last request ended no accept call runs that would put the record
+ * back to "accepting": the child stayed "finishing" for ever, never idle for pm = dynamic and
+ * ondemand, which then never trimmed or reaped it. Only the stage and the time of the last
+ * activity change: the counters of the pool were settled by the hooks of each request. */
+void fpm_request_stage_idle(void)
+{
+	struct fpm_scoreboard_proc_s *proc;
+	struct timeval now;
+
+	fpm_clock_get(&now);
+
+	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	if (proc == NULL) {
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+		return;
+	}
+
+	proc->request_stage = FPM_REQUEST_ACCEPTING;
+	proc->tv = now;
+	fpm_scoreboard_proc_release(proc);
+}
+
+void fpm_request_loop_tick(void)
+{
+	struct fpm_scoreboard_proc_s *proc;
+	struct timeval now;
+
+	fpm_clock_get(&now);
+
+	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	if (proc == NULL) {
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+		return;
+	}
+
+	proc->loop_tick = now;
+	fpm_scoreboard_proc_release(proc);
+}
+
+void fpm_request_loop_stop(void)
+{
+	struct fpm_scoreboard_proc_s *proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+
+	if (proc == NULL) {
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+		return;
+	}
+
+	proc->loop_tick.tv_sec = 0;
+	proc->loop_tick.tv_usec = 0;
+	fpm_scoreboard_proc_release(proc);
+}
+
 void fpm_request_reading_headers(void)
 {
 	struct fpm_scoreboard_proc_s *proc;
@@ -151,6 +205,31 @@ void fpm_request_info(void)
 	fpm_scoreboard_proc_release(proc);
 }
 
+void fpm_request_timing_now(fpm_request_timing *timing)
+{
+	fpm_clock_get(&timing->accepted);
+	timing->accepted_epoch = time(NULL);
+#ifdef HAVE_TIMES
+	times(&timing->cpu_accepted);
+#endif
+}
+
+void fpm_request_timing_apply(const fpm_request_timing *timing)
+{
+	struct fpm_scoreboard_proc_s *proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+
+	if (proc == NULL) {
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+		return;
+	}
+	proc->accepted = timing->accepted;
+	proc->accepted_epoch = timing->accepted_epoch;
+#ifdef HAVE_TIMES
+	proc->cpu_accepted = timing->cpu_accepted;
+#endif
+	fpm_scoreboard_proc_release(proc);
+}
+
 void fpm_request_executing(void)
 {
 	struct fpm_scoreboard_proc_s *proc;
@@ -235,6 +314,28 @@ void fpm_request_check_timed_out(struct fpm_child_s *child, struct timeval *now,
 
 	proc = *proc_p;
 	fpm_scoreboard_proc_release(proc_p);
+
+	if (fpm_php_worker_pool_is_concurrent(child->wp)) {
+		/* A child that serves requests side by side keeps no per-request entry in the
+		 * scoreboard (the record is the child's, and what it says belongs to whichever request
+		 * ended last), and it ends a request that waits for too long itself. What it cannot
+		 * do is end a request that never gives way: it does not get to look. Its request loop
+		 * marks that it runs, so a loop that has stopped for that long is a request that is
+		 * overdue, and the child is ended with every request it holds. The slow log needs the
+		 * request that runs, which a backtrace of the process cannot tell. */
+		if (terminate_timeout && (proc.loop_tick.tv_sec || proc.loop_tick.tv_usec)) {
+			struct timeval silent;
+
+			timersub(now, &proc.loop_tick, &silent);
+			if (silent.tv_sec >= terminate_timeout) {
+				fpm_pctl_kill(child->pid, FPM_PCTL_TERM);
+
+				zlog(ZLOG_WARNING, "[pool %s] child %d, a request did not give way for %d.%06d sec, terminating the child (request_terminate_timeout)",
+					child->wp->config->name, (int) child->pid, (int) silent.tv_sec, (int) silent.tv_usec);
+			}
+		}
+		return;
+	}
 
 #if HAVE_FPM_TRACE
 	if (child->slow_logged.tv_sec) {

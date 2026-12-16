@@ -424,6 +424,66 @@ pm.max_spare_servers = 3
 ; Default Value: current directory or / when chroot
 ;chdir = /var/www
 
+; Run this pool in worker mode. Each child runs the script once and keeps it
+; running: the script boots the application and then calls php_worker_handle_request()
+; in a loop, so booting happens once per child instead of once per request. A
+; child handles one request at a time (see worker.concurrency for more), and
+; every request of the pool is passed to the script.
+;
+;   <?php
+;   $app = boot();
+;   while (php_worker_handle_request(function () use ($app) { $app->handle(); })) {}
+;
+; Superglobals, headers, output buffers, sessions, shutdown functions, request
+; bodies and ini_set() changes made by a request are reset between requests.
+; Objects, static variables, globals and open connections are kept, so the
+; application has to be written for that. Reload FPM to pick up changed code, and consider setting
+; pm.max_requests to bound memory leaks.
+; Note: the script boots before the first request, so it sees env[] variables
+;       but not the parameters sent by the web server.
+; Note: relative paths are resolved against the pool prefix.
+; Default Value: not set
+;worker.script = /var/www/app/worker-app.php
+
+; Async worker mode: how many requests one child runs at once. While a request
+; waits (for the network, a file, a database) the child runs another one, so the
+; requests of a child overlap. Requests share the process: keep request data out
+; of statics and singletons. Each request needs a fiber stack (see fiber.stack_size),
+; so memory_limit must cover them all. Needs worker.script: the pool is refused
+; without it, and for a negative value. Above the maximum the maximum is used,
+; with a warning.
+; request_terminate_timeout applies as in the other pools: a request that waits
+; for too long is ended alone, and the master kills a child whose requests never
+; give way (an endless loop, a blocking call) once the child has not run its
+; request loop for that long, together with all the requests it held.
+; request_slowlog_timeout is not used (a backtrace of the process belongs to
+; whichever request runs): it is reset to 0, with a warning.
+; max_input_time bounds the reading of all of a request's input, its headers and
+; its body, as in the other modes: max_execution_time when it is -1, no limit
+; when that is 0 too. A request whose input has not all arrived by then ends as
+; a request does that exceeds max_execution_time while it is read: a fatal
+; error is logged, the response is a 500, the script does not run and the
+; connection is closed. The time of the headers is that of the pool, the time
+; of the body is that of the request's own configuration. Other requests are
+; not held up meanwhile. A client that sends nothing for 5 seconds before its
+; headers are complete, or for 60 seconds between two chunks of the body, is
+; dropped whatever the time, and the headers have 10 seconds in all.
+; Default Value: 1 (one request at a time). At most 1024.
+;worker.concurrency = 16
+
+; The most helper threads the child may start for calls that cannot be polled
+; (name lookups, pipe writes). They are started on first use and shared by all
+; requests of the child. Only in async worker mode (the pool is refused without
+; worker.script, and for a negative value; above the maximum the maximum is used).
+; Default Value: 4. At most 64.
+;worker.max_helper_threads = 4
+
+; Log a warning when a request runs this many milliseconds without waiting while
+; other requests of the child wait for it (CPU-bound code, a blocking library
+; call). 0 turns it off. Only in async worker mode.
+; Default Value: 0
+;worker.blocking_warning_ms = 200
+
 ; Redirect worker stdout and stderr into main error log. If not set, stdout and
 ; stderr will be redirected to /dev/null according to FastCGI specs.
 ; Note: on highloaded environment, this can cause some delay in the page

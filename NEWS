@@ -51,6 +51,17 @@ PHP                                                                        NEWS
 - FPM:
   . Use recommended TYPE, HELP order for OpenMetrics metadata.
     (Marcel Hernandez)
+  . Added worker mode: with the "worker.script" pool directive each child boots
+    an application once and serves requests with it through
+    php_worker_handle_request().
+  . Added async worker mode: with "worker.concurrency" above 1 a child serves
+    several requests at once, one fiber per request, and a request that waits
+    for sleep(), sockets, streams, curl, PostgreSQL and similar IO lets the
+    others run.
+  . Added the "worker.max_helper_threads" and "worker.blocking_warning_ms" pool
+    directives.
+  . request_terminate_timeout now also ends a child of an async worker pool
+    whose requests never give way.
 
 - FTP:
   . Improved performance of downloads in FTP_ASCII mode by writing each

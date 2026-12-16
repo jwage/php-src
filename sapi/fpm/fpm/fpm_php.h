@@ -31,6 +31,16 @@
 struct fpm_worker_pool_s;
 
 int fpm_php_init_child(struct fpm_worker_pool_s *wp);
+/* True for a pool that runs a worker script and several requests at once in each child. For the
+ * master, which reads the pool's configuration. */
+bool fpm_php_worker_pool_is_concurrent(const struct fpm_worker_pool_s *wp);
+/* What the child was told, see fpm_php_init_child() */
+const char *fpm_php_worker_script(void);
+int fpm_php_worker_concurrency(void);
+/* request_terminate_timeout of a pool whose child serves requests concurrently, which
+ * enforces it per request itself; 0 otherwise */
+int fpm_php_worker_terminate_timeout(void);
+int fpm_php_worker_blocking_warning(void);
 char *fpm_php_script_filename(void);
 char *fpm_php_request_uri(void);
 char *fpm_php_request_method(void);

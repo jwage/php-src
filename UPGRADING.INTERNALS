@@ -480,3 +480,23 @@ PHP 8.7 INTERNALS UPGRADE NOTES
 - tsrm_shutdown() and the bundled library-unload hooks automatically disarm
   thread-exit cleanup. Embedders must stop and join all PHP worker threads
   before calling tsrm_shutdown() or unloading PHP.
+
+- FPM worker mode (sapi/fpm, main/fastcgi.h, Zend/zend.h):
+  . FPM is the first user of the request context, the worker lifecycle and the
+    scheduler. fpm_worker.c keeps what is FPM's own: the accept loop, the
+    FastCGI connection of each slot, the scoreboard, the access log, and the
+    unwinding of requests when the script ends. The pool directives
+    worker.script, worker.concurrency, worker.max_helper_threads and
+    worker.blocking_warning_ms are fields of struct fpm_worker_pool_config_s.
+  . main/fastcgi.h (used by FPM and CGI) gains: fcgi_set_concurrent(),
+    fcgi_request_set_idle_hook(), fcgi_request_defer_read() with
+    fcgi_read_accepted(), fcgi_request_wait(), fcgi_request_get_fd(),
+    fcgi_request_get_listen_fd() and fcgi_get_client_ip(). With
+    fcgi_set_concurrent() waits for a client are bounded, a new connection is
+    returned from fcgi_accept_request() as -2 before it is read, and closing a
+    connection does not wait for the client.
+  . Added zend_accel_restart_is_pending() and zend_accel_request_is_uncached()
+    (Zend/zend.h). Opcache sets the callbacks behind them when it loads; a SAPI
+    whose script runs for a long time uses them to end the script so that a
+    pending opcache restart can proceed, which it cannot while a process uses
+    the shared memory.

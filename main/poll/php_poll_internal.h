@@ -17,6 +17,8 @@
 
 #include "php_poll.h"
 #include "php_network.h"
+#include "php_io_hooks.h"
+#include "php_io_hooks_ext.h"
 
 /* Allocation macros */
 #define php_poll_calloc(nmemb, size, persistent) \
@@ -82,6 +84,10 @@ struct php_poll_ctx {
 	uint32_t initialized : 1;
 	uint32_t persistent : 1;
 	uint32_t raw_events : 1;
+	/* waits give way to the other requests of the thread (php_poll_yield_wait()): only for a
+	 * context of the userland API; the core's own queue waits through this very backend when no
+	 * provider takes the wait, and must block */
+	uint32_t yield_waits : 1;
 
 	/* Backend-specific data */
 	void *backend_data;
@@ -187,6 +193,15 @@ static inline zend_hrtime_t php_poll_timespec_to_ns(const struct timespec *timeo
 	}
 	return (zend_hrtime_t) timeout->tv_sec * ZEND_NANO_IN_SEC + (zend_hrtime_t) timeout->tv_nsec;
 }
+
+#ifndef PHP_WIN32
+/* poll() through the IO provider, so that other requests run while this one waits. Used by
+ * the backends when the calling thread can yield (php_io_can_yield()) and the wait is not a
+ * zero one. A timeout_ms below zero waits for ever. A provider that answers before the deadline
+ * with nothing ready is a wakeup, not a timeout: the wait goes on. Returns like poll(); -1 with
+ * errno ECANCELED and an exception pending when the request was torn down meanwhile. */
+int php_poll_yield_wait(struct pollfd *fds, unsigned int nfds, zend_long timeout_ms);
+#endif
 
 static inline int php_poll_timespec_to_ms(const struct timespec *timeout)
 {

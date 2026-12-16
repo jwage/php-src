@@ -14,6 +14,9 @@
 
 #include "php.h"
 #include "php_network.h"
+#ifndef _WIN32
+# include "php_io_hooks.h"
+#endif
 
 #include <string.h>
 #include <stdlib.h>
@@ -192,16 +195,40 @@ struct _fcgi_req_hook {
 	void(*on_close)(void);
 };
 
+typedef union _sa_t {
+	struct sockaddr     sa;
+	struct sockaddr_un  sa_unix;
+	struct sockaddr_in  sa_inet;
+	struct sockaddr_in6 sa_inet6;
+} sa_t;
+
 struct _fcgi_request {
 	int            listen_socket;
 	int            tcp;
 	int            fd;
 	int            id;
 	int            keep;
+	int            read_timeout_ms;
+	/* fcgi_accept_request() leaves the request to be read by fcgi_read_accepted() */
+	bool           defer_read;
+	/* when reading the request must be over, in ms of the monotonic clock; 0 for no limit */
+	uint64_t       read_deadline_ms;
+	/* concurrent mode: all of the request's input (headers and body) must have arrived this
+	 * long after its reading began (max_input_time); 0 for no limit */
+	int            input_limit_s;
+	uint64_t       input_start_ms;
+	/* the end of that time in ms of the monotonic clock; 0 for no limit */
+	uint64_t       input_end_ms;
+	/* a read gave up because that time had passed */
+	bool           input_timed_out;
 #ifdef TCP_NODELAY
 	int            nodelay;
 #endif
 	int            ended;
+	/* the peer, for the access log: client_sa is that of the last connection accepted */
+	sa_t           peer;
+	/* a write to the client failed or timed out: it is not tried again */
+	int            write_failed;
 	int            in_len;
 	int            in_pad;
 
@@ -213,6 +240,10 @@ struct _fcgi_request {
 
 	fcgi_req_hook  hook;
 
+	bool           (*idle)(void);
+	/* the idle hook gave up while waiting for a connection */
+	bool           idle_accepting;
+
 	int            has_env;
 	fcgi_hash      env;
 };
@@ -222,12 +253,13 @@ struct _fcgi_request {
 static fcgi_logger fcgi_log;
 #endif
 
-typedef union _sa_t {
-	struct sockaddr     sa;
-	struct sockaddr_un  sa_unix;
-	struct sockaddr_in  sa_inet;
-	struct sockaddr_in6 sa_inet6;
-} sa_t;
+#define FCGI_IDLE_INTERVAL 500
+
+#if EAGAIN == EWOULDBLOCK
+# define FCGI_ACCEPT_TIMED_OUT(error) ((error) == EAGAIN)
+#else
+# define FCGI_ACCEPT_TIMED_OUT(error) ((error) == EAGAIN || (error) == EWOULDBLOCK)
+#endif
 
 static HashTable fcgi_mgmt_vars;
 
@@ -896,10 +928,55 @@ void fcgi_destroy_request(fcgi_request *req) {
 	free(req);
 }
 
+/* Several requests are served by this process, see below */
+#if !defined(PHP_WIN32) && !defined(MSG_NOSIGNAL)
+/* macOS and some BSDs have no MSG_NOSIGNAL; SIGPIPE is ignored by the SAPIs
+ * that run concurrent requests, as it is for the write() path. */
+# define FCGI_MSG_NOSIGNAL 0
+#elif !defined(PHP_WIN32)
+# define FCGI_MSG_NOSIGNAL MSG_NOSIGNAL
+#endif
+
+/* per thread: each thread of a child that runs requests side by side sets it for itself */
+ZEND_TLS int fcgi_concurrent;
+
+/* how long a client may leave its response unread */
+#define FCGI_CONCURRENT_WRITE_TIMEOUT 60000
+
+#ifndef _WIN32
+/* Waits for the connection through the IO provider of the thread (a request of the async
+ * worker mode gives way to the others there) or, without one, with poll(). Returns what
+ * php_io_poll() does: the events that are ready, 0 when timeout_ms has passed, -1 on an
+ * error, with errno ECANCELED and an exception pending when the request was torn down
+ * while it waited. A signal and a wakeup before the deadline are waited out. */
+static int fcgi_wait(int fd, uint32_t events, int timeout_ms)
+{
+	php_deadline dl = php_io_deadline_from_ms(timeout_ms);
+
+	for (;;) {
+		int ready;
+
+		errno = 0;
+		ready = php_io_poll(NULL, fd, events, &dl);
+		if (ready < 0 && errno == EINTR) {
+			continue;
+		}
+		if (ready == 0 && timeout_ms > 0 && php_io_deadline_remaining(&dl, zend_hrtime()) > 0) {
+			continue;
+		}
+		return ready;
+	}
+}
+#endif
+
 static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t count)
 {
 	int    ret;
 	size_t n = 0;
+
+	if (req->write_failed) {
+		return -1;
+	}
 
 	do {
 #ifdef _WIN32
@@ -922,16 +999,52 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 			}
 		}
 #else
-		ret = write(req->fd, ((char*)buf)+n, count-n);
+		if (fcgi_concurrent) {
+			/* never blocks: a client that does not read gives way to the others */
+			ret = send(req->fd, ((char*)buf)+n, count-n, MSG_DONTWAIT | FCGI_MSG_NOSIGNAL);
+			if (ret < 0 && PHP_IS_TRANSIENT_ERROR(errno)) {
+				int events = fcgi_wait(req->fd, PHP_POLL_WRITE, FCGI_CONCURRENT_WRITE_TIMEOUT);
+
+				if (events <= 0) {
+					req->keep = 0;
+					req->write_failed = 1;
+					return -1;
+				}
+				continue;
+			}
+			if (ret < 0 && errno == ENOTSOCK) {
+				ret = write(req->fd, ((char*)buf)+n, count-n);
+			}
+		} else {
+			ret = write(req->fd, ((char*)buf)+n, count-n);
+		}
 #endif
 		if (ret > 0) {
 			n += ret;
 		} else if (ret <= 0 && errno != 0 && errno != EINTR) {
+			req->write_failed = 1;
 			return ret;
 		}
 	} while (n != count);
 	return n;
 }
+
+/* Several requests are served by this process: no wait for a client may block
+ * the others for long. */
+#define FCGI_CONCURRENT_READ_TIMEOUT 5000
+/* all of a request's headers: a client sending a byte at a time must not hold the process */
+#define FCGI_CONCURRENT_HEADER_TOTAL 10000
+#define FCGI_CONCURRENT_BODY_TIMEOUT 60000
+
+#ifndef _WIN32
+static uint64_t fcgi_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+#endif
 
 static inline ssize_t safe_read(fcgi_request *req, void *buf, size_t count)
 {
@@ -939,6 +1052,34 @@ static inline ssize_t safe_read(fcgi_request *req, void *buf, size_t count)
 	size_t n = 0;
 
 	do {
+#ifndef _WIN32
+		if (fcgi_concurrent) {
+			/* yields to the other requests when called from one, else waits a bounded time */
+			int events;
+			int timeout = req->read_timeout_ms;
+
+			if (req->read_deadline_ms) {
+				uint64_t now = fcgi_now_ms();
+
+				if (now >= req->read_deadline_ms) {
+					req->input_timed_out = req->input_end_ms && now >= req->input_end_ms;
+					req->keep = 0;
+					return -1;
+				}
+				if (req->read_deadline_ms - now < (uint64_t) timeout) {
+					timeout = (int) (req->read_deadline_ms - now);
+				}
+			}
+
+			events = fcgi_wait(req->fd, PHP_POLL_READ, timeout);
+
+			if (events <= 0) {
+				req->input_timed_out = req->input_end_ms && fcgi_now_ms() >= req->input_end_ms;
+				req->keep = 0;
+				return -1;
+			}
+		}
+#endif
 #ifdef _WIN32
 		size_t tmp;
 #endif
@@ -1032,8 +1173,19 @@ static int fcgi_read_request(fcgi_request *req)
 		return 0;
 	}
 
+	req->read_timeout_ms = FCGI_CONCURRENT_READ_TIMEOUT;
+#ifndef _WIN32
+	req->input_timed_out = false;
+	req->input_start_ms = fcgi_concurrent ? fcgi_now_ms() : 0;
+	req->input_end_ms = req->input_limit_s > 0 ? req->input_start_ms + (uint64_t) req->input_limit_s * 1000 : 0;
+	req->read_deadline_ms = fcgi_concurrent ? req->input_start_ms + FCGI_CONCURRENT_HEADER_TOTAL : 0;
+	if (fcgi_concurrent && req->input_end_ms && req->input_end_ms < req->read_deadline_ms) {
+		req->read_deadline_ms = req->input_end_ms;
+	}
+#endif
 	req->keep = 0;
 	req->ended = 0;
+	req->write_failed = 0;
 	req->in_len = 0;
 	req->out_hdr = NULL;
 	req->out_pos = req->out_buf;
@@ -1202,6 +1354,10 @@ int fcgi_read(fcgi_request *req, char *str, int len)
 
 	n = 0;
 	rest = len;
+	/* the script is running: the wait gives way to the other requests */
+	req->read_timeout_ms = FCGI_CONCURRENT_BODY_TIMEOUT;
+	/* while the request's input is read, max_input_time bounds all of it; later it does not apply */
+	req->read_deadline_ms = req->input_end_ms;
 	while (rest > 0) {
 		if (req->in_len == 0) {
 			if (safe_read(req, &hdr, sizeof(fcgi_header)) != sizeof(fcgi_header) ||
@@ -1247,6 +1403,27 @@ int fcgi_read(fcgi_request *req, char *str, int len)
 	return n;
 }
 
+void fcgi_request_set_input_limit(fcgi_request *req, int seconds)
+{
+	req->input_limit_s = seconds > 0 ? seconds : 0;
+#ifndef _WIN32
+	/* a request whose reading has begun: the time counts from there */
+	if (req->input_start_ms) {
+		req->input_end_ms = seconds > 0 ? req->input_start_ms + (uint64_t) seconds * 1000 : 0;
+	}
+#endif
+}
+
+bool fcgi_request_input_timed_out(fcgi_request *req)
+{
+	return req->input_timed_out;
+}
+
+void fcgi_set_concurrent(int enable)
+{
+	fcgi_concurrent = enable;
+}
+
 void fcgi_close(fcgi_request *req, int force, int destroy)
 {
 	if (destroy && req->has_env) {
@@ -1284,8 +1461,9 @@ void fcgi_close(fcgi_request *req, int force, int destroy)
 			char buf[8];
 
 			shutdown(req->fd, SHUT_WR);
-			/* read any remaining data, it may be omitted */
-			while (recv(req->fd, buf, sizeof(buf), 0) > 0) {}
+			/* read any remaining data, it may be omitted; with other requests in
+			 * flight a client that keeps its end open must not hold them up */
+			while (recv(req->fd, buf, sizeof(buf), fcgi_concurrent ? MSG_DONTWAIT : 0) > 0) {}
 		}
 		close(req->fd);
 #endif
@@ -1343,6 +1521,43 @@ static int fcgi_is_allowed(void) {
 	return 0;
 }
 
+
+void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void))
+{
+	req->idle = idle;
+#ifndef _WIN32
+	if (idle) {
+		/* Linux applies this to accept(). Elsewhere accept() keeps blocking and
+		 * the hook is only called on kept connections. */
+		struct timeval timeout = {0, FCGI_IDLE_INTERVAL * 1000};
+
+		setsockopt(req->listen_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	}
+#endif
+}
+
+int fcgi_request_get_fd(fcgi_request *req)
+{
+	return req->fd;
+}
+
+int fcgi_request_get_listen_fd(fcgi_request *req)
+{
+	return req->listen_socket;
+}
+
+bool fcgi_request_wait(fcgi_request *req, int timeout)
+{
+#ifdef _WIN32
+	return true;
+#else
+	int ret = php_pollfd_for_ms(req->fd >= 0 ? req->fd : req->listen_socket, POLLIN, timeout);
+
+	/* errors are left to accept() and read() to report */
+	return ret != 0 && !(ret < 0 && errno == EINTR);
+#endif
+}
+
 int fcgi_accept_request(fcgi_request *req)
 {
 #ifdef _WIN32
@@ -1357,7 +1572,12 @@ int fcgi_accept_request(fcgi_request *req)
 					return -1;
 				}
 
-				req->hook.on_accept();
+				if (req->idle_accepting) {
+					/* the process is already accounted as accepting */
+					req->idle_accepting = false;
+				} else {
+					req->hook.on_accept();
+				}
 #ifdef _WIN32
 				if (!req->tcp) {
 					pipe = (HANDLE)_get_osfhandle(req->listen_socket);
@@ -1388,11 +1608,34 @@ int fcgi_accept_request(fcgi_request *req)
 					sa_t sa;
 					socklen_t len = sizeof(sa);
 
-					FCGI_LOCK(req->listen_socket);
-					req->fd = accept(listen_socket, (struct sockaddr *)&sa, &len);
-					FCGI_UNLOCK(req->listen_socket);
+					while (1) {
+						FCGI_LOCK(req->listen_socket);
+						req->fd = accept(listen_socket, (struct sockaddr *)&sa, &len);
+						FCGI_UNLOCK(req->listen_socket);
+
+						/* only happens once fcgi_request_set_idle_hook() put a
+						 * timeout on the socket, which a reload passes on */
+						if (req->fd >= 0 || in_shutdown || !FCGI_ACCEPT_TIMED_OUT(errno)) {
+							break;
+						}
+						if (fcgi_concurrent) {
+							/* The caller polled the socket and came here because it was readable: another
+							 * child or thread took the connection first. Waiting for the next one here
+							 * would hold up every request this thread is serving (the wait is not a yield
+							 * point), so say so and go back to the loop. */
+							break;
+						}
+						if (req->idle && !req->idle()) {
+							req->idle_accepting = true;
+							return -1;
+						}
+						if (!req->idle) {
+							php_pollfd_for_ms(req->listen_socket, POLLIN, 1000);
+						}
+					}
 
 					client_sa = sa;
+					req->peer = sa;
 					if (req->fd >= 0 && !fcgi_is_allowed()) {
 						fcgi_log(FCGI_ERROR, "Connection disallowed: IP address '%s' has been dropped.", fcgi_get_last_client_ip());
 						closesocket(req->fd);
@@ -1424,6 +1667,17 @@ int fcgi_accept_request(fcgi_request *req)
 #else
 				if (req->fd >= 0) {
 					int ret;
+					/* An accepted socket inherits the receive timeout the idle
+					 * hook puts on the listening socket, which a reload passes
+					 * on. A slow request body must not run into it. */
+					struct timeval no_timeout = {0, 0};
+
+					setsockopt(req->fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+
+					if (fcgi_concurrent) {
+						/* the caller polls the connection and comes back to read it */
+						return -2;
+					}
 
 					do {
 						errno = 0;
@@ -1436,8 +1690,19 @@ int fcgi_accept_request(fcgi_request *req)
 				}
 #endif
 			}
-		} else if (in_shutdown) {
+		} else if (in_shutdown && !fcgi_concurrent) {
 			return -1;
+		}
+#ifndef _WIN32
+		/* a kept connection can stay silent for a long time */
+		while (req->idle && !fcgi_request_wait(req, FCGI_IDLE_INTERVAL)) {
+			if (in_shutdown || !req->idle()) {
+				return -1;
+			}
+		}
+#endif
+		if (req->defer_read) {
+			return req->fd;
 		}
 		req->hook.on_read();
 		int read_result = fcgi_read_request(req);
@@ -1456,6 +1721,58 @@ int fcgi_accept_request(fcgi_request *req)
 			fcgi_close(req, 1, 1);
 		}
 	}
+}
+
+void fcgi_request_defer_read(fcgi_request *req, bool defer)
+{
+	req->defer_read = defer;
+}
+
+/* Answers a request that was accepted and not read, because it cannot be run, and
+ * closes the connection. Nothing waits: the request id is taken from the first record
+ * if it has arrived (it has when the connection was found readable), and a response
+ * that does not fit the socket is dropped. Without an id there is nobody to answer
+ * and the connection is only closed, which the web server reports as a failed upstream. */
+void fcgi_answer_unread(fcgi_request *req, const char *response, size_t len)
+{
+#ifndef _WIN32
+	fcgi_header hdr;
+
+	if (req->fd >= 0
+			&& recv(req->fd, &hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT) == sizeof(hdr)
+			&& hdr.version >= FCGI_VERSION_1 && hdr.type == FCGI_BEGIN_REQUEST) {
+		req->id = (hdr.requestIdB1 << 8) + hdr.requestIdB0;
+		req->ended = 0;
+		req->write_failed = 0;
+		req->out_hdr = NULL;
+		req->out_pos = req->out_buf;
+		fcgi_write(req, FCGI_STDOUT, response, (int) len);
+		fcgi_end(req);
+	}
+#endif
+	/* the request that arrived is read and dropped: closing with it unread would reset the connection */
+	req->keep = 0;
+	fcgi_close(req, 0, 1);
+}
+
+/* Reads the request of a connection fcgi_accept_request() returned with defer_read
+ * set. Gives way to other requests where it waits for the client. Returns the
+ * connection, or -1 when the client went away or sent something invalid, which
+ * closes it. */
+int fcgi_read_accepted(fcgi_request *req)
+{
+	int read_result;
+
+	req->hook.on_read();
+	do {
+		read_result = fcgi_read_request(req);
+	} while (read_result == 2);
+
+	if (read_result == 1) {
+		return req->fd;
+	}
+	fcgi_close(req, 1, 1);
+	return -1;
 }
 
 static inline fcgi_header* open_packet(fcgi_request *req, fcgi_request_type type)
@@ -1512,6 +1829,11 @@ int fcgi_write(fcgi_request *req, fcgi_request_type type, const char *str, int l
 
 	if (len <= 0) {
 		return 0;
+	}
+
+	if (UNEXPECTED(req->ended) && fcgi_concurrent) {
+		/* the response is over, its end record is out: what comes now is not sent */
+		return len;
 	}
 
 	if (req->out_hdr && req->out_hdr->type != type) {
@@ -1709,27 +2031,37 @@ void fcgi_free_mgmt_var_cb(zval *zv)
 	pefree(Z_STR_P(zv), 1);
 }
 
-const char *fcgi_get_last_client_ip(void)
+static const char *fcgi_sa_to_ip(const sa_t *client_sa)
 {
 	static char str[INET6_ADDRSTRLEN];
 
 	/* Ipv4 */
-	if (client_sa.sa.sa_family == AF_INET) {
-		return inet_ntop(client_sa.sa.sa_family, &client_sa.sa_inet.sin_addr, str, INET6_ADDRSTRLEN);
+	if (client_sa->sa.sa_family == AF_INET) {
+		return inet_ntop(client_sa->sa.sa_family, &client_sa->sa_inet.sin_addr, str, INET6_ADDRSTRLEN);
 	}
 #ifdef HAVE_IPV6
 #ifdef IN6_IS_ADDR_V4MAPPED
 	/* Ipv4-Mapped-Ipv6 */
-	if (client_sa.sa.sa_family == AF_INET6
-		&& IN6_IS_ADDR_V4MAPPED(&client_sa.sa_inet6.sin6_addr)) {
-		return inet_ntop(AF_INET, ((char *)&client_sa.sa_inet6.sin6_addr)+12, str, INET6_ADDRSTRLEN);
+	if (client_sa->sa.sa_family == AF_INET6
+		&& IN6_IS_ADDR_V4MAPPED(&client_sa->sa_inet6.sin6_addr)) {
+		return inet_ntop(AF_INET, ((char *)&client_sa->sa_inet6.sin6_addr)+12, str, INET6_ADDRSTRLEN);
 	}
 #endif
 	/* Ipv6 */
-	if (client_sa.sa.sa_family == AF_INET6) {
-		return inet_ntop(client_sa.sa.sa_family, &client_sa.sa_inet6.sin6_addr, str, INET6_ADDRSTRLEN);
+	if (client_sa->sa.sa_family == AF_INET6) {
+		return inet_ntop(client_sa->sa.sa_family, &client_sa->sa_inet6.sin6_addr, str, INET6_ADDRSTRLEN);
 	}
 #endif
 	/* Unix socket */
 	return NULL;
+}
+
+const char *fcgi_get_last_client_ip(void)
+{
+	return fcgi_sa_to_ip(&client_sa);
+}
+
+const char *fcgi_get_client_ip(fcgi_request *req)
+{
+	return req ? fcgi_sa_to_ip(&req->peer) : NULL;
 }
