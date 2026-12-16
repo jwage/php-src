@@ -95,6 +95,16 @@ typedef struct {
 	zend_string *from_address; /* for the ftp and http wrappers */
 	php_stream_context *default_context;
 	bool pclose_wait;
+	struct _php_io_hooks *io_hooks; /* NULL without a provider */
+	uint32_t io_hooks_generation; /* bumped per installed provider */
+	struct _php_io_queue *io_queue; /* core queue, created lazily */
+	pid_t io_queue_pid;
+	struct _php_io_registration *io_registrations;
+	uint32_t io_ops_in_flight;
+	HashTable *io_orphans; /* stream -> queue keeping its ops */
+	HashTable *io_addrinfo;
+	uint32_t io_hooks_locked;
+	bool io_shut_down;
 #ifdef HAVE_GETHOSTBYNAME_R
 	struct hostent tmp_host_info;
 	char *tmp_host_buf;

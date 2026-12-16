@@ -112,4 +112,9 @@ PHP_ZEND_TEST_API void bug79532(off_t *array, size_t elems);
 extern PHP_ZEND_TEST_API int *(*bug79177_cb)(void);
 PHP_ZEND_TEST_API void bug79177(void);
 
+#ifndef PHP_WIN32
+/* io_hooks.c: the C provider for the IO hooks and its helpers */
+void zend_test_io_hooks_init(void);
+#endif
+
 #endif

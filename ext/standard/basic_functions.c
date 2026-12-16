@@ -114,6 +114,7 @@ PHPAPI php_basic_globals basic_globals;
 #include "streamsfuncs.h"
 #include "zend_frameless_function.h"
 #include "basic_functions_arginfo.h"
+#include "php_io.h"
 
 #if __has_feature(memory_sanitizer)
 # include <sanitizer/msan_interface.h>
@@ -420,6 +421,18 @@ PHP_RINIT_FUNCTION(basic) /* {{{ */
 
 	/* Setup default context */
 	FG(default_context) = NULL;
+
+	FG(io_hooks) = NULL;
+	FG(io_queue) = NULL;
+	FG(io_queue_pid) = 0;
+	FG(io_hooks_generation) = 0;
+	FG(io_registrations) = NULL;
+	FG(io_ops_in_flight) = 0;
+	FG(io_orphans) = NULL;
+	FG(io_addrinfo) = NULL;
+	FG(io_hooks_locked) = 0;
+	FG(io_shut_down) = false;
+
 	return SUCCESS;
 }
 /* }}} */
@@ -477,6 +490,9 @@ PHP_RSHUTDOWN_FUNCTION(basic) /* {{{ */
 
 	BG(page_uid) = -1;
 	BG(page_gid) = -1;
+
+	php_io_hooks_request_shutdown();
+
 	return SUCCESS;
 }
 /* }}} */

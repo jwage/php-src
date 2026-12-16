@@ -2555,6 +2555,9 @@ PHP_MINIT_FUNCTION(zend_test)
 	zend_test_observer_init(INIT_FUNC_ARGS_PASSTHRU);
 	zend_test_mm_custom_handlers_minit(INIT_FUNC_ARGS_PASSTHRU);
 	zend_test_fiber_init();
+#ifndef PHP_WIN32
+	zend_test_io_hooks_init();
+#endif
 	zend_test_iterators_init();
 	zend_test_object_handlers_init();
 
