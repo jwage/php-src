@@ -905,8 +905,20 @@ static void fpm_async_wait_not_yielding(void *data)
 		(int) getpid());
 }
 
+static void fpm_async_slot_free(void *data)
+{
+	fpm_async_slot *slot = data;
+
+	if (fcgi_request_get_fd(slot->request) >= 0) {
+		fcgi_close(slot->request, 1, 0);
+	}
+	fcgi_destroy_request(slot->request);
+	pefree(slot, 1);
+}
+
 static const php_scheduler_ops fpm_async_ops = {
 	.slot_init = fpm_async_slot_init,
+	.slot_free = fpm_async_slot_free,
 	.is_draining = fpm_async_is_draining,
 	.drained = fpm_async_drained,
 	.has_pending = fpm_async_has_pending,
@@ -1177,6 +1189,9 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
 	if (fpm_worker_requests_exhausted()) {
 		fcgi_finish_request(request, 0);
 	}
+
+	/* the thread's scheduler (worker.concurrency above 1) is not reachable after this */
+	php_scheduler_free();
 
 	fpm_worker.request = fpm_worker.primary = NULL;
 }
