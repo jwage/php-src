@@ -2,6 +2,8 @@
 A provider that returns early from a socket wait is a wakeup, not a timeout, and not readiness
 --EXTENSIONS--
 zend_test
+--SKIPIF--
+<?php if (!function_exists('zend_test_io_provider_install')) die('skip no IO hooks'); ?>
 --FILE--
 <?php
 zend_test_io_provider_install();

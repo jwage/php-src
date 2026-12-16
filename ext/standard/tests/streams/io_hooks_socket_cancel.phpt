@@ -2,6 +2,8 @@
 A socket wait the provider cancels fails the call with the exception pending, once and without a warning
 --EXTENSIONS--
 zend_test
+--SKIPIF--
+<?php if (!function_exists('zend_test_io_provider_install')) die('skip no IO hooks'); ?>
 --FILE--
 <?php
 zend_test_io_provider_install();

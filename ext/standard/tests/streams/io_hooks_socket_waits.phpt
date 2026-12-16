@@ -2,6 +2,8 @@
 Socket stream waits go through the IO provider: read, accept, connect, write, recvfrom
 --EXTENSIONS--
 zend_test
+--SKIPIF--
+<?php if (!function_exists('zend_test_io_provider_install')) die('skip no IO hooks'); ?>
 --FILE--
 <?php
 zend_test_io_provider_install();

@@ -2,6 +2,8 @@
 Socket streams without an IO provider block and time out as before
 --EXTENSIONS--
 zend_test
+--SKIPIF--
+<?php if (!function_exists('zend_test_io_provider_install')) die('skip no IO hooks'); ?>
 --FILE--
 <?php
 /* Nothing here installs a provider: the reads and writes wait in the kernel, the waits do not reach
