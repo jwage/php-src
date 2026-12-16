@@ -39,7 +39,7 @@ foreach (['poll' => 'write wait', 'waitpid' => 'sendmail wait'] as $op => $what)
     }
     $pid = (int) file_get_contents($pidfile);
 
-    usleep(700000);
+    usleep(1500000);
     // sendmail has exited and nobody has waited for it yet
     var_dump(posix_kill($pid, 0));
     proc_close(proc_open(['true'], [], $pipes));
