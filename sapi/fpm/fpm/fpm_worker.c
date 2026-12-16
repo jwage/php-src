@@ -1031,6 +1031,15 @@ static bool fpm_async_handle_request(zend_fcall_info_cache *fcc)
 	}
 	fcgi_set_concurrent(1);
 
+	/* A child that has served nothing is still "creating" in the scoreboard, which the master
+	 * does not take for idle: one that lost every race for a connection (pm = ondemand forks
+	 * for each one) could never be reaped or trimmed. The record says "accepting" when no
+	 * request runs here, and that is what the hook of accept() says for a child without
+	 * concurrency. */
+	if (php_scheduler_in_flight() == 0) {
+		fpm_request_stage_idle();
+	}
+
 	bool completed = php_scheduler_handle_request(fcc);
 
 	/* With requests still in flight the script's own code between two calls holds them
