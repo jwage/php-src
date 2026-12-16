@@ -825,6 +825,30 @@ PHPAPI bool php_scheduler_init(const php_scheduler_ops *ops, int concurrency)
 	return true;
 }
 
+PHPAPI void php_scheduler_free(void)
+{
+	if (!php_scheduler_state.slots) {
+		return;
+	}
+
+	ZEND_ASSERT(php_scheduler_state.active == 0);
+
+	for (int i = 0; i < php_scheduler_state.size; i++) {
+		php_scheduler_slot *slot = &php_scheduler_state.slots[i];
+
+		if (slot->request_ctx) {
+			php_request_context_destroy(slot->request_ctx);
+		}
+		if (php_scheduler_state.ops->slot_free) {
+			php_scheduler_state.ops->slot_free(slot->data);
+		}
+	}
+
+	pefree(php_scheduler_state.slots, 1);
+	php_scheduler_state.slots = NULL;
+	php_scheduler_state.size = 0;
+}
+
 /* A request completed in the main context: its slot is free again. A request
  * that bailed leaves the application half way through something, so the script is
  * not reused, but the requests that are running finish. */

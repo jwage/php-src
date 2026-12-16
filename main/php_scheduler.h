@@ -88,6 +88,9 @@ typedef struct _php_scheduler_ops {
 	 * record for the slot (a connection handle, timestamps), seen again by every
 	 * callback that has a slot, and with php_scheduler_slot_data(). */
 	void *(*slot_init)(int index);
+	/* Called once per slot when the scheduler is freed (php_scheduler_free()): the
+	 * SAPI releases the record slot_init() returned. May be NULL. */
+	void (*slot_free)(void *data);
 
 	/* The SAPI wants no new requests and the ones in flight to finish (a stop, a
 	 * restart, a shutdown). */
@@ -176,6 +179,12 @@ typedef struct _php_scheduler_ops {
  * false when it already existed (ops and concurrency are then ignored). The IO
  * provider is installed by php_scheduler_handle_request(), while the loop runs. */
 PHPAPI bool php_scheduler_init(const php_scheduler_ops *ops, int concurrency);
+
+/* Frees the scheduler of the calling thread: its slots, the contexts of their requests and,
+ * through slot_free, the SAPI's records. For a thread that ends, whose state nothing can
+ * reach afterwards. No request may be in flight. A later php_scheduler_init() creates it
+ * again. */
+PHPAPI void php_scheduler_free(void);
 
 /* Serves requests until one has completed (true) or the SAPI is draining and
  * nothing is in flight (false); also false when poll() keeps failing (see
