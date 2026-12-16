@@ -181,6 +181,9 @@ PHP                                                                        NEWS
     FETCH_CLASS constructor arguments). (Tomasz Kowalczyk)
 
 - PDO_PGSQL:
+  . Calls into libpq wait through the IO hooks or on a helper thread when a
+    provider that can suspend the request is installed. Nothing changes
+    without one.
   . Improved performance of the SQL parser that handles placeholders.
     (brainexe)
   . Improved performance of fetching integer columns. (brainexe)
@@ -191,6 +194,11 @@ PHP                                                                        NEWS
   . Fixed bug GH-24990 (Statement unusable after a failed execute()). (lazerg)
 
 - PGSQL:
+  . Calls into libpq wait through the IO hooks or on a helper thread when a
+    provider that can suspend the request is installed. Nothing changes
+    without one.
+  . Fixed an endless loop when a connection in the middle of a COPY was drained
+    at the end of a request (a persistent connection in that state is reset).
   . Fixed pg_lo_write() rejecting data containing null bytes. (Ilia Alshanetsky)
   . Improved performance of pg_fetch_assoc(), pg_fetch_array(),
     pg_fetch_object() and pg_fetch_all() by creating the field names once per
