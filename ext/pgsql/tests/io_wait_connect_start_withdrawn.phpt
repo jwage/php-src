@@ -14,14 +14,14 @@ $port = (int) substr(strrchr(stream_socket_get_name($server, false), ':'), 1);
 
 register_shutdown_function(function () use ($server) {
     zend_test_ioa_provider_uninstall();
-    usleep(600000);
+    usleep(1400000);
     // the connection was never started, and nothing started it later
     var_dump(stream_socket_accept($server, 0.2));
 });
 
 zend_test_ioa_provider_install();
-// every helper thread is busy for 400 ms
-zend_test_offload_occupy(4, 400);
+// every helper thread is busy for a second
+zend_test_offload_occupy(4, 1000);
 zend_test_ioa_cancel_once();
 pg_connect("host=127.0.0.1 port=$port dbname=x user=x connect_timeout=10");
 echo "not reached\n";
