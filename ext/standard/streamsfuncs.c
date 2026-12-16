@@ -20,6 +20,7 @@
 #include "php_ini.h"
 #include "streamsfuncs.h"
 #include "php_network.h"
+#include "php_io_hooks_ext.h"
 #include "php_string.h"
 #include "streams/php_streams_int.h"
 #ifdef HAVE_UNISTD_H
@@ -138,6 +139,13 @@ PHP_FUNCTION(stream_socket_client)
 
 	php_stream_error_operation_begin();
 	context = php_stream_context_from_zval(zcontext, flags & PHP_FILE_NO_DEFAULT_CONTEXT);
+
+	/* A request that can suspend must not share a persistent connection with
+	 * another one: each would read the answer meant for the other, or write
+	 * into its conversation. See php_io_can_yield(). */
+	if ((flags & PHP_STREAM_CLIENT_PERSISTENT) && php_io_can_yield()) {
+		flags &= ~PHP_STREAM_CLIENT_PERSISTENT;
+	}
 
 	if (flags & PHP_STREAM_CLIENT_PERSISTENT) {
 		zend_string *escaped = php_stream_escape_persistent_key(ZSTR_VAL(host), ZSTR_LEN(host));

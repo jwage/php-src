@@ -2557,6 +2557,7 @@ PHP_MINIT_FUNCTION(zend_test)
 	zend_test_fiber_init();
 #ifndef PHP_WIN32
 	zend_test_io_hooks_init();
+	zend_test_io_additions_init(module_number);
 #endif
 	zend_test_iterators_init();
 	zend_test_object_handlers_init();

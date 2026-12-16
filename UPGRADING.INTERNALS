@@ -113,6 +113,42 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . php_post_entries is now exposed as a symbol. Anything replacing POST
     handlers should use this when switching back to PHP's defaults, rather
     than having a copy of it.
+  . Additions to the IO hooks API (main/php_io_hooks_ext.h and main/php_offload.h,
+    not part of php/php-src#23997). A provider registers through
+    php_io_hooks_ext_register() with a php_io_hooks_ext_ops whose first member
+    is the ops table of php_io_hooks, adding a can_yield callback and an owner
+    label; no structure of the hooks API changes. php_io_can_yield() answers
+    whether the code that is about to wait can be parked by the installed
+    provider now (false without a provider, for a provider registered
+    plainly, and while a fiber switch is blocked), where php_io_hooks_active()
+    only says that a provider is installed. php_io_hooks_owner() names the
+    provider. php_offload_run() and php_offload_run_copy() run a blocking C
+    call on a pool of helper threads while the caller is suspended (a Poll
+    operation on a notification pipe) where php_io_can_yield() is true, and
+    in the caller elsewhere; they return false when the wait was cancelled
+    with the unwind exception of exit() pending (see
+    php_io_failed_by_exception()), and the abandon callback of
+    php_offload_run_copy() releases what the job produced. php_flock_yielding()
+    and php_waitpid_yielding() poll without blocking and pause with a Timer
+    operation. The pool needs POSIX threads, so configure links libpthread
+    when it is found, also in NTS builds.
+  . Policies that apply only where php_io_can_yield() is true (a request that
+    can be suspended) and change nothing otherwise:
+    - Persistent connections are not shared between suspended requests, as one
+      would read the answer meant for the other or run inside its transaction.
+      pfsockopen(), stream_socket_client() with STREAM_CLIENT_PERSISTENT,
+      PDO::ATTR_PERSISTENT and pg_pconnect() open a normal connection (which is
+      closed with the request) instead; PDO::getAttribute(PDO::ATTR_PERSISTENT)
+      then returns false. An extension with persistent connections of its own
+      should do the same. mysqli ("p:" host prefix) and the other persistent
+      connections of the bundled extensions are not covered yet: a mysqli
+      persistent connection in use by a suspended request can be handed to
+      another one.
+    - A stream that an operation waits on is frozen (PHP_STREAM_FLAG_IN_USE)
+      by php_io_run() and its wrappers for the whole wait; any other access
+      throws "Concurrent access to a stream". Call sites add nothing to this.
+    - Io\Poll\Context::wait() is not made to yield: it is a blocking wait of
+      its own, and which provider operation it should use is undecided.
   . ZEND_BEGIN_MODULE_REQUEST_GLOBALS(), ZEND_END_MODULE_REQUEST_GLOBALS(),
     ZEND_MODULE_GLOBALS_EX() were added. Extensions with globals are encouraged
     to enclose request-scoped fields between

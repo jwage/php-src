@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include "php_network.h"
+#include "php_io_hooks_ext.h"
 #include "file.h"
 #include "streams/php_streams_int.h"
 
@@ -73,6 +74,13 @@ static void php_fsockopen_stream(INTERNAL_FUNCTION_PARAMETERS, int persistent)
 
 	if (timeout_is_null) {
 		timeout = (double)PG(default_socket_timeout);
+	}
+
+	/* A request that can suspend must not share a persistent connection with
+	 * another one: each would read the answer meant for the other, or write
+	 * into its conversation. See php_io_can_yield(). */
+	if (persistent && php_io_can_yield()) {
+		persistent = 0;
 	}
 
 	if (persistent) {

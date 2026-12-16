@@ -6,6 +6,7 @@ PHP_ARG_ENABLE([zend-test],
 if test "$PHP_ZEND_TEST" != "no"; then
   PHP_NEW_EXTENSION([zend_test], m4_normalize([
       fiber.c
+      io_additions.c
       io_hooks.c
       iterators.c
       object_handlers.c
