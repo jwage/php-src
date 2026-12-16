@@ -17,6 +17,7 @@
 /* {{{ includes */
 #include "php.h"
 #include "php_network.h"
+#include "php_io_hooks.h"
 
 #ifdef HAVE_SYS_SOCKET_H
 #include <sys/socket.h>
@@ -154,6 +155,10 @@ PHP_FUNCTION(gethostbyaddr)
 	hostname = php_gethostbyaddr(addr);
 
 	if (hostname == NULL) {
+		if (UNEXPECTED(EG(exception))) {
+			/* cancelled by the IO provider: the exception is the report */
+			RETURN_THROWS();
+		}
 #ifdef HAVE_IPV6
 		php_error_docref(NULL, E_WARNING, "Address is not a valid IPv4 or IPv6 address");
 #else
@@ -165,6 +170,21 @@ PHP_FUNCTION(gethostbyaddr)
 	}
 }
 /* }}} */
+
+#ifdef HAVE_IPV6
+/* getnameinfo() that is a GetNameInfo operation of the IO hooks provider while one is
+ * installed, and the library's call without one. A lookup the provider cancels fails with an
+ * exception pending. */
+static int php_dns_getnameinfo(const struct sockaddr *sa, socklen_t salen, char *host, size_t hostlen)
+{
+	if (php_io_hooks_active()) {
+		php_deadline dl = php_io_deadline_infinite();
+
+		return php_io_getnameinfo(sa, salen, NI_NAMEREQD, host, hostlen, NULL, 0, &dl);
+	}
+	return getnameinfo(sa, salen, host, hostlen, NULL, 0, NI_NAMEREQD);
+}
+#endif
 
 /* {{{ php_gethostbyaddr */
 static zend_string *php_gethostbyaddr(char *ip)
@@ -179,14 +199,20 @@ static zend_string *php_gethostbyaddr(char *ip)
 	if (inet_pton(AF_INET6, ip, &sa6.sin6_addr)) {
 		sa6.sin6_family = AF_INET6;
 
-		if (getnameinfo((struct sockaddr *)&sa6, sizeof(sa6), out, sizeof(out), NULL, 0, NI_NAMEREQD) != 0) {
+		if (php_dns_getnameinfo((struct sockaddr *)&sa6, sizeof(sa6), out, sizeof(out)) != 0) {
+			if (UNEXPECTED(EG(exception))) {
+				return NULL;
+			}
 			return zend_string_init(ip, strlen(ip), 0);
 		}
 		return zend_string_init(out, strlen(out), 0);
 	} else if (inet_pton(AF_INET, ip, &sa4.sin_addr)) {
 		sa4.sin_family = AF_INET;
 
-		if (getnameinfo((struct sockaddr *)&sa4, sizeof(sa4), out, sizeof(out), NULL, 0, NI_NAMEREQD) != 0) {
+		if (php_dns_getnameinfo((struct sockaddr *)&sa4, sizeof(sa4), out, sizeof(out)) != 0) {
+			if (UNEXPECTED(EG(exception))) {
+				return NULL;
+			}
 			return zend_string_init(ip, strlen(ip), 0);
 		}
 		return zend_string_init(out, strlen(out), 0);

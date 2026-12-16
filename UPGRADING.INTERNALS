@@ -178,6 +178,16 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     contract as php_next_utf8_char() and decodes valid UTF-8 at the call
     site.
 
+- main/network.c, ext/standard/dns.c
+  . While an IO hooks provider is installed, php_network_getaddresses(),
+    php_network_gethostbyname() and gethostbyaddr() look up through the
+    provider's GetAddrInfo and GetNameInfo operations. A failed
+    php_network_gethostbyname() sets h_errno from the getaddrinfo() code. A
+    lookup the provider cancels fails with the exception pending and no
+    warning. res_search() based functions (dns_get_record(), checkdnsrr(),
+    getmxrr()) stay blocking. Without a provider every lookup is the library's
+    call as before.
+
 ========================
 4. OpCode changes
 ========================

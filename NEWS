@@ -258,6 +258,9 @@ PHP                                                                        NEWS
     rmdir(), touch(), chmod() or stat(). (Ilia Alshanetsky)
 
 - Standard:
+  . gethostbyname(), gethostbynamel(), gethostbyaddr() and the host name
+    lookups of stream sockets are GetAddrInfo and GetNameInfo operations of an
+    installed IO hooks provider. Without a provider nothing changes.
   . Made extension names in ini_get_all() case-insensitive. (Weilin Du)
   . Fixed bug GH-25387 (Uploaded files leak in request_parse_body()).
     (Kévin Dunglas)
