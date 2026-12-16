@@ -5,6 +5,7 @@ openssl
 zend_test
 --SKIPIF--
 <?php
+if (!function_exists('zend_test_io_provider_install')) die('skip no IO hooks');
 if (!function_exists("proc_open")) die("skip no proc_open");
 ?>
 --FILE--
