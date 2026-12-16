@@ -232,6 +232,32 @@ static void print_extensions(void) /* {{{ */
 #define STDOUT_FILENO 1
 #endif
 
+/* In worker mode, true in a PHP thread that is not a request thread of this pool
+ * but holds a copy of a request's server context: the threads of ext-parallel
+ * copy SG(server_context) of the request that created the runtime. The request
+ * belongs to its own thread (a request can be over, or its slot used by another
+ * client, while such a thread still runs), so a foreign thread must not write to
+ * its connection or read its environment. Classic FPM keeps its behaviour: the
+ * request is the process's. */
+static inline bool fpm_foreign_thread(void)
+{
+#ifdef ZTS
+	fcgi_request *request = (fcgi_request*) SG(server_context);
+
+	return UNEXPECTED(request && fpm_php_worker_script() && fcgi_request_is_foreign_thread(request));
+#else
+	return false;
+#endif
+}
+
+/* The FastCGI request of the calling thread: NULL in a thread that is not a request thread, so
+ * that such a thread never reaches the connection, the environment or the headers of a request
+ * of another thread, whatever its SG(server_context) holds. */
+static inline fcgi_request *fpm_thread_request(void)
+{
+	return fpm_foreign_thread() ? NULL : (fcgi_request*) SG(server_context);
+}
+
 static inline size_t sapi_cgibin_single_write(const char *str, uint32_t str_length) /* {{{ */
 {
 	ssize_t ret;
@@ -265,7 +291,9 @@ static size_t sapi_cgibin_ub_write(const char *str, size_t str_length) /* {{{ */
 	uint32_t remaining = str_length;
 	size_t ret;
 
-	if (UNEXPECTED(fpm_worker_idle)) {
+	if (UNEXPECTED(fpm_worker_idle || fpm_foreign_thread())) {
+		/* output of a worker script outside of a request, or of a thread that is not
+		 * a request thread, has no client: it goes where the log goes */
 		zend_quiet_write(STDERR_FILENO, str, str_length);
 		return str_length;
 	}
@@ -289,7 +317,7 @@ static void sapi_cgibin_flush(void *server_context) /* {{{ */
 	/* fpm has started, let use fcgi instead of stdout */
 	if (fpm_is_running) {
 		fcgi_request *request = (fcgi_request*) server_context;
-		if (!parent && request && !fpm_worker_idle) {
+		if (!parent && request && !fpm_worker_idle && !fpm_foreign_thread()) {
 			sapi_send_headers();
 			if (!fcgi_flush(request, 0)) {
 				php_handle_aborted_connection();
@@ -315,7 +343,7 @@ static int sapi_cgi_send_headers(sapi_headers_struct *sapi_headers) /* {{{ */
 	bool ignore_status = 0;
 	int response_status = SG(sapi_headers).http_response_code;
 
-	if (SG(request_info).no_headers == 1) {
+	if (SG(request_info).no_headers == 1 || fpm_foreign_thread()) {
 		return  SAPI_HEADER_SENT_SUCCESSFULLY;
 	}
 
@@ -434,6 +462,11 @@ static size_t sapi_cgi_read_post(char *buffer, size_t count_bytes) /* {{{ */
 	int tmp_read_bytes;
 	size_t remaining = SG(request_info).content_length - SG(read_post_bytes);
 
+	if (UNEXPECTED(fpm_foreign_thread())) {
+		/* the body of a request is read by the thread that owns it */
+		return 0;
+	}
+
 	if (remaining < count_bytes) {
 		count_bytes = remaining;
 	}
@@ -473,8 +506,7 @@ static zend_string *sapi_cgibin_getenv(const char *name, size_t name_len) /* {{{
 	char *var = NULL;
 	/* if fpm has started, use fcgi env */
 	if (fpm_is_running) {
-		fcgi_request *request = (fcgi_request*) SG(server_context);
-		var = fcgi_getenv(request, name, name_len);
+		var = fcgi_getenv(fpm_thread_request(), name, name_len);
 		return var ? zend_string_init(var, strlen(var), 0) : NULL;
 	}
 	/* if fpm has not started yet, use std env */
@@ -501,7 +533,7 @@ static char *_sapi_cgibin_putenv(char *name, char *value) /* {{{ */
 
 static char *sapi_cgi_read_cookies(void) /* {{{ */
 {
-	fcgi_request *request = (fcgi_request*) SG(server_context);
+	fcgi_request *request = fpm_thread_request();
 
 	return FCGI_GETENV(request, "HTTP_COOKIE");
 }
@@ -529,8 +561,10 @@ static void cgi_php_load_environment_variables(zval *array_ptr)
 {
 	php_php_import_environment_variables(array_ptr);
 
-	fcgi_request *request = (fcgi_request*) SG(server_context);
-	fcgi_loadenv(request, cgi_php_load_env_var_unfilterd, array_ptr);
+	fcgi_request *request = fpm_thread_request();
+	if (request) {
+		fcgi_loadenv(request, cgi_php_load_env_var_unfilterd, array_ptr);
+	}
 }
 
 static void cgi_php_import_environment_variables(zval *array_ptr)
@@ -560,8 +594,10 @@ static void cgi_php_import_environment_variables(zval *array_ptr)
 	/* call php's original import as a catch-all */
 	php_php_import_environment_variables(array_ptr);
 
-	request = (fcgi_request*) SG(server_context);
-	fcgi_loadenv(request, cgi_php_load_env_var, array_ptr);
+	request = fpm_thread_request();
+	if (request) {
+		fcgi_loadenv(request, cgi_php_load_env_var, array_ptr);
+	}
 }
 
 static void sapi_cgi_register_variables(zval *track_vars_array) /* {{{ */
@@ -629,7 +665,7 @@ static void sapi_cgi_register_variables(zval *track_vars_array) /* {{{ */
 static void sapi_cgi_log_fastcgi(int level, char *message, size_t len)
 {
 
-	fcgi_request *request = (fcgi_request*) SG(server_context);
+	fcgi_request *request = fpm_thread_request();
 
 	/* message is written to FCGI_STDERR if following conditions are met:
 	 * - logging is enabled (fastcgi.logging in php.ini)
@@ -728,12 +764,12 @@ static void php_cgi_ini_activate_user_config(char *path, int path_len, const cha
 
 static int sapi_cgi_pre_request_init(void)
 {
-	fcgi_request *request = (fcgi_request*) SG(server_context);
+	fcgi_request *request = fpm_thread_request();
 	char *path, *doc_root, *server_name;
 	uint32_t path_len, doc_root_len, server_name_len;
 
 	/* PATH_TRANSLATED should be defined at this stage but better safe than sorry :) */
-	if (!SG(request_info).path_translated) {
+	if (!request || !SG(request_info).path_translated) {
 		return FAILURE;
 	}
 
@@ -805,7 +841,10 @@ static int sapi_cgi_deactivate(void) /* {{{ */
 		2. When the first call occurs and the request is not set up, flush fails on FastCGI.
 	*/
 	if (SG(sapi_started)) {
-		if (!parent && !fcgi_finish_request((fcgi_request*)SG(server_context), 0)) {
+		/* a thread that is not a request thread does not own a connection to finish */
+		fcgi_request *request = fpm_thread_request();
+
+		if (!parent && request && !fcgi_finish_request(request, 0)) {
 			php_handle_aborted_connection();
 		}
 	}
@@ -1551,11 +1590,13 @@ static PHP_MINFO_FUNCTION(cgi)
 
 PHP_FUNCTION(fastcgi_finish_request) /* {{{ */
 {
-	fcgi_request *request = (fcgi_request*) SG(server_context);
+	fcgi_request *request = fpm_thread_request();
 
 	ZEND_PARSE_PARAMETERS_NONE();
 
-	if (!fcgi_is_closed(request)) {
+	/* a thread that is not a request thread has no response to finish: closing the connection of
+	 * the request that started it would end the response of another client */
+	if (request && !fcgi_is_closed(request)) {
 		php_output_end_all();
 		php_header();
 
@@ -1576,7 +1617,7 @@ PHP_FUNCTION(fpm_request_headers) /* {{{ */
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	array_init(return_value);
-	if ((request = (fcgi_request*) SG(server_context))) {
+	if ((request = fpm_thread_request())) {
 		fcgi_loadenv(request, sapi_add_request_header, return_value);
 	}
 } /* }}} */

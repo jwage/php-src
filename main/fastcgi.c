@@ -203,6 +203,10 @@ typedef union _sa_t {
 } sa_t;
 
 struct _fcgi_request {
+#if defined(ZTS) && !defined(_WIN32)
+	/* the thread that created it, which is the one that runs the requests read into it */
+	pthread_t      owner;
+#endif
 	int            listen_socket;
 	int            tcp;
 	int            fd;
@@ -893,6 +897,9 @@ static void fcgi_hook_dummy(void) {
 fcgi_request *fcgi_init_request(int listen_socket, void(*on_accept)(void), void(*on_read)(void), void(*on_close)(void))
 {
 	fcgi_request *req = calloc(1, sizeof(fcgi_request));
+#if defined(ZTS) && !defined(_WIN32)
+	req->owner = pthread_self();
+#endif
 	req->listen_socket = listen_socket;
 	req->fd = -1;
 	req->id = -1;
@@ -1974,6 +1981,18 @@ int fcgi_has_env(fcgi_request *req)
 	return req && req->has_env;
 }
 
+/* The owner is the thread that created the request object. It lives as long as the request
+ * object does (the pool's threads end with the child), so the id of an exited thread, which the
+ * system may give to a new one, is not a concern here. */
+bool fcgi_request_is_foreign_thread(const fcgi_request *req)
+{
+#if defined(ZTS) && !defined(_WIN32)
+	return !pthread_equal(req->owner, pthread_self());
+#else
+	return false;
+#endif
+}
+
 char* fcgi_getenv(fcgi_request *req, const char* var, int var_len)
 {
 	unsigned int val_len;
@@ -1986,6 +2005,8 @@ char* fcgi_getenv(fcgi_request *req, const char* var, int var_len)
 char* fcgi_quick_getenv(fcgi_request *req, const char* var, int var_len, unsigned int hash_value)
 {
 	unsigned int val_len;
+
+	if (!req) return NULL;
 
 	return fcgi_hash_get(&req->env, hash_value, (char*)var, var_len, &val_len);
 }
