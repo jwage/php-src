@@ -300,7 +300,7 @@ static inline int pgsql_flush(PGconn *conn)
 
 	while ((ret = PQflush(conn)) == 1) {
 		if (!php_io_can_yield()) {
-			usleep(10000);
+			(void) pgsql_sleep_ms(10);
 			continue;
 		}
 
