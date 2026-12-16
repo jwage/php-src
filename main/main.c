@@ -2017,6 +2017,12 @@ void php_request_shutdown(void *dummy)
 		zend_unset_timeout();
 	} zend_end_try();
 
+	/* 4b. Forget the state a worker script recorded for its requests, while the
+	 * objects it refers to are still alive */
+	zend_try {
+		php_request_context_request_shutdown();
+	} zend_end_try();
+
 	/* 5. Call all extensions RSHUTDOWN functions */
 	if (PG(modules_activated)) {
 		zend_deactivate_modules();
@@ -2070,6 +2076,7 @@ void php_request_shutdown(void *dummy)
 	/* 15. Destroy stream hashes */
 	zend_try {
 		php_shutdown_stream_hashes();
+		php_shutdown_stream_boot_hashes();
 	} zend_end_try();
 
 	/* 16. Free Willy (here be crashes) */
@@ -2353,6 +2360,7 @@ zend_result php_module_startup(sapi_module_struct *sf, zend_module_entry *additi
 	/* initialize stream wrappers registry
 	 * (this uses configuration parameters from php.ini)
 	 */
+	php_request_context_startup();
 	php_init_stream_wrappers(module_number);
 
 	zuv.html_errors = 1;
@@ -2390,6 +2398,10 @@ zend_result php_module_startup(sapi_module_struct *sf, zend_module_entry *additi
 	zend_startup_extensions();
 
 	zend_collect_module_handlers();
+
+#if ZEND_DEBUG
+	php_request_state_audit_at_startup();
+#endif
 
 	/* register additional functions */
 	if (sapi_module.additional_functions) {
@@ -2531,6 +2543,8 @@ void php_module_shutdown(void)
 	if (!module_initialized) {
 		return;
 	}
+
+	php_request_context_shutdown();
 
 	zend_interned_strings_switch_storage(0);
 

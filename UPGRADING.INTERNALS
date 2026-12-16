@@ -233,6 +233,109 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     ZEND_LONG_UINT_OVFL(), ZEND_SIZE_T_INT_OVFL(), ZEND_SIZE_T_UINT_OVFL() and
     the *_CAN_OVFL_* flags were deprecated. Use ZEND_IN_RANGE_OF() instead.
 
+- Request state (new, main/php_request_context.h, included by main/php_main.h):
+  . Everything a request keeps in the process (superglobals, headers, output
+    buffers, ini changes, error handlers, shutdown functions and what
+    extensions keep in their module globals) is described by one entry in a
+    registry. A SAPI that runs several requests in one process, or serves many
+    requests with one script, uses the registry to set a request aside and to
+    reset state between requests, without knowing what the state is. A SAPI
+    that does neither does not need to call anything.
+  . An extension registers an entry with php_request_state_register(ops) from
+    MINIT. php_request_state_ops has: name (the module's name, or a name
+    starting with it and a dot), description, size, suspend, resume, reset,
+    flags and scope. suspend(state) moves the running request's values into
+    state and leaves the module as a request that has done nothing yet would
+    find it; resume(state) drops what the module holds and takes over the
+    saved state. Both must be cheap and must not allocate persistent memory.
+    reset(phase, others_running) is the work RSHUTDOWN does for a request:
+    PHP_REQUEST_RESET_BASELINE records the state a script set up while
+    booting, PHP_REQUEST_RESET_END drops what a request changed; with
+    others_running true, other requests of the process are still in flight and
+    what they share must be left alone. State that is shared by the requests
+    of a process on purpose (opcache, persistent connections, $_ENV, the
+    locale) is registered with PHP_REQUEST_STATE_SHARED and has no size,
+    suspend or resume. scope is required: PHP_REQUEST_STATE_SCOPE_REQUEST for
+    state the whole request shares, PHP_REQUEST_STATE_SCOPE_CONTEXT for state
+    that one flow of execution owns. It is only reported, it changes no
+    behaviour, and an entry without it is an E_CORE_ERROR at startup.
+  . Registration order is the order of resume() and of the baseline reset;
+    suspend() and the end reset run in the opposite order. The engine
+    registers its own entries first (core.*, streams), extensions follow in
+    MINIT order. Register from MINIT only: a context is sized when it is
+    created, so a module registered later (dl()) is not isolated. Registering
+    the same ops twice is ignored. Boot state that an entry records in the
+    baseline reset must be thread local under ZTS, and must be released by
+    the module's RSHUTDOWN too: a script that ends in the middle of a request
+    (php_worker_request_abort()) never reaches the end reset, and its heap, the
+    copies with it, is gone when the SAPI starts the script again.
+  . Limit: only what an entry names is switched. The memory manager, the
+    garbage collector and the object store are shared by every request of
+    the process. A cycle that a suspended request left behind is collected
+    by whichever request runs the collector next, so the destructors and
+    free_obj handlers of that request's objects run with the globals of the
+    other one. An object whose free handler touches switched state of its
+    request (ext/pgsql removes the link from the connections table) can
+    change the wrong request's table. Do not rely on a suspended request's
+    objects being released in its own state; end requests with their cycles
+    collected (gc_collect_cycles() before suspending) where it matters.
+  . A SAPI creates one context per request that can be in flight, after
+    startup, with php_request_context_create(), and calls
+    php_request_context_suspend() / _resume() around the other work; under ZTS
+    a context is only suspended and resumed by the thread that created it.
+    php_request_context_set_idle(enter, leave) tells the engine what "no
+    request is running" means for the SAPI; enter runs at the end of every
+    suspend and leave at the start of every resume, and
+    php_request_context_enter_idle() / _leave_idle() run them by hand. The
+    core.sapi and core.output entries only move SG() and OG() out: a SAPI that
+    runs another request while one is set aside has to set the idle hooks, which
+    put both in the state of a request that has not started.
+    php_request_state_mark_baseline() and php_request_state_reset() are the
+    two halves of the reset that a worker script needs.
+  . main/php_worker.h has what a SAPI that serves many requests with one
+    script calls around a request: php_worker_boot_done() once after the
+    script has booted, then for each request php_worker_request_begin(),
+    php_worker_import_superglobals(), php_worker_request_complete() and
+    php_worker_request_end(others_running), php_worker_request_cleanup()
+    after the response is sent, or php_worker_request_abort() when the script
+    ends in the middle of a request. php_worker_take_exception(),
+    php_worker_report_late_exception(), php_worker_ran_out_of_memory() and
+    php_worker_counter (for a max_requests limit) cover the rest. It knows
+    nothing about FastCGI, fibers or a process manager.
+  . php_request_state_reset(), php_worker_request_complete(),
+    php_worker_request_end() and php_worker_request_cleanup() return a
+    zend_result. A fatal error or a timeout in something they run (a reset
+    hook, a destructor, an output handler, a shutdown function, a directive
+    that is put back) does not unwind to the caller and is not dropped: the
+    rest of the work still runs, and FAILURE is returned (CG(unclean_shutdown)
+    is set). The script is then only partly reset, so the SAPI has to end it
+    and start it again instead of serving another request with it.
+    zend_ini_snapshot_restore() returns a zend_result for the same reason.
+  . php_worker_import_superglobals() builds $_REQUEST, which is otherwise only
+    built when a script is compiled that uses it, for every request of a thread
+    that ever had it: it is built for a handler that was compiled while the
+    script booted, also when the request starts while another one is set aside
+    (suspend takes $_REQUEST out of the symbol table). The thread remembers
+    which JIT superglobals were built; a script that never uses $_REQUEST does
+    not pay for it on any request.
+  . Under ZTS a reset hook must not change what belongs to the whole process
+    while other threads run requests: the umask, the locale, the environment
+    (putenv()), the text domain, the syslog identity and the options of the
+    SNMP library. php_request_state_process_is_shared(others_running) says
+    whether to leave such state alone (always under ZTS, otherwise
+    others_running), also in the baseline phase, where it avoids reading the
+    umask back (umask() cannot be read without setting it, for every thread,
+    for a moment). A worker thread in a ZTS build therefore keeps what a
+    request set there: umask(), putenv(), setlocale(), textdomain() and
+    openlog() persist for the rest of the process; the state of the thread
+    itself (ini values, tick functions, the working directory) is still put
+    back. pcntl signal handlers are not reset by anything here.
+  . Debug builds print the loaded modules that have an RSHUTDOWN and no entry
+    at startup when PHP_REQUEST_STATE_AUDIT is set in the environment
+    (php_request_state_audit()). ext/zend_test has zend_test_request_state_*()
+    helpers; ext/zend_test/tests/request_state_conformance.phpt has a case for
+    every entry and fails for one without a case.
+
 ========================
 2. Build system changes
 ========================

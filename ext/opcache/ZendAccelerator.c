@@ -3068,6 +3068,29 @@ static void accel_reset_pcre_cache(void)
 	} ZEND_HASH_FOREACH_END();
 }
 
+/* Worker mode: RINIT does not run for the requests after the first. Revalidation
+ * and the lookup caches go by the time of the request and its directories. */
+void zend_accel_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_END || !ZCG(accelerator_enabled)) {
+		return;
+	}
+
+	ZCG(request_time) = (time_t)sapi_get_request_time();
+	ZCG(cache_opline) = NULL;
+	ZCG(cache_persistent_script) = NULL;
+	ZCG(include_path_key_len) = 0;
+	ZCG(include_path_check) = true;
+	/* a string made for the request that ended, released by accel_post_deactivate()
+	 * when a script serves one request only */
+	if (ZCG(cwd)) {
+		zend_string_release_ex(ZCG(cwd), 0);
+		ZCG(cwd) = NULL;
+	}
+	ZCG(cwd_key_len) = 0;
+	ZCG(cwd_check) = true;
+}
+
 ZEND_RINIT_FUNCTION(zend_accelerator)
 {
 	if (!ZCG(enabled) || !accel_startup_ok) {

@@ -1,5 +1,5 @@
 /* This is a generated file, edit test.stub.php instead.
- * Stub hash: 76b4cdf0084fd125248b523181100c1a0e5cc7a1
+ * Stub hash: 4a45078f3e23b11f9f4de1a1659594d3f13cd939
  * Has decl header: yes */
 
 #include "zend_attributes.h"
@@ -371,6 +371,26 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_zend_test_gh19792 arginfo_zend_test_void_return
 
+#define arginfo_zend_test_request_state_registry arginfo_zend_test_array_return
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_request_context_probe, 0, 3, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, first, IS_CALLABLE, 0)
+	ZEND_ARG_TYPE_INFO(0, second, IS_CALLABLE, 0)
+	ZEND_ARG_TYPE_INFO(0, third, IS_CALLABLE, 0)
+ZEND_END_ARG_INFO()
+
+#define arginfo_zend_test_request_context_probe_ends arginfo_zend_test_array_return
+
+#define arginfo_zend_test_request_idle_pair arginfo_zend_test_array_return
+
+#define arginfo_zend_test_request_abort_after_baseline arginfo_zend_test_void_return
+
+#define arginfo_zend_test_request_register_late arginfo_zend_test_array_return
+
+#define arginfo_zend_test_release_superglobals arginfo_zend_test_is_pcre_bundled
+
+#define arginfo_zend_test_request_state_audit arginfo_zend_test_array_return
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_handle_post_data, 0, 3, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, stream, IS_MIXED, 0)
 	ZEND_ARG_TYPE_INFO(0, content_type, IS_STRING, 0)
@@ -589,6 +609,14 @@ static ZEND_FUNCTION(zend_test_gh18756);
 static ZEND_FUNCTION(zend_test_opcache_preloading);
 static ZEND_FUNCTION(zend_test_uri_parser);
 static ZEND_FUNCTION(zend_test_gh19792);
+static ZEND_FUNCTION(zend_test_request_state_registry);
+static ZEND_FUNCTION(zend_test_request_context_probe);
+static ZEND_FUNCTION(zend_test_request_context_probe_ends);
+static ZEND_FUNCTION(zend_test_request_idle_pair);
+static ZEND_FUNCTION(zend_test_request_abort_after_baseline);
+static ZEND_FUNCTION(zend_test_request_register_late);
+static ZEND_FUNCTION(zend_test_release_superglobals);
+static ZEND_FUNCTION(zend_test_request_state_audit);
 static ZEND_FUNCTION(zend_test_handle_post_data);
 static ZEND_FUNCTION(zend_new_singleton_array);
 static ZEND_FUNCTION(zend_test_set_local_var);
@@ -787,6 +815,14 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY("zend_test_gh19792", zif_zend_test_gh19792, arginfo_zend_test_gh19792, 0)
 #endif
 #endif
+	ZEND_FE(zend_test_request_state_registry, arginfo_zend_test_request_state_registry)
+	ZEND_FE(zend_test_request_context_probe, arginfo_zend_test_request_context_probe)
+	ZEND_FE(zend_test_request_context_probe_ends, arginfo_zend_test_request_context_probe_ends)
+	ZEND_FE(zend_test_request_idle_pair, arginfo_zend_test_request_idle_pair)
+	ZEND_FE(zend_test_request_abort_after_baseline, arginfo_zend_test_request_abort_after_baseline)
+	ZEND_FE(zend_test_request_register_late, arginfo_zend_test_request_register_late)
+	ZEND_FE(zend_test_release_superglobals, arginfo_zend_test_release_superglobals)
+	ZEND_FE(zend_test_request_state_audit, arginfo_zend_test_request_state_audit)
 	ZEND_FE(zend_test_handle_post_data, arginfo_zend_test_handle_post_data)
 	ZEND_FE(zend_new_singleton_array, arginfo_zend_new_singleton_array)
 	ZEND_FE(zend_test_set_local_var, arginfo_zend_test_set_local_var)

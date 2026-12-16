@@ -152,8 +152,34 @@ PHP_MSHUTDOWN_FUNCTION(assert) /* {{{ */
 }
 /* }}} */
 
+/* assert_options(ASSERT_CALLBACK) as the script set it while booting */
+ZEND_TLS zval assert_boot_callback;
+
+/* See php_request_state_reset(): assert_options(ASSERT_CALLBACK) is per request */
+void php_assert_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		if (!Z_ISUNDEF(assert_boot_callback)) {
+			zval_ptr_dtor(&assert_boot_callback);
+		}
+		ZVAL_COPY(&assert_boot_callback, &ASSERTG(callback));
+		return;
+	}
+
+	/* the boot callback moves back into place, it is recorded again by the next baseline */
+	zval_ptr_dtor(&ASSERTG(callback));
+	ZVAL_COPY_VALUE(&ASSERTG(callback), &assert_boot_callback);
+	ZVAL_UNDEF(&assert_boot_callback);
+}
+
 PHP_RSHUTDOWN_FUNCTION(assert) /* {{{ */
 {
+	/* the script ended in the middle of a request: the copy recorded for it is
+	 * of no use to the next script and its heap goes away */
+	if (!Z_ISUNDEF(assert_boot_callback)) {
+		zval_ptr_dtor(&assert_boot_callback);
+		ZVAL_UNDEF(&assert_boot_callback);
+	}
 	if (Z_TYPE(ASSERTG(callback)) != IS_UNDEF) {
 		zval_ptr_dtor(&ASSERTG(callback));
 		ZVAL_UNDEF(&ASSERTG(callback));

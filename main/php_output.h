@@ -203,6 +203,7 @@ PHPAPI zend_result php_output_end(void);
 PHPAPI void php_output_end_all(void);
 PHPAPI zend_result php_output_discard(void);
 PHPAPI void php_output_discard_all(void);
+PHPAPI void php_output_abandon_all(void);
 
 PHPAPI zend_result php_output_get_contents(zval *p);
 PHPAPI zend_result php_output_get_length(zval *p);
