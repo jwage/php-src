@@ -1,5 +1,5 @@
 /* This is a generated file, edit test.stub.php instead.
- * Stub hash: 4a45078f3e23b11f9f4de1a1659594d3f13cd939
+ * Stub hash: ba0e33aa4acb977fd0150f868cb10a40f3078a17
  * Has decl header: yes */
 
 #include "zend_attributes.h"
@@ -381,6 +381,21 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_zend_test_request_context_probe_ends arginfo_zend_test_array_return
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_scheduler_probe, 0, 2, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, handler, IS_CALLABLE, 0)
+	ZEND_ARG_TYPE_INFO(0, requests, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, terminate_seconds, IS_LONG, 0, "0")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, finish_bailout, _IS_BOOL, 0, "false")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_LONG, 0, "0")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_scheduler_wait, 0, 1, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO(0, ms, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, swallow, IS_LONG, 0, "0")
+ZEND_END_ARG_INFO()
+
+#define arginfo_zend_test_scheduler_request arginfo_zend_test_nodiscard
+
 #define arginfo_zend_test_request_idle_pair arginfo_zend_test_array_return
 
 #define arginfo_zend_test_request_abort_after_baseline arginfo_zend_test_void_return
@@ -612,6 +627,9 @@ static ZEND_FUNCTION(zend_test_gh19792);
 static ZEND_FUNCTION(zend_test_request_state_registry);
 static ZEND_FUNCTION(zend_test_request_context_probe);
 static ZEND_FUNCTION(zend_test_request_context_probe_ends);
+static ZEND_FUNCTION(zend_test_scheduler_probe);
+static ZEND_FUNCTION(zend_test_scheduler_wait);
+static ZEND_FUNCTION(zend_test_scheduler_request);
 static ZEND_FUNCTION(zend_test_request_idle_pair);
 static ZEND_FUNCTION(zend_test_request_abort_after_baseline);
 static ZEND_FUNCTION(zend_test_request_register_late);
@@ -818,6 +836,9 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_FE(zend_test_request_state_registry, arginfo_zend_test_request_state_registry)
 	ZEND_FE(zend_test_request_context_probe, arginfo_zend_test_request_context_probe)
 	ZEND_FE(zend_test_request_context_probe_ends, arginfo_zend_test_request_context_probe_ends)
+	ZEND_FE(zend_test_scheduler_probe, arginfo_zend_test_scheduler_probe)
+	ZEND_FE(zend_test_scheduler_wait, arginfo_zend_test_scheduler_wait)
+	ZEND_FE(zend_test_scheduler_request, arginfo_zend_test_scheduler_request)
 	ZEND_FE(zend_test_request_idle_pair, arginfo_zend_test_request_idle_pair)
 	ZEND_FE(zend_test_request_abort_after_baseline, arginfo_zend_test_request_abort_after_baseline)
 	ZEND_FE(zend_test_request_register_late, arginfo_zend_test_request_register_late)

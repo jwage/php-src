@@ -1,8 +1,8 @@
 /* This is a generated file, edit test.stub.php instead.
- * Stub hash: 4a45078f3e23b11f9f4de1a1659594d3f13cd939 */
+ * Stub hash: ba0e33aa4acb977fd0150f868cb10a40f3078a17 */
 
-#ifndef ZEND_TEST_DECL_4a45078f3e23b11f9f4de1a1659594d3f13cd939_H
-#define ZEND_TEST_DECL_4a45078f3e23b11f9f4de1a1659594d3f13cd939_H
+#ifndef ZEND_TEST_DECL_ba0e33aa4acb977fd0150f868cb10a40f3078a17_H
+#define ZEND_TEST_DECL_ba0e33aa4acb977fd0150f868cb10a40f3078a17_H
 
 typedef enum zend_enum_ZendTestUnitEnum {
 	ZEND_ENUM_ZendTestUnitEnum_Foo = 1,
@@ -27,4 +27,4 @@ typedef enum zend_enum_ZendTestEnumWithInterface {
 	ZEND_ENUM_ZendTestEnumWithInterface_Bar = 2,
 } zend_enum_ZendTestEnumWithInterface;
 
-#endif /* ZEND_TEST_DECL_4a45078f3e23b11f9f4de1a1659594d3f13cd939_H */
+#endif /* ZEND_TEST_DECL_ba0e33aa4acb977fd0150f868cb10a40f3078a17_H */

@@ -12,6 +12,9 @@ PHP                                                                        NEWS
     result is unused (GH-23048). (Artem Ukrainskiy)
   . Fixed bug GH-9993 (Bad performance with hard-coded GC_THRESHOLD_* values).
     (Kamil Tekiela)
+  . Added a fiber scheduler (php_scheduler_init(), php_scheduler_handle_request())
+    that a SAPI can use to serve several requests in one process, switching
+    between them while they wait through an IO provider (php_io_hooks.h).
   . Improved performance of integer to string conversion, used by string casts,
     echo, implode(), json_encode(), serialize() and other places, by emitting
     two digits per step. (Alexander Danilov)
