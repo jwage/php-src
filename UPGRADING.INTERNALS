@@ -132,6 +132,18 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     and php_waitpid_yielding() poll without blocking and pause with a Timer
     operation. The pool needs POSIX threads, so configure links libpthread
     when it is found, also in NTS builds.
+  . File I/O under a provider that can yield (php_io_can_yield(), additions
+    to the IO hooks API, not part of php/php-src#23997): flock() and the
+    session file lock wait through php_flock_yielding(), and a failed or
+    cancelled wait is a failed lock, never a blocking flock(). A plain file
+    stream reads a regular file that is not cached on a helper thread (Linux,
+    preadv2() with RWF_NOWAIT), writes to a device that is not seekable and
+    not a FIFO on a helper thread, and waits for pclose() there; each job
+    owns a dup() of the descriptor, closed exactly once. The files session
+    handler garbage collects an absolute save_path on a helper thread. A
+    cancelled wait fails the stream call with errno ECANCELED and the
+    exception pending, without a notice. Without a provider, or with one
+    that cannot yield, none of this changes.
   . Policies that apply only where php_io_can_yield() is true (a request that
     can be suspended) and change nothing otherwise:
     - Persistent connections are not shared between suspended requests, as one
