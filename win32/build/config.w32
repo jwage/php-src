@@ -298,7 +298,7 @@ AC_DEFINE('HAVE_STRNLEN', 1);
 
 AC_DEFINE('ZEND_CHECK_STACK_LIMIT', 1)
 
-ADD_SOURCES("main/io", "php_io.c php_io_copy_windows.c php_io_hooks.c php_io_hooks_ext.c php_io_queue_poll.c");
+ADD_SOURCES("main/io", "php_io.c php_io_copy_windows.c php_io_hooks.c php_io_hooks_ext.c php_io_pipe_windows.c php_io_queue_poll.c");
 ADD_FLAG("CFLAGS_BD_MAIN_IO", "/D ZEND_ENABLE_STATIC_TSRMLS_CACHE=1");
 
 ADD_SOURCES("main/poll", "poll_backend_wsapoll.c poll_core.c poll_fd_table.c poll_handle.c poll_source.c");
