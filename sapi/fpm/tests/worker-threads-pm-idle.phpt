@@ -82,7 +82,7 @@ EOT;
     }
     echo "$pm: answered $answered of 12; children after the burst: ", children($master) > 1 ? 'several' : 'one or none', "\n";
 
-    for ($i = 0; $i < 300 && children($master) > $expectedAfter; $i++) {
+    for ($i = 0; $i < 100 && children($master) > $expectedAfter; $i++) {
         usleep(100000);
     }
     echo "$pm: children after the burst: ", children($master), " (expected $expectedAfter)\n";
