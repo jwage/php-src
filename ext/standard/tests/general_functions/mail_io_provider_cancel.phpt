@@ -8,7 +8,7 @@ posix
 if (PHP_OS_FAMILY === 'Windows') die("skip no IO provider on Windows");
 ?>
 --INI--
-sendmail_path="echo $$ > {TMP}/mail_io_provider_cancel.pid; sleep 0.3; cat > /dev/null"
+sendmail_path="echo $$ > {TMP}/mail_io_provider_cancel.pid; cat > /dev/null; sleep 0.3"
 --FILE--
 <?php
 
