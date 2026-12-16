@@ -20,6 +20,7 @@
 #include "exec.h"
 #include "SAPI.h"
 #include "main/php_network.h"
+#include "main/php_io.h"
 #include "zend_smart_str.h"
 #ifdef PHP_WIN32
 # include "win32/sockets.h"
@@ -246,6 +247,109 @@ static void _php_free_envp(php_process_env env)
 }
 /* }}} */
 
+#ifdef PHP_EXEC_SPAWN
+/* The environment of this process. On macOS a dylib (libphp, an embedding host) cannot
+ * link to environ; _NSGetEnviron() is the documented way there. */
+# ifdef __APPLE__
+#  include <crt_externs.h>
+#  define PHP_SPAWN_ENVIRON (*_NSGetEnviron())
+# else
+#  define PHP_SPAWN_ENVIRON environ /* declared by php.h */
+# endif
+
+/* Starts "/bin/sh -c cmd" the way popen() does, and returns the process id as well, so
+ * that waiting for the command is a WaitPid operation of its own (pclose() cannot be
+ * one) and the pipe can be read or written as a stream.
+ * child_reads: the pipe is the stdin of the command (the fd is written to), otherwise
+ * its stdout (the fd is read from). The parent's end is above descriptor 2 and close on
+ * exec. Returns 0, or -1 with errno set. */
+int php_spawn_shell_pipe(const char *cmd, bool child_reads, pid_t *pid, int *parent_fd)
+{
+	int fds[2];
+
+	if (pipe(fds) != 0) {
+		return -1;
+	}
+	for (int i = 0; i < 2; i++) {
+		/* A descriptor that is 0, 1 or 2 (the parent has one of them closed) would be
+		 * the one the child is to get: dup2() of a descriptor onto itself does not
+		 * clear FD_CLOEXEC on every libc, and the child would lose its stdin or
+		 * stdout when it executes the shell. popen() moves them out of the way too. */
+		if (fds[i] <= STDERR_FILENO) {
+			int moved = fcntl(fds[i], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+
+			if (moved < 0) {
+				int saved = errno;
+
+				close(fds[0]);
+				close(fds[1]);
+				errno = saved;
+				return -1;
+			}
+			close(fds[i]);
+			fds[i] = moved;
+		}
+		fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+	}
+	int parent_end = child_reads ? fds[1] : fds[0];
+	int child_end = child_reads ? fds[0] : fds[1];
+	int target = child_reads ? STDIN_FILENO : STDOUT_FILENO;
+#ifdef VIRTUAL_DIR
+	const char *cwd = CWDG(cwd).cwd_length ? CWDG(cwd).cwd : "/";
+#endif
+
+#if defined(USE_POSIX_SPAWN) && !defined(PHP_EXEC_NO_SPAWN)
+	posix_spawn_file_actions_t factions;
+	int r;
+
+	posix_spawn_file_actions_init(&factions);
+	r = posix_spawn_file_actions_adddup2(&factions, child_end, target);
+# ifdef VIRTUAL_DIR
+	if (r == 0) {
+		r = POSIX_SPAWN_FILE_ACTIONS_ADDCHDIR(&factions, cwd);
+	}
+# endif
+	if (r == 0) {
+		r = posix_spawn(pid, "/bin/sh", &factions, NULL,
+			(char * const[]) {"sh", "-c", (char *) cmd, NULL}, PHP_SPAWN_ENVIRON);
+	}
+	posix_spawn_file_actions_destroy(&factions);
+	if (r != 0) {
+		close(parent_end);
+		close(child_end);
+		errno = r;
+		return -1;
+	}
+#else
+	/* No posix_spawn_file_actions_addchdir(): the Unix way. Only calls that are safe
+	 * between fork() and exec() run in the child. */
+	pid_t child = fork();
+
+	if (child == 0) {
+		if (dup2(child_end, target) < 0) {
+			_exit(127);
+		}
+# ifdef VIRTUAL_DIR
+		php_ignore_value(chdir(cwd));
+# endif
+		execl("/bin/sh", "sh", "-c", cmd, (char *) NULL);
+		_exit(127);
+	} else if (child < 0) {
+		int saved = errno;
+
+		close(parent_end);
+		close(child_end);
+		errno = saved;
+		return -1;
+	}
+	*pid = child;
+#endif
+	close(child_end);
+	*parent_fd = parent_end;
+	return 0;
+}
+#endif
+
 #ifdef HAVE_SYS_WAIT_H
 static pid_t waitpid_cached(php_process_handle *proc, int *wait_status, int options)
 {
@@ -254,7 +358,14 @@ static pid_t waitpid_cached(php_process_handle *proc, int *wait_status, int opti
 		return proc->child;
 	}
 
-	pid_t wait_pid = waitpid(proc->child, wait_status, options);
+	php_waitpid_reap_orphans();
+
+	/* Without an IO provider this is waitpid(); with one the wait is a WaitPid operation
+	 * that other work can run during. Cancelled, it fails with ECANCELED and an exception
+	 * pending: nothing is cached, and the callers must not wait again. */
+	php_deadline dl;
+	php_deadline_init_infinite(&dl);
+	pid_t wait_pid = php_io_waitpid(NULL, proc->child, wait_status, options, &dl);
 
 	/* The "exit" status is the final status of the process.
 	 * If we were to cache the status unconditionally,
@@ -327,6 +438,12 @@ static void proc_open_rsrc_dtor(zend_resource *rsrc)
 	do {
 		wait_pid = waitpid_cached(proc, &wstatus, waitpid_options);
 	} while (wait_pid == -1 && errno == EINTR);
+
+	if (wait_pid == -1 && errno == ECANCELED) {
+		/* The wait was cut short (the exception is the report): the child still runs,
+		 * and nobody will wait for it, so it must not stay a zombie once it exits */
+		php_waitpid_orphan(proc->child);
+	}
 
 	if (wait_pid <= 0) {
 		FG(pclose_ret) = -1;

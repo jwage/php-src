@@ -113,6 +113,12 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . php_post_entries is now exposed as a symbol. Anything replacing POST
     handlers should use this when switching back to PHP's defaults, rather
     than having a copy of it.
+  . php_waitpid_orphan(pid) and php_waitpid_reap_orphans() (ext/standard/exec.h)
+    hand a child that no request waits for any more to a process wide list that
+    is collected with waitpid(WNOHANG). With an IO provider installed, exec(),
+    shell_exec(), system(), passthru(), mail() and proc_close() wait for their
+    child with php_io_waitpid(); php_spawn_shell_pipe() starts a shell command
+    with a pipe and a known process id.
   . ZEND_BEGIN_MODULE_REQUEST_GLOBALS(), ZEND_END_MODULE_REQUEST_GLOBALS(),
     ZEND_MODULE_GLOBALS_EX() were added. Extensions with globals are encouraged
     to enclose request-scoped fields between
