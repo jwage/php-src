@@ -2507,7 +2507,7 @@ PHPAPI bool php_date_initialize(php_date_obj *dateobj, const char *time_str, siz
 	if (err && err->error_count) {
 		timelib_time_dtor(dateobj->time);
 		dateobj->time = 0;
-		return 0;
+		return false;
 	}
 
 	if (timezone_object) {
@@ -2528,7 +2528,7 @@ PHPAPI bool php_date_initialize(php_date_obj *dateobj, const char *time_str, siz
 				break;
 			default:
 				zend_throw_error(NULL, "The DateTimeZone object has not been correctly initialized by its constructor");
-				return 0;
+				return false;
 		}
 		type = tzobj->type;
 	} else if (dateobj->time->tz_info) {
@@ -2536,7 +2536,7 @@ PHPAPI bool php_date_initialize(php_date_obj *dateobj, const char *time_str, siz
 	} else {
 		tzi = get_timezone_info();
 		if (!tzi) {
-			return 0;
+			return false;
 		}
 	}
 
@@ -2564,7 +2564,7 @@ PHPAPI bool php_date_initialize(php_date_obj *dateobj, const char *time_str, siz
 	 && memcmp(time_str, "now", sizeof("now") - 1) == 0) {
 		timelib_time_dtor(dateobj->time);
 		dateobj->time = now;
-		return 1;
+		return true;
 	}
 
 	options = TIMELIB_NO_CLONE;
@@ -2580,7 +2580,7 @@ PHPAPI bool php_date_initialize(php_date_obj *dateobj, const char *time_str, siz
 
 	timelib_time_dtor(now);
 
-	return 1;
+	return true;
 } /* }}} */
 
 PHPAPI void php_date_initialize_from_ts_sll(php_date_obj *dateobj, timelib_sll sec, int usec) /* {{{ */
