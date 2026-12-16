@@ -86,6 +86,10 @@ void fcgi_shutdown(void);
 int fcgi_is_fastcgi(void);
 int fcgi_is_closed(fcgi_request *req);
 void fcgi_close(fcgi_request *req, int force, int destroy);
+/* how long, in ms, a wait for a connection lasts before the idle hook runs and the flag
+ * of the child that has to stop is looked at */
+#define FCGI_IDLE_INTERVAL 500
+
 int fcgi_in_shutdown(void);
 void fcgi_terminate(void);
 int fcgi_listen(const char *path, int backlog);

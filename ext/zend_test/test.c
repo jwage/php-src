@@ -2343,6 +2343,7 @@ PHP_INI_BEGIN()
 	STD_PHP_INI_ENTRY("zend_test.str_test", "", PHP_INI_ALL, OnUpdateStr, str_test, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_ENTRY("zend_test.not_empty_str_test", "val", PHP_INI_ALL, OnUpdateStrNotEmpty, not_empty_str_test, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_BOOLEAN("zend_test.observe_opline_in_zendmm", "0", PHP_INI_ALL, OnUpdateZendTestObserveOplineInZendMM, observe_opline_in_zendmm, zend_zend_test_globals, zend_test_globals)
+	STD_PHP_INI_ENTRY("zend_test.rinit_bailout_file", "", PHP_INI_SYSTEM, OnUpdateString, rinit_bailout_file, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_BOOLEAN("zend_test.warn_on_startup", "0", PHP_INI_SYSTEM, OnUpdateZendTestWarnOnStartup, warn_on_startup, zend_zend_test_globals, zend_test_globals)
 PHP_INI_END()
 
@@ -2620,13 +2621,24 @@ PHP_RINIT_FUNCTION(zend_test)
 		atomic_store(&EG(vm_interrupt), true);
 	}
 
+	/* A test hook: while the file named by zend_test.rinit_bailout_file exists, one request startup
+	 * (the one that removes it) ends in a fatal error, which makes php_request_startup() fail.
+	 * It comes last: the shutdown that follows a failed startup runs the RSHUTDOWN of every module,
+	 * and this one must find what it frees. */
+	if (ZT_G(rinit_bailout_file) && *ZT_G(rinit_bailout_file) && VCWD_UNLINK(ZT_G(rinit_bailout_file)) == 0) {
+		zend_error_noreturn(E_CORE_ERROR, "zend_test: request startup failed on request");
+	}
+
 	return SUCCESS;
 }
 
 PHP_RSHUTDOWN_FUNCTION(zend_test)
 {
-	zend_weakrefs_hash_destroy(ZT_G(global_weakmap));
-	FREE_HASHTABLE(ZT_G(global_weakmap));
+	if (ZT_G(global_weakmap)) {
+		zend_weakrefs_hash_destroy(ZT_G(global_weakmap));
+		FREE_HASHTABLE(ZT_G(global_weakmap));
+		ZT_G(global_weakmap) = NULL;
+	}
 
 	if (ZT_G(zend_test_heap))  {
 		free(ZT_G(zend_test_heap));

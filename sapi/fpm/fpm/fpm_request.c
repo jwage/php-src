@@ -21,6 +21,43 @@
 
 #include "zlog.h"
 
+#ifdef ZTS
+# include <pthread.h>
+#endif
+
+/*
+ * A child with several PHP threads (worker.threads) has one scoreboard record, as
+ * every child has, but many requests at once. The record shows the child as a whole:
+ * "accepting" while no thread runs a request, otherwise "executing", with the start
+ * of the oldest request in flight, which is what request_terminate_timeout and the
+ * status page measure. What the access log needs about one request (its URI, its
+ * duration, its memory) cannot be taken from a record that every thread writes, so
+ * each thread keeps its own copy of the record, writes the request's fields to that
+ * and shows the latest in the shared one.
+ */
+#ifdef ZTS
+static struct {
+	int threads;
+	pthread_mutex_t lock;
+	/* by thread index: its requests in flight and when the oldest of them began */
+	int *inflight;
+	struct timeval *since;
+	time_t *since_epoch;
+	/* by thread index: the record of its latest request, which names the request when it is the oldest */
+	struct fpm_scoreboard_proc_s *identity;
+	/* by thread index: when its request loop ran last, zero while it does not run (worker.concurrency above 1) */
+	struct timeval *loop_tick;
+	int next_index;
+} fpm_request_pool; /* process wide: sized before the threads start, then guarded by lock */
+
+ZEND_TLS int fpm_request_index = -1;
+ZEND_TLS struct fpm_scoreboard_proc_s fpm_request_record;
+
+# define FPM_REQUEST_THREADED() (fpm_request_pool.threads > 1)
+#else
+# define FPM_REQUEST_THREADED() 0
+#endif
+
 static const char *requests_stages[] = {
 	[FPM_REQUEST_CREATING]        = "Creating",
 	[FPM_REQUEST_ACCEPTING]       = "Idle",
@@ -35,12 +72,215 @@ const char *fpm_request_get_stage_name(int stage) {
 	return requests_stages[stage];
 }
 
+#ifdef ZTS
+void fpm_request_threads_init(int threads)
+{
+	fpm_request_pool.threads = threads;
+	fpm_request_pool.inflight = pecalloc(threads, sizeof(int), 1);
+	fpm_request_pool.since = pecalloc(threads, sizeof(struct timeval), 1);
+	fpm_request_pool.since_epoch = pecalloc(threads, sizeof(time_t), 1);
+	fpm_request_pool.identity = pecalloc(threads, sizeof(struct fpm_scoreboard_proc_s), 1);
+	fpm_request_pool.loop_tick = pecalloc(threads, sizeof(struct timeval), 1);
+	pthread_mutex_init(&fpm_request_pool.lock, NULL);
+}
+
+void fpm_request_fork_prepare(void)
+{
+	pthread_mutex_lock(&fpm_request_pool.lock);
+}
+
+void fpm_request_fork_release(void)
+{
+	pthread_mutex_unlock(&fpm_request_pool.lock);
+}
+
+int fpm_request_thread_start(void)
+{
+	pthread_mutex_lock(&fpm_request_pool.lock);
+	fpm_request_index = fpm_request_pool.next_index++ % fpm_request_pool.threads;
+	pthread_mutex_unlock(&fpm_request_pool.lock);
+
+	return fpm_request_index;
+}
+
+/* what names a request in the shared record */
+static void fpm_request_copy_identity(struct fpm_scoreboard_proc_s *to, const struct fpm_scoreboard_proc_s *from)
+{
+	memcpy(to->request_uri, from->request_uri, sizeof(to->request_uri));
+	memcpy(to->query_string, from->query_string, sizeof(to->query_string));
+	memcpy(to->request_method, from->request_method, sizeof(to->request_method));
+	memcpy(to->script_filename, from->script_filename, sizeof(to->script_filename));
+	memcpy(to->auth_user, from->auth_user, sizeof(to->auth_user));
+	to->content_length = from->content_length;
+}
+
+/* the thread whose request in flight began first, or -1; the caller holds the pool lock */
+static int fpm_request_oldest(void)
+{
+	int oldest = -1;
+
+	for (int n = 0; n < fpm_request_pool.threads; n++) {
+		if (fpm_request_pool.inflight[n] > 0 && (oldest < 0 || timercmp(&fpm_request_pool.since[n], &fpm_request_pool.since[oldest], <))) {
+			oldest = n;
+		}
+	}
+	return oldest;
+}
+
+/* The thread's request fields go into the shared record, where the status page and the
+ * master read them. The record names the oldest request in flight, which is the one
+ * request_terminate_timeout is measured on, so the fields of the other threads' requests
+ * only go there when no request is in flight: then it is the latest one that ended. */
+static void fpm_request_share(const struct fpm_scoreboard_proc_s *record)
+{
+	struct fpm_scoreboard_proc_s *shared;
+	int i = fpm_request_index;
+
+	pthread_mutex_lock(&fpm_request_pool.lock);
+	if (i >= 0) {
+		fpm_request_copy_identity(&fpm_request_pool.identity[i], record);
+	}
+	int oldest = fpm_request_oldest();
+
+	shared = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	if (shared == NULL) {
+		pthread_mutex_unlock(&fpm_request_pool.lock);
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+		return;
+	}
+	if (oldest < 0 || oldest == i) {
+		fpm_request_copy_identity(shared, record);
+	}
+	shared->duration = record->duration;
+	shared->memory = record->memory;
+# ifdef HAVE_TIMES
+	shared->cpu_duration = record->cpu_duration;
+	shared->last_request_cpu = record->last_request_cpu;
+# endif
+	fpm_scoreboard_proc_release(shared);
+	pthread_mutex_unlock(&fpm_request_pool.lock);
+}
+
+void fpm_request_thread_busy(int delta)
+{
+	struct fpm_scoreboard_proc_s *shared;
+	struct timeval now;
+	int i = fpm_request_index, oldest;
+
+	if (!FPM_REQUEST_THREADED() || i < 0) {
+		return;
+	}
+
+	fpm_clock_get(&now);
+
+	pthread_mutex_lock(&fpm_request_pool.lock);
+	if (delta > 0) {
+		if (fpm_request_pool.inflight[i]++ == 0) {
+			fpm_request_pool.since[i] = now;
+			fpm_request_pool.since_epoch[i] = time(NULL);
+			/* what the previous request of the thread was is not what this one is */
+			fpm_request_pool.identity[i].request_uri[0] = '\0';
+			fpm_request_pool.identity[i].request_method[0] = '\0';
+			fpm_request_pool.identity[i].script_filename[0] = '\0';
+			fpm_request_pool.identity[i].query_string[0] = '\0';
+			fpm_request_pool.identity[i].auth_user[0] = '\0';
+			fpm_request_pool.identity[i].content_length = 0;
+		}
+	} else if (delta < 0 && fpm_request_pool.inflight[i] > 0 && --fpm_request_pool.inflight[i] == 0) {
+		fpm_request_pool.since[i] = (struct timeval) {0, 0};
+	}
+
+	oldest = fpm_request_oldest();
+
+	shared = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	if (shared == NULL) {
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+	} else {
+		if (oldest < 0) {
+			shared->request_stage = FPM_REQUEST_ACCEPTING;
+		} else {
+			shared->request_stage = FPM_REQUEST_EXECUTING;
+			shared->accepted = fpm_request_pool.since[oldest];
+			shared->accepted_epoch = fpm_request_pool.since_epoch[oldest];
+			fpm_request_copy_identity(shared, &fpm_request_pool.identity[oldest]);
+		}
+		shared->tv = now;
+		fpm_scoreboard_proc_release(shared);
+	}
+	pthread_mutex_unlock(&fpm_request_pool.lock);
+}
+
+bool fpm_request_snapshot(struct fpm_scoreboard_proc_s *out)
+{
+	struct fpm_scoreboard_proc_s *proc;
+
+	if (FPM_REQUEST_THREADED()) {
+		*out = fpm_request_record;
+		return true;
+	}
+
+	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	if (!proc) {
+		return false;
+	}
+	*out = *proc;
+	fpm_scoreboard_proc_release(proc);
+	return true;
+}
+
+static struct fpm_scoreboard_proc_s *fpm_request_acquire(void)
+{
+	if (FPM_REQUEST_THREADED()) {
+		return &fpm_request_record;
+	}
+	return fpm_scoreboard_proc_acquire(NULL, -1, 0);
+}
+
+static void fpm_request_release(struct fpm_scoreboard_proc_s *proc)
+{
+	if (FPM_REQUEST_THREADED()) {
+		fpm_request_share(proc);
+		return;
+	}
+	fpm_scoreboard_proc_release(proc);
+}
+#else
+void fpm_request_threads_init(int threads) {}
+int fpm_request_thread_start(void) { return 0; }
+void fpm_request_fork_prepare(void) {}
+void fpm_request_fork_release(void) {}
+void fpm_request_thread_busy(int delta) {}
+
+bool fpm_request_snapshot(struct fpm_scoreboard_proc_s *out)
+{
+	struct fpm_scoreboard_proc_s *proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+
+	if (!proc) {
+		return false;
+	}
+	*out = *proc;
+	fpm_scoreboard_proc_release(proc);
+	return true;
+}
+
+# define fpm_request_acquire() fpm_scoreboard_proc_acquire(NULL, -1, 0)
+# define fpm_request_release(proc) fpm_scoreboard_proc_release(proc)
+#endif
+
 void fpm_request_accepting(void)
 {
 	struct fpm_scoreboard_proc_s *proc;
 	struct timeval now;
 
 	fpm_clock_get(&now);
+
+	if (FPM_REQUEST_THREADED()) {
+		/* the shared record says "accepting" when no thread runs a request: fpm_request_thread_busy() */
+		proc = fpm_request_acquire();
+		proc->request_stage = FPM_REQUEST_ACCEPTING;
+		proc->tv = now;
+		return;
+	}
 
 	fpm_scoreboard_update_begin(NULL);
 
@@ -68,6 +308,12 @@ void fpm_request_stage_idle(void)
 	struct fpm_scoreboard_proc_s *proc;
 	struct timeval now;
 
+	if (FPM_REQUEST_THREADED()) {
+		/* the shared record says "accepting" when no thread runs a request */
+		fpm_request_thread_busy(0);
+		return;
+	}
+
 	fpm_clock_get(&now);
 
 	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
@@ -81,12 +327,54 @@ void fpm_request_stage_idle(void)
 	fpm_scoreboard_proc_release(proc);
 }
 
+#ifdef ZTS
+/* The record has one mark for the child, and the master ends the child when the mark is older
+ * than request_terminate_timeout, which is a request that never gives way in any thread: the
+ * other threads' loops go on running and must not keep the mark fresh. So each thread keeps
+ * its own mark, and the record shows the oldest of the marks of the threads whose loop runs
+ * (zero when none does). A thread that is stuck keeps its mark where it was, and the child is
+ * ended with the requests of every thread, as for a request that does not give way with
+ * request_terminate_timeout and no concurrency. */
+static void fpm_request_loop_mark(const struct timeval *mark)
+{
+	struct fpm_scoreboard_proc_s *proc;
+	struct timeval oldest = {0, 0};
+
+	pthread_mutex_lock(&fpm_request_pool.lock);
+	fpm_request_pool.loop_tick[fpm_request_index] = *mark;
+	for (int n = 0; n < fpm_request_pool.threads; n++) {
+		const struct timeval *tick = &fpm_request_pool.loop_tick[n];
+
+		if ((tick->tv_sec || tick->tv_usec) && ((!oldest.tv_sec && !oldest.tv_usec) || timercmp(tick, &oldest, <))) {
+			oldest = *tick;
+		}
+	}
+
+	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	if (proc == NULL) {
+		pthread_mutex_unlock(&fpm_request_pool.lock);
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+		return;
+	}
+	proc->loop_tick = oldest;
+	fpm_scoreboard_proc_release(proc);
+	pthread_mutex_unlock(&fpm_request_pool.lock);
+}
+#endif
+
 void fpm_request_loop_tick(void)
 {
 	struct fpm_scoreboard_proc_s *proc;
 	struct timeval now;
 
 	fpm_clock_get(&now);
+
+#ifdef ZTS
+	if (FPM_REQUEST_THREADED() && fpm_request_index >= 0) {
+		fpm_request_loop_mark(&now);
+		return;
+	}
+#endif
 
 	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
 	if (proc == NULL) {
@@ -100,8 +388,18 @@ void fpm_request_loop_tick(void)
 
 void fpm_request_loop_stop(void)
 {
-	struct fpm_scoreboard_proc_s *proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	struct fpm_scoreboard_proc_s *proc;
 
+#ifdef ZTS
+	if (FPM_REQUEST_THREADED() && fpm_request_index >= 0) {
+		const struct timeval stopped = {0, 0};
+
+		fpm_request_loop_mark(&stopped);
+		return;
+	}
+#endif
+
+	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
 	if (proc == NULL) {
 		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
 		return;
@@ -128,9 +426,22 @@ void fpm_request_reading_headers(void)
 	times(&cpu);
 #endif
 
-	fpm_scoreboard_update_begin(NULL);
+	if (FPM_REQUEST_THREADED()) {
+		struct fpm_scoreboard_proc_s *shared;
 
-	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+		/* the request is counted in the shared record, its fields are the thread's own */
+		fpm_scoreboard_update_begin(NULL);
+		shared = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+		if (shared) {
+			shared->requests++;
+			fpm_scoreboard_proc_release(shared);
+		}
+		fpm_scoreboard_update_commit(0, 0, 0, 0, 1, 0, 0, 0, FPM_SCOREBOARD_ACTION_INC, NULL);
+	} else {
+		fpm_scoreboard_update_begin(NULL);
+	}
+
+	proc = fpm_request_acquire();
 	if (proc == NULL) {
 		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
 		return;
@@ -143,13 +454,18 @@ void fpm_request_reading_headers(void)
 #ifdef HAVE_TIMES
 	proc->cpu_accepted = cpu;
 #endif
-	proc->requests++;
+	if (!FPM_REQUEST_THREADED()) {
+		proc->requests++;
+	}
 	proc->request_uri[0] = '\0';
 	proc->request_method[0] = '\0';
 	proc->script_filename[0] = '\0';
 	proc->query_string[0] = '\0';
 	proc->auth_user[0] = '\0';
 	proc->content_length = 0;
+	if (FPM_REQUEST_THREADED()) {
+		return;
+	}
 	fpm_scoreboard_proc_release(proc);
 
 	/* idle--, active++, request++ */
@@ -169,7 +485,7 @@ void fpm_request_info(void)
 
 	fpm_clock_get(&now);
 
-	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	proc = fpm_request_acquire();
 	if (proc == NULL) {
 		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
 		return;
@@ -202,7 +518,7 @@ void fpm_request_info(void)
 		strlcpy(proc->script_filename, script_filename, sizeof(proc->script_filename));
 	}
 
-	fpm_scoreboard_proc_release(proc);
+	fpm_request_release(proc);
 }
 
 void fpm_request_timing_now(fpm_request_timing *timing)
@@ -216,7 +532,7 @@ void fpm_request_timing_now(fpm_request_timing *timing)
 
 void fpm_request_timing_apply(const fpm_request_timing *timing)
 {
-	struct fpm_scoreboard_proc_s *proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	struct fpm_scoreboard_proc_s *proc = fpm_request_acquire();
 
 	if (proc == NULL) {
 		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
@@ -227,7 +543,7 @@ void fpm_request_timing_apply(const fpm_request_timing *timing)
 #ifdef HAVE_TIMES
 	proc->cpu_accepted = timing->cpu_accepted;
 #endif
-	fpm_scoreboard_proc_release(proc);
+	fpm_request_release(proc);
 }
 
 void fpm_request_executing(void)
@@ -237,7 +553,7 @@ void fpm_request_executing(void)
 
 	fpm_clock_get(&now);
 
-	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	proc = fpm_request_acquire();
 	if (proc == NULL) {
 		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
 		return;
@@ -245,7 +561,7 @@ void fpm_request_executing(void)
 
 	proc->request_stage = FPM_REQUEST_EXECUTING;
 	proc->tv = now;
-	fpm_scoreboard_proc_release(proc);
+	fpm_request_release(proc);
 }
 
 void fpm_request_end(void)
@@ -262,7 +578,7 @@ void fpm_request_end(void)
 	times(&cpu);
 #endif
 
-	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	proc = fpm_request_acquire();
 	if (proc == NULL) {
 		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
 		return;
@@ -278,9 +594,10 @@ void fpm_request_end(void)
 	proc->last_request_cpu.tms_cstime = cpu.tms_cstime - proc->cpu_accepted.tms_cstime;
 #endif
 	proc->memory = memory;
-	fpm_scoreboard_proc_release(proc);
+	fpm_request_release(proc);
 
-	/* memory_peak */
+	/* memory_peak; commit releases the writer lock, so take it first (threads and children write here at once) */
+	fpm_scoreboard_update_begin(NULL);
 	fpm_scoreboard_update_commit(-1, -1, -1, -1, -1, -1, -1, proc->memory, FPM_SCOREBOARD_ACTION_SET, NULL);
 }
 
@@ -291,7 +608,7 @@ void fpm_request_finished(void)
 
 	fpm_clock_get(&now);
 
-	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	proc = fpm_request_acquire();
 	if (proc == NULL) {
 		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
 		return;
@@ -299,7 +616,7 @@ void fpm_request_finished(void)
 
 	proc->request_stage = FPM_REQUEST_FINISHED;
 	proc->tv = now;
-	fpm_scoreboard_proc_release(proc);
+	fpm_request_release(proc);
 }
 
 void fpm_request_check_timed_out(struct fpm_child_s *child, struct timeval *now, int terminate_timeout, int slowlog_timeout, int track_finished) /* {{{ */
@@ -353,7 +670,7 @@ void fpm_request_check_timed_out(struct fpm_child_s *child, struct timeval *now,
 		timersub(now, &proc.accepted, &tv);
 
 #if HAVE_FPM_TRACE
-		if (child->slow_logged.tv_sec == 0 && slowlog_timeout &&
+		if (child->slow_logged.tv_sec == 0 && slowlog_timeout && child->wp->config->worker_threads <= 1 &&
 				proc.request_stage == FPM_REQUEST_EXECUTING && tv.tv_sec >= slowlog_timeout) {
 
 			str_purify_filename(purified_script_filename, proc.script_filename, sizeof(proc.script_filename));

@@ -17,6 +17,11 @@
 #include "fpm_signals.h"
 #include "fpm_scoreboard.h"
 #include "fastcgi.h"
+#include "fpm_php.h"
+#include "fpm_request.h"
+#ifdef ZTS
+# include <pthread.h>
+#endif
 #include "zlog.h"
 
 static char *fpm_log_format = NULL;
@@ -105,11 +110,11 @@ int fpm_log_init_child(struct fpm_worker_pool_s *wp)  /* {{{ */
 }
 /* }}} */
 
-int fpm_log_write(char *log_format) /* {{{ */
+static int fpm_log_write_locked(char *log_format) /* {{{ */
 {
 	char *s;
 	bool test, token = false;
-	struct fpm_scoreboard_proc_s proc, *proc_p;
+	struct fpm_scoreboard_proc_s proc;
 	struct fpm_scoreboard_s *scoreboard;
 	struct zlog_stream *stream;
 	char tmp[129];
@@ -138,13 +143,10 @@ int fpm_log_write(char *log_format) /* {{{ */
 			zlog(ZLOG_WARNING, "unable to get scoreboard while preparing the access log");
 			return -1;
 		}
-		proc_p = fpm_scoreboard_proc_acquire(NULL, -1, 0);
-		if (!proc_p) {
+		if (!fpm_request_snapshot(&proc)) {
 			zlog(ZLOG_WARNING, "[pool %s] Unable to acquire shm slot while preparing the access log", scoreboard->pool);
 			return -1;
 		}
-		proc = *proc_p;
-		fpm_scoreboard_proc_release(proc_p);
 
 		if (UNEXPECTED(fpm_access_log_suppress(&proc))) {
 			return -1;
@@ -470,6 +472,41 @@ int fpm_log_write(char *log_format) /* {{{ */
 	}
 
 	return 0;
+}
+/* }}} */
+
+#ifdef ZTS
+/* the access log stream is one for the child: the threads write their lines one at a time */
+static pthread_mutex_t fpm_log_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+#ifdef ZTS
+/* a fork from a thread (proc_open(), popen(), pcntl_fork()) would leave the new process with the lock
+ * as another thread held it, and that thread does not exist there */
+void fpm_log_fork_prepare(void)
+{
+	pthread_mutex_lock(&fpm_log_lock);
+}
+
+void fpm_log_fork_release(void)
+{
+	pthread_mutex_unlock(&fpm_log_lock);
+}
+#endif
+
+int fpm_log_write(char *log_format) /* {{{ */
+{
+#ifdef ZTS
+	if (fpm_php_worker_threads() > 1) {
+		int result;
+
+		pthread_mutex_lock(&fpm_log_lock);
+		result = fpm_log_write_locked(log_format);
+		pthread_mutex_unlock(&fpm_log_lock);
+		return result;
+	}
+#endif
+	return fpm_log_write_locked(log_format);
 }
 /* }}} */
 

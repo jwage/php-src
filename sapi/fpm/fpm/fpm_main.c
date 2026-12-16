@@ -98,7 +98,8 @@ static void (*php_php_import_environment_variables)(zval *array_ptr);
  */
 static int parent = 1;
 
-static int request_body_fd;
+/* per thread: the request body file of the request this thread runs */
+ZEND_TLS int request_body_fd;
 static int fpm_is_running = 0;
 
 static zend_string *sapi_cgibin_getenv(const char *name, size_t name_len);
@@ -792,6 +793,7 @@ static int sapi_cgi_pre_request_init(void)
 
 static int sapi_cgi_activate(void) /* {{{ */
 {
+	fpm_php_activate_thread();
 	return SUCCESS;
 }
 /* }}} */
@@ -1442,6 +1444,11 @@ static fcgi_request *fpm_init_request(int listen_fd) /* {{{ */ {
 }
 /* }}} */
 
+fcgi_request *fpm_main_init_request(int listen_fd)
+{
+	return fpm_init_request(listen_fd);
+}
+
 static void fastcgi_ini_parser(zval *arg1, zval *arg2, zval *arg3, int callback_type, void *arg) /* {{{ */
 {
 	int *mode = (int *)arg;
@@ -1872,6 +1879,12 @@ int main(int argc, char *argv[])
 		const char *worker_script = fpm_php_worker_script();
 
 		if (worker_script) {
+#ifdef ZTS
+			if (fpm_php_worker_threads() > 1) {
+				/* the threads have their own requests, this thread only waits for them */
+				fpm_worker_run_threads(fcgi_fd, worker_script, max_requests);
+			} else
+#endif
 			fpm_worker_run(request, worker_script, max_requests);
 		} else while (EXPECTED(fcgi_accept_request(request) >= 0)) {
 			char *primary_script = NULL;

@@ -253,8 +253,6 @@ struct _fcgi_request {
 static fcgi_logger fcgi_log;
 #endif
 
-#define FCGI_IDLE_INTERVAL 500
-
 #if EAGAIN == EWOULDBLOCK
 # define FCGI_ACCEPT_TIMED_OUT(error) ((error) == EAGAIN)
 #else
@@ -265,9 +263,13 @@ static HashTable fcgi_mgmt_vars;
 
 static int is_initialized = 0;
 static int is_fastcgi = 0;
-static int in_shutdown = 0;
+/* The child has to stop: set by a signal handler or by the SAPI, read by every
+ * thread that accepts requests. One flag for the process. */
+static atomic_int fcgi_in_shutdown_flag;
+#define in_shutdown atomic_load(&fcgi_in_shutdown_flag)
 static sa_t *allowed_clients = NULL;
-static sa_t client_sa;
+/* the peer of the connection this thread accepted last */
+ZEND_TLS sa_t client_sa;
 
 /* hash table */
 static void fcgi_hash_init(fcgi_hash *h)
@@ -435,7 +437,7 @@ static DWORD WINAPI fcgi_shutdown_thread(LPVOID arg)
 {
 	HANDLE shutdown_event = (HANDLE) arg;
 	WaitForSingleObject(shutdown_event, INFINITE);
-	in_shutdown = 1;
+	atomic_store(&fcgi_in_shutdown_flag, 1);
 	return 0;
 }
 
@@ -444,7 +446,7 @@ static DWORD WINAPI fcgi_shutdown_thread(LPVOID arg)
 static void fcgi_signal_handler(int signo)
 {
 	if (signo == SIGUSR1 || signo == SIGTERM) {
-		in_shutdown = 1;
+		atomic_store(&fcgi_in_shutdown_flag, 1);
 	}
 }
 
@@ -466,7 +468,7 @@ static void fcgi_setup_signals(void)
 
 void fcgi_set_in_shutdown(int new_value)
 {
-	in_shutdown = new_value;
+	atomic_store(&fcgi_in_shutdown_flag, new_value);
 }
 
 int fcgi_in_shutdown(void)
@@ -476,7 +478,7 @@ int fcgi_in_shutdown(void)
 
 void fcgi_terminate(void)
 {
-	in_shutdown = 1;
+	atomic_store(&fcgi_in_shutdown_flag, 1);
 }
 
 void fcgi_request_set_keep(fcgi_request *req, int new_value)
@@ -1609,6 +1611,8 @@ int fcgi_accept_request(fcgi_request *req)
 					socklen_t len = sizeof(sa);
 
 					while (1) {
+						zend_hrtime_t started = zend_hrtime();
+
 						FCGI_LOCK(req->listen_socket);
 						req->fd = accept(listen_socket, (struct sockaddr *)&sa, &len);
 						FCGI_UNLOCK(req->listen_socket);
@@ -1625,12 +1629,21 @@ int fcgi_accept_request(fcgi_request *req)
 							 * point), so say so and go back to the loop. */
 							break;
 						}
-						if (req->idle && !req->idle()) {
-							req->idle_accepting = true;
-							return -1;
-						}
 						if (!req->idle) {
 							php_pollfd_for_ms(req->listen_socket, POLLIN, 1000);
+							continue;
+						}
+						/* The socket does not have to block: the descriptor is shared with the other
+						 * children and with the next master, and a child that polls the socket makes
+						 * it non-blocking for all of them. Do not spin when accept() came back at once. */
+						zend_hrtime_t waited_ms = (zend_hrtime() - started) / 1000000;
+						if (waited_ms < FCGI_IDLE_INTERVAL
+								&& php_pollfd_for_ms(req->listen_socket, POLLIN, (int) (FCGI_IDLE_INTERVAL - waited_ms)) > 0) {
+							continue;
+						}
+						if (!req->idle()) {
+							req->idle_accepting = true;
+							return -1;
 						}
 					}
 
@@ -2033,7 +2046,7 @@ void fcgi_free_mgmt_var_cb(zval *zv)
 
 static const char *fcgi_sa_to_ip(const sa_t *client_sa)
 {
-	static char str[INET6_ADDRSTRLEN];
+	ZEND_TLS char str[INET6_ADDRSTRLEN];
 
 	/* Ipv4 */
 	if (client_sa->sa.sa_family == AF_INET) {

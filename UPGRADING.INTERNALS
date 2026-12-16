@@ -477,6 +477,16 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   because native TLS resource destructors can only run on their owning thread and
   tsrm_shutdown() cannot release them afterwards. Prefer explicitly calling ts_free_thread().
 
+- FPM with worker.threads (ZTS only): the child starts the configured number of
+  PHP threads after fork; each runs the worker script in a request of its own
+  and, with worker.concurrency, creates its own scheduler (php_scheduler_init()
+  is called once per thread, its state is thread local, and so is its IO
+  provider, which the thread installs itself). The process wide part is the
+  offload helper pool. State that the
+  threads share in sapi/fpm (the shutdown flag, the request counter, the
+  scoreboard) is atomic or locked; the per thread state of fpm_worker.c is
+  ZEND_TLS.
+
 - tsrm_shutdown() and the bundled library-unload hooks automatically disarm
   thread-exit cleanup. Embedders must stop and join all PHP worker threads
   before calling tsrm_shutdown() or unloading PHP.

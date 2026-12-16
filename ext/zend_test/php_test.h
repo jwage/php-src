@@ -55,6 +55,7 @@ ZEND_BEGIN_MODULE_GLOBALS(zend_test)
 	bool rearm_vm_interrupt;
 	bool print_stderr_mshutdown;
 	bool warn_on_startup;
+	char *rinit_bailout_file;
 	zend_long limit_copy_file_range;
 	int observe_opline_in_zendmm;
 	zend_mm_heap* zend_orig_heap;

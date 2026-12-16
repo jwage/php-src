@@ -471,6 +471,24 @@ pm.max_spare_servers = 3
 ; Default Value: 1 (one request at a time). At most 1024.
 ;worker.concurrency = 16
 
+; Threads per child (needs a thread safe PHP, ZTS, and worker.script). Each child
+; starts this many PHP threads; every thread runs worker.script with its own
+; booted application and, with worker.concurrency, its own fibers, so a child holds
+; threads x concurrency requests. All threads accept on the same socket.
+; pm.max_requests counts all threads of the child, at least: requests already in
+; flight run to the end. With worker.concurrency 1, request_terminate_timeout kills
+; the whole child when the oldest request of any thread is overdue; with a higher
+; concurrency each thread ends an overdue request that is waiting, as without threads,
+; and the master kills the whole child when the request loop of any one thread has not
+; run for that long (a request that never gives way).
+; php_value, php_admin_value and disable_functions apply to every thread;
+; php_value[extension] is refused. request_slowlog_timeout is not supported with
+; threads. chdir() of PHP is per thread; umask, locale and environment are shared
+; and setlocale() and putenv() are not safe with threads. Every thread has a stack
+; of 8 MiB. A build without ZTS refuses a value above 1 at startup.
+; Default Value: 1. At most 1024 (a higher value is lowered, with a warning).
+;worker.threads = 4
+
 ; The most helper threads the child may start for calls that cannot be polled
 ; (name lookups, pipe writes). They are started on first use and shared by all
 ; requests of the child. Only in async worker mode (the pool is refused without

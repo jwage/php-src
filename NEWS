@@ -60,6 +60,9 @@ PHP                                                                        NEWS
     others run.
   . Added the "worker.max_helper_threads" and "worker.blocking_warning_ms" pool
     directives.
+  . Added the "worker.threads" pool directive (ZTS builds only): each child
+    runs several PHP threads, each with its own booted copy of the worker
+    script.
   . request_terminate_timeout now also ends a child of an async worker pool
     whose requests never give way.
 

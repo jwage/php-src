@@ -10,9 +10,10 @@
 
 #define FPM_CONF_MAX_PONG_LENGTH 64
 
-/* the most worker.concurrency and worker.max_helper_threads can be */
+/* the most worker.concurrency, worker.max_helper_threads and worker.threads can be */
 #define FPM_CONF_MAX_WORKER_CONCURRENCY 1024
 #define FPM_CONF_MAX_WORKER_HELPER_THREADS 64
+#define FPM_CONF_MAX_WORKER_THREADS 1024
 
 struct key_value_s;
 
@@ -87,6 +88,7 @@ struct fpm_worker_pool_config_s {
 	char *slowlog;
 	char *worker_script;
 	int worker_concurrency;
+	int worker_threads;
 	int worker_max_helper_threads;
 	int worker_blocking_warning_ms;
 	int request_slowlog_timeout;

@@ -23,8 +23,40 @@
 static char **limit_extensions = NULL;
 static char *worker_script = NULL;
 static int worker_concurrency = 1;
+static int worker_threads = 1;
 static int worker_terminate_timeout = 0;
 static int worker_blocking_warning = 0;
+
+#ifdef ZTS
+/*
+ * With worker.threads the pool's php_value, php_admin_value, php_flag, php_admin_flag
+ * and disable_functions have to reach every PHP thread: a thread builds its ini
+ * directives and its function table from the process wide defaults (php.ini), not
+ * from the thread that applied the pool's settings, which serves no request. So the
+ * settings are kept, in the order they are applied, and each thread applies them to
+ * its own tables when it starts (fpm_php_apply_thread_ini()). The pool configuration
+ * is freed in the child, hence the copies.
+ *
+ * The threads FPM starts apply them before their script runs. A thread that FPM did
+ * not start (ext-parallel's runtimes call ts_resource() and php_request_startup() on a
+ * thread of their own, with or without worker.threads) does it when its request starts,
+ * from the SAPI's activate hook (fpm_php_activate_thread()), the first moment the
+ * thread runs for FPM: without it such a thread would run with php.ini's values,
+ * outside open_basedir and with disable_functions empty.
+ */
+static struct fpm_php_thread_ini_s {
+	char *name;
+	char *value;
+	int mode;
+} *thread_ini = NULL;
+static size_t thread_ini_count = 0;
+/* the settings are kept (set once in the child, before any other thread exists) */
+static bool thread_ini_kept = false;
+/* the calling thread has the pool's settings; false for a thread that FPM did not start, until it runs a request */
+ZEND_TLS bool thread_ini_applied = false;
+/* the calling thread is given the settings by fpm_php_apply_thread_ini(), not the main thread */
+ZEND_TLS bool thread_ini_applying = false;
+#endif
 
 static int fpm_php_zend_ini_alter_master(char *name, int name_length, char *new_value, int new_value_length, int mode, int stage) /* {{{ */
 {
@@ -40,7 +72,21 @@ static int fpm_php_zend_ini_alter_master(char *name, int name_length, char *new_
 	if (!ini_entry->on_modify
 			|| ini_entry->on_modify(ini_entry, duplicate,
 				ini_entry->mh_arg1, ini_entry->mh_arg2, ini_entry->mh_arg3, stage) == SUCCESS) {
+#ifdef ZTS
+		zend_string *previous = ini_entry->value;
+#endif
+
 		ini_entry->value = duplicate;
+#ifdef ZTS
+		/* Every thread owns the values of its ini entries (copy_ini_entry()), and this runs again
+		 * for each thread an extension starts: release the one that was replaced, or each
+		 * ext-parallel runtime leaks a string per setting of the pool. In a process without
+		 * threads the value may be shared with the configuration, which is applied once. */
+		if (previous && !ZSTR_IS_INTERNED(previous)) {
+			GC_MAKE_PERSISTENT_LOCAL(previous);
+			zend_string_release_ex(previous, 1);
+		}
+#endif
 		/* when mode == ZEND_INI_USER keep unchanged to allow ZEND_INI_PERDIR (.user.ini) */
 		if (mode == ZEND_INI_SYSTEM) {
 			ini_entry->modifiable = mode;
@@ -94,8 +140,22 @@ int fpm_php_apply_defines_ex(struct key_value_s *kv, int mode) /* {{{ */
 	}
 
 	if (!strcmp(name, "disable_functions") && *value) {
+#ifdef ZTS
+		/* The function table of a thread holds the very structures the process wide table and
+		 * the tables of the other threads hold (see compiler_globals_ctor()). This runs after the
+		 * startup, so deleting an entry must not destroy the function: the process wide table
+		 * still has it, and so has every thread that starts later (ext-parallel's runtimes do,
+		 * with or without worker.threads). Remove the entry from this table only. */
+		dtor_func_t destructor = CG(function_table)->pDestructor;
+
+		CG(function_table)->pDestructor = NULL;
+		zend_disable_functions(value);
+		CG(function_table)->pDestructor = destructor;
+		return FPM_PHP_INI_APPLIED;
+#else
 		zend_disable_functions(value);
 		return FPM_PHP_INI_APPLIED;
+#endif
 	}
 
 	return FPM_PHP_INI_APPLIED;
@@ -133,6 +193,78 @@ static int fpm_php_apply_defines(struct fpm_worker_pool_s *wp) /* {{{ */
 	return 0;
 }
 /* }}} */
+
+#ifdef ZTS
+static int fpm_php_keep_thread_ini(struct fpm_worker_pool_s *wp)
+{
+	size_t count = 0;
+	struct key_value_s *kv;
+
+	for (kv = wp->config->php_values; kv; kv = kv->next) {
+		count++;
+	}
+	for (kv = wp->config->php_admin_values; kv; kv = kv->next) {
+		count++;
+	}
+	thread_ini_kept = true;
+	if (count == 0) {
+		return 0;
+	}
+
+	thread_ini = calloc(count, sizeof(*thread_ini));
+	if (!thread_ini) {
+		return -1;
+	}
+
+	for (int pass = 0; pass < 2; pass++) {
+		for (kv = pass == 0 ? wp->config->php_values : wp->config->php_admin_values; kv; kv = kv->next) {
+			if (!strcmp(kv->key, "extension")) {
+				/* loaded once by the main thread into the process (refused with worker.threads > 1) */
+				continue;
+			}
+			thread_ini[thread_ini_count].name = strdup(kv->key);
+			thread_ini[thread_ini_count].value = strdup(kv->value);
+			thread_ini[thread_ini_count].mode = pass == 0 ? ZEND_INI_USER : ZEND_INI_SYSTEM;
+			if (!thread_ini[thread_ini_count].name || !thread_ini[thread_ini_count].value) {
+				return -1;
+			}
+			thread_ini_count++;
+		}
+	}
+
+	return 0;
+}
+
+/* Applies the pool's settings to the calling thread, as fpm_php_apply_defines() did for the main thread. */
+void fpm_php_apply_thread_ini(void)
+{
+	thread_ini_applying = true;
+	for (size_t i = 0; i < thread_ini_count; i++) {
+		struct key_value_s kv = {NULL, thread_ini[i].name, thread_ini[i].value};
+
+		/* a setting that cannot be applied was reported once, by the main thread */
+		fpm_php_apply_defines_ex(&kv, thread_ini[i].mode);
+	}
+	thread_ini_applying = false;
+	thread_ini_applied = true;
+}
+
+/* The SAPI's activate hook, at the start of every request of every thread of the child. */
+void fpm_php_activate_thread(void)
+{
+	if (!thread_ini_applied && thread_ini_kept) {
+		fpm_php_apply_thread_ini();
+	}
+}
+#else
+void fpm_php_activate_thread(void)
+{
+}
+
+void fpm_php_apply_thread_ini(void)
+{
+}
+#endif
 
 static int fpm_php_set_allowed_clients(struct fpm_worker_pool_s *wp) /* {{{ */
 {
@@ -226,6 +358,11 @@ int fpm_php_worker_concurrency(void)
 	return worker_concurrency;
 }
 
+int fpm_php_worker_threads(void)
+{
+	return worker_threads;
+}
+
 const char *fpm_php_worker_script(void)
 {
 	return worker_script;
@@ -250,16 +387,29 @@ int fpm_php_init_child(struct fpm_worker_pool_s *wp) /* {{{ */
 			worker_terminate_timeout = wp->config->request_terminate_timeout;
 			worker_blocking_warning = wp->config->worker_blocking_warning_ms;
 		}
+		if (wp->config->worker_threads > 1) {
+			worker_threads = wp->config->worker_threads;
+		}
 		if (wp->config->worker_max_helper_threads > 0) {
 			/* helper threads for calls that cannot be polled (name lookups, files); see main/php_offload.h */
 			php_offload_set_max_threads(wp->config->worker_max_helper_threads);
 		}
 	}
 
+#ifdef ZTS
+	if (0 > fpm_php_keep_thread_ini(wp)) {
+		return -1;
+	}
+#endif
+
 	if (0 > fpm_php_apply_defines(wp) ||
 		0 > fpm_php_set_allowed_clients(wp)) {
 		return -1;
 	}
+#ifdef ZTS
+	/* the main thread has just been given them */
+	thread_ini_applied = true;
+#endif
 
 	if (wp->limit_extensions) {
 		/* Take ownership of limit_extensions. */

@@ -52,6 +52,10 @@
 #include <signal.h>
 #include <time.h>
 #include <errno.h>
+#ifdef ZTS
+# include <sys/resource.h>
+# include "zend_signal.h"
+#endif
 
 #include "fastcgi.h"
 
@@ -92,16 +96,74 @@ ZEND_TLS struct {
 	bool others_in_flight;
 	/* the state of a request that has not done anything is recorded, see php_request_state_reset() */
 	bool baseline;
+	/* requests of this thread the scoreboard knows as running, see fpm_request_thread_busy() */
+	int busy;
 } fpm_worker;
 
-/* The child has to exit. */
+#ifdef ZTS
+/*
+ * worker.threads: what the PHP threads of one child share. Each thread runs
+ * fpm_worker_run() with its own fcgi_request, its own copy of the worker script
+ * and its own scheduler; they only meet here. Written before the threads
+ * start, except the atomic counter and what the lock guards.
+ */
+static struct {
+	bool active;
+	int threads;
+	int max_requests;
+	/* requests counted against pm.max_requests, by all threads */
+	atomic_int requests;
+	int listen_fd;
+	const char *script;
+	pthread_mutex_t lock;
+	pthread_cond_t ended;
+	/* threads that have not ended yet; guarded by lock */
+	int running;
+} fpm_threads;
+
+# define FPM_THREADS_ACTIVE() (fpm_threads.active)
+/* for the log: which thread this is, 1 to worker.threads */
+ZEND_TLS int fpm_worker_thread_number = 0;
+# define fpm_worker_thread_number_or_zero() fpm_worker_thread_number
+#else
+# define FPM_THREADS_ACTIVE() 0
+# define fpm_worker_thread_number_or_zero() 0
+#endif
+
+/* The child has to exit. With threads that is every thread: the same flag that a
+ * graceful stop sets makes each of them stop accepting, finish what it is running
+ * and end. */
 static void fpm_worker_stop(void)
 {
 	fpm_worker.stop = true;
+	if (FPM_THREADS_ACTIVE()) {
+		fcgi_terminate();
+	}
 }
 
+/* what the scoreboard record of the child shows follows the threads' requests */
+static void fpm_worker_busy_begin(void)
+{
+	fpm_worker.busy++;
+	fpm_request_thread_busy(1);
+}
+
+static void fpm_worker_busy_end(void)
+{
+	if (fpm_worker.busy > 0) {
+		fpm_worker.busy--;
+		fpm_request_thread_busy(-1);
+	}
+}
+
+/* pm.max_requests is for the child: with threads one counter serves them all */
 static bool fpm_worker_requests_exhausted(void)
 {
+#ifdef ZTS
+	if (FPM_THREADS_ACTIVE()) {
+		return fpm_threads.max_requests && atomic_load(&fpm_threads.requests) >= fpm_threads.max_requests;
+	}
+#endif
 	return php_worker_counter_exhausted(&fpm_worker.counter);
 }
 
@@ -223,8 +285,18 @@ static void fpm_worker_bind(void)
 
 static void fpm_worker_count_request(void)
 {
+#ifdef ZTS
+	bool counted = fpm_worker.counter.counted;
+#endif
 	bool exhausted = php_worker_counter_count(&fpm_worker.counter);
 
+#ifdef ZTS
+	if (FPM_THREADS_ACTIVE() && !counted) {
+		/* the per thread counter has no limit; the child's counter has */
+		exhausted = fpm_threads.max_requests
+			&& atomic_fetch_add(&fpm_threads.requests, 1) + 1 >= fpm_threads.max_requests;
+	}
+#endif
 	if (exhausted) {
 		fpm_worker_stop();
 		fcgi_request_set_keep(fpm_worker.request, 0);
@@ -305,6 +377,7 @@ static void fpm_worker_end_request(void)
 	fpm_stdio_flush_child();
 
 	fpm_worker.in_request = false;
+	fpm_worker_busy_end();
 }
 
 /* Opcache can only restart once no process uses its memory, which a worker
@@ -373,6 +446,7 @@ static bool fpm_worker_accept(bool (*idle)(void))
 
 		fpm_worker_leave_idle();
 		fpm_worker.in_request = true;
+		fpm_worker_busy_begin();
 		php_worker_counter_begin(&fpm_worker.counter);
 		zend_memory_reset_peak_usage();
 
@@ -644,6 +718,11 @@ static void fpm_async_bind_failed(void *data)
 	fpm_worker_enter_idle();
 }
 
+static void fpm_async_started(void *data)
+{
+	fpm_worker_busy_begin();
+}
+
 /* Reads the request, in the request's own fiber: a client that is slow to send
  * its form data gives way to the others instead of holding them up. Returns
  * false when there is nothing for the script to do. */
@@ -747,6 +826,7 @@ static void fpm_async_finish(void *data, bool others_in_flight)
 	if (slot->unread) {
 		/* nothing was bound and nobody is waiting for an answer */
 		fpm_worker.in_request = false;
+		fpm_worker_busy_end();
 		fpm_worker_enter_idle();
 		if (!others_in_flight) {
 			fpm_request_stage_idle();
@@ -929,6 +1009,7 @@ static const php_scheduler_ops fpm_async_ops = {
 	.accept = fpm_async_accept,
 	.bind = fpm_async_bind,
 	.bind_failed = fpm_async_bind_failed,
+	.started = fpm_async_started,
 	.read_request = fpm_async_read_request,
 	.response_end = fpm_async_response_end,
 	.suspend = fpm_async_suspend,
@@ -1115,6 +1196,7 @@ static void fpm_worker_end_script_request(void)
 	if (interrupted) {
 		fpm_stdio_flush_child();
 		fpm_worker.in_request = false;
+		fpm_worker_busy_end();
 	}
 	fpm_worker_idle = false;
 }
@@ -1138,13 +1220,117 @@ static void fpm_worker_fail_request(const char *script)
 	fpm_worker_end_script_request();
 }
 
+/* A script that ends within this long of its start is a quick death for the pacing below. */
+#define FPM_WORKER_QUICK_MS 1000
+/* The pause after the second quick death in a row, doubled at every next one, up to the maximum. */
+#define FPM_WORKER_PAUSE_FIRST_MS 100
+#define FPM_WORKER_PAUSE_MAX_MS 1000
+/* php_request_startup() failures in a row after which the child is given up */
+#define FPM_WORKER_START_FAILURES_MAX 5
+
+/* How often a pause looks at whether the child has to stop. */
+#define FPM_WORKER_PAUSE_STEP_MS 50
+
+/* Waits that long, or until the child has to stop. */
+static void fpm_worker_pause(uint64_t ms)
+{
+#ifdef ZTS
+	uint64_t until = php_scheduler_now_ms() + ms;
+
+	while (!fcgi_in_shutdown() && php_scheduler_now_ms() < until) {
+		usleep(FPM_WORKER_PAUSE_STEP_MS * 1000);
+	}
+#else
+	(void) ms;
+#endif
+}
+
+/* With threads, the script of a thread ended and the thread is not stopping: say so, and
+ * do not start scripts that fail at once in a loop. A script that lives less than
+ * FPM_WORKER_QUICK_MS has a quick death. One that never served a request waits until
+ * a second has passed since its start. Whatever it served, the second quick death in
+ * a row waits 100 ms, the next ones twice as long as the one before, at most 1 s, so
+ * a request that kills the script costs at most one boot a second per thread. A
+ * script that lived longer starts again at once. */
+static void fpm_worker_script_ended(uint64_t started, bool served, int *quick_deaths)
+{
+#ifdef ZTS
+	/* an opcache restart is waited for where the script starts, not paced here */
+	if (!FPM_THREADS_ACTIVE() || fpm_worker.stop || fpm_worker.opcache_restart || fcgi_in_shutdown()) {
+		return;
+	}
+
+	uint64_t lived = php_scheduler_now_ms() - started;
+	uint64_t pause = 0;
+
+	if (lived >= FPM_WORKER_QUICK_MS) {
+		*quick_deaths = 0;
+	} else {
+		if (++*quick_deaths > 1) {
+			int shift = MIN(*quick_deaths - 2, 6);
+			pause = MIN((uint64_t) FPM_WORKER_PAUSE_FIRST_MS << shift, FPM_WORKER_PAUSE_MAX_MS);
+		}
+		if (!served) {
+			pause = MAX(pause, FPM_WORKER_QUICK_MS - lived);
+		}
+	}
+
+	/* a script that ends because it has to be restarted (see fpm_worker.restart) says nothing */
+	if (!fpm_worker.restart) {
+		zlog(ZLOG_WARNING, "child %d, thread %d: the worker script ended%s, starting it again", (int) getpid(),
+			fpm_worker_thread_number, served ? "" : " before it served a request");
+	}
+
+	fpm_worker_pause(pause);
+#else
+	(void) started;
+	(void) served;
+	(void) quick_deaths;
+#endif
+}
+
+/* php_request_startup() failed: the request that runs the worker script could not
+ * be started. Without threads the child ends, as it always did. A thread cleans up
+ * what it started and tries again after a pause; when it keeps failing the child is
+ * given up, so that the master replaces it instead of the child running without the thread. */
+static bool fpm_worker_start_failed(int failures)
+{
+	zlog(ZLOG_ERROR, "child %d, thread %d: could not start the request that runs the worker script (%d in a row)",
+		(int) getpid(), fpm_worker_thread_number_or_zero(), failures);
+
+	if (!FPM_THREADS_ACTIVE()) {
+		return false;
+	}
+
+	/* It is half started; the shutdown undoes what the startup did. That runs the RSHUTDOWN of every
+	 * module, also of those whose RINIT did not run: a module has to be able to take that, as
+	 * after the failed startup of any request (mod_php does the same). */
+	php_request_shutdown((void *) 0);
+	fpm_worker_idle = false;
+
+	if (failures >= FPM_WORKER_START_FAILURES_MAX) {
+		zlog(ZLOG_ERROR, "child %d, thread %d: the request keeps failing to start, stopping the child", (int) getpid(),
+			fpm_worker_thread_number_or_zero());
+		fpm_worker_stop();
+		return false;
+	}
+
+	fpm_worker_pause(MIN((uint64_t) FPM_WORKER_PAUSE_FIRST_MS << (failures - 1), FPM_WORKER_PAUSE_MAX_MS));
+	return true;
+}
+
 void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
 {
 	fpm_worker.primary = request;
-	fpm_worker.counter.max_requests = max_requests;
+	/* with threads the child's counter has the limit, not each thread's */
+	fpm_worker.counter.max_requests = FPM_THREADS_ACTIVE() ? 0 : max_requests;
 
-	/* what a suspended request leaves behind is the state between two requests */
-	php_request_context_set_idle(fpm_worker_enter_idle, fpm_worker_leave_idle);
+	if (!FPM_THREADS_ACTIVE()) {
+		/* what a suspended request leaves behind is the state between two requests */
+		php_request_context_set_idle(fpm_worker_enter_idle, fpm_worker_leave_idle);
+	}
+
+	int quick_deaths = 0, start_failures = 0;
 
 	while (!fpm_worker.stop) {
 		zend_file_handle file_handle;
@@ -1177,9 +1363,14 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
 		fpm_worker.baseline = false;
 
 		if (!fpm_worker_start_script_request()) {
-			zlog(ZLOG_ERROR, "child %d: could not start the request that runs the worker script", (int) getpid());
-			break;
+			if (!fpm_worker_start_failed(++start_failures)) {
+				break;
+			}
+			continue;
 		}
+		start_failures = 0;
+
+		uint64_t booted = php_scheduler_now_ms();
 
 		zend_stream_init_filename(&file_handle, script);
 		EG(exit_status) = 0;
@@ -1187,11 +1378,14 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
 		zend_destroy_file_handle(&file_handle);
 
 		bool ready = fpm_worker.ready;
+		bool served = fpm_worker.counter.requests > fpm_worker.requests_at_boot;
 
 		fpm_worker_end_script_request();
 
 		if (!ready && !fpm_worker.stop) {
 			fpm_worker_fail_request(script);
+		} else {
+			fpm_worker_script_ended(booted, served, &quick_deaths);
 		}
 	}
 
@@ -1204,3 +1398,243 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
 
 	fpm_worker.request = fpm_worker.primary = NULL;
 }
+
+#ifdef ZTS
+/*
+ * worker.threads
+ *
+ * The child process stays what it is for the master: one pid, one scoreboard
+ * record, one SIGQUIT. After the fork it starts worker.threads PHP threads. Each
+ * runs fpm_worker_run() as the main thread does without threads: it boots its
+ * own copy of the worker script, accepts connections on the pool's listening
+ * socket and serves them, in fibers when worker.concurrency is above 1. The
+ * threads do not know each other. They share only the process (the listening
+ * socket, opcache, the helper thread pool, the scoreboard) and fpm_threads.
+ *
+ * Accepting: every thread accepts on the same descriptor, as the children of a
+ * pool already do. The kernel gives each connection to one waiting thread, so
+ * there is no acceptor thread and no hand-off. In the plain worker mode a thread
+ * waits in accept() with the 500 ms receive timeout that the idle hook uses
+ * (set once here, so a thread that has no hook yet wakes up too). With
+ * worker.concurrency above 1 a thread polls the descriptor together with the
+ * sockets of its requests and takes the connection without blocking; a thread
+ * that loses the race gets EAGAIN, as a child does today.
+ *
+ * Stopping: the thread that decides the child ends (pm.max_requests, a failure
+ * that cannot be repaired) sets the flag that SIGQUIT sets, fcgi_terminate().
+ * Every thread then accepts nothing new, finishes the requests it has and ends.
+ * The thread that takes SIGQUIT is of no consequence: with threads the handler only
+ * sets the flag (it does not close the listening socket, see sig_soft_quit()), and
+ * every thread sees it within 500 ms. This thread, which started the
+ * others, waits for all of them and then returns to the code that shuts the
+ * process down.
+ *
+ * A thread whose script fails does not take the others with it: a fatal error
+ * is a bailout in that thread, which restarts its own script (see
+ * fpm_worker_run()). A crash (a segmentation fault, an abort) ends the process.
+ */
+
+/*
+ * Signals: the master sends SIGQUIT (the graceful stop) and the others to the child as a
+ * process, and Zend forwards them to the handler that was installed before PHP started,
+ * through a table that is filled per thread by zend_signal_activate() at the start of a
+ * request. A thread that has not done that has an empty table, and the signal does what
+ * it does by default there: ends the process, with a core dump for SIGQUIT. So the
+ * threads of the pool never take them: they start with these signals blocked (the mask
+ * is inherited, so there is no window at their start) and keep them blocked, and the
+ * child's first thread, which waits for them unblocked, takes them. The handler only
+ * sets a flag that every thread looks at. The timers of max_execution_time use a
+ * real-time signal that is sent to the thread itself and stays unblocked.
+ */
+static void fpm_threads_signal_set(sigset_t *set)
+{
+	sigemptyset(set);
+	sigaddset(set, SIGQUIT);
+	sigaddset(set, SIGTERM);
+	sigaddset(set, SIGINT);
+	sigaddset(set, SIGHUP);
+	sigaddset(set, SIGUSR1);
+	sigaddset(set, SIGUSR2);
+}
+
+/* The first thread takes the signals for the child, so it needs the table filled. */
+static void fpm_threads_signal_table(void)
+{
+#ifdef ZEND_SIGNALS
+	zend_signal_activate();
+	zend_signal_deactivate();
+#endif
+}
+
+/* The stack of a PHP thread. The default of the platform is 8 MiB with glibc but 128 KiB
+ * with musl, too small for the recursion of the compiler, preg, unserialize and json.
+ * So it is set: the soft limit of the stack of the process (what the main thread of the
+ * child has) when that is finite and larger, otherwise this; at most FPM_WORKER_THREAD_STACK_MAX,
+ * a multiple of the page size (some systems refuse any other size). */
+#define FPM_WORKER_THREAD_STACK_SIZE (8 * 1024 * 1024)
+#define FPM_WORKER_THREAD_STACK_MAX (64 * 1024 * 1024)
+
+static size_t fpm_threads_stack_size(void)
+{
+	size_t size = FPM_WORKER_THREAD_STACK_SIZE;
+	struct rlimit limit;
+	long page = sysconf(_SC_PAGESIZE);
+
+	if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur > size) {
+		size = limit.rlim_cur > FPM_WORKER_THREAD_STACK_MAX ? FPM_WORKER_THREAD_STACK_MAX : (size_t) limit.rlim_cur;
+	}
+#ifdef PTHREAD_STACK_MIN
+	if (size < PTHREAD_STACK_MIN) {
+		size = PTHREAD_STACK_MIN;
+	}
+#endif
+	if (page > 0) {
+		size = (size + (size_t) page - 1) / (size_t) page * (size_t) page;
+	}
+	return size;
+}
+
+static void *fpm_threads_main(void *arg)
+{
+	fcgi_request *request;
+	int number = fpm_request_thread_start() + 1;
+
+	fpm_worker_thread_number = number;
+
+	/* the engine's per thread storage; the thread leaves the pool when it ends */
+	if (!ts_resource(0)) {
+		zlog(ZLOG_ERROR, "child %d, thread %d could not start PHP, stopping the child", (int) getpid(), number);
+		fcgi_terminate();
+		goto ended;
+	}
+
+	/* the pool's php_value, php_admin_value and disable_functions: a thread starts from php.ini's values */
+	fpm_php_apply_thread_ini();
+
+	request = fpm_main_init_request(fpm_threads.listen_fd);
+
+	zend_first_try {
+		fpm_worker_run(request, fpm_threads.script, fpm_threads.max_requests);
+	} zend_catch {
+		zlog(ZLOG_ERROR, "child %d, thread %d ended with a fatal error outside a request, stopping the child", (int) getpid(), number);
+		fcgi_terminate();
+	} zend_end_try();
+
+	fcgi_destroy_request(request);
+	ts_free_thread();
+
+ended:
+	pthread_mutex_lock(&fpm_threads.lock);
+	fpm_threads.running--;
+	pthread_cond_broadcast(&fpm_threads.ended);
+	pthread_mutex_unlock(&fpm_threads.lock);
+
+	return NULL;
+}
+
+/* A fork from a thread (proc_open(), popen(), pcntl_fork()) leaves the new process with only
+ * the forking thread, and with the locks as the other threads held them: such a lock would
+ * never be released there. So the forking thread takes them, and both processes release
+ * them. The child of a fork that continues to run PHP is not supported (the locks of the
+ * engine, opcache and libc are not covered); fork and exec is. The offload pool does the
+ * same for its own lock. */
+static void fpm_threads_fork_prepare(void)
+{
+	pthread_mutex_lock(&fpm_threads.lock);
+	fpm_request_fork_prepare();
+	fpm_log_fork_prepare();
+}
+
+static void fpm_threads_fork_release(void)
+{
+	fpm_log_fork_release();
+	fpm_request_fork_release();
+	pthread_mutex_unlock(&fpm_threads.lock);
+}
+
+void fpm_worker_run_threads(int listen_fd, const char *script, int max_requests)
+{
+	int count = fpm_php_worker_threads();
+	pthread_t *ids = pecalloc(count, sizeof(*ids), 1);
+	pthread_attr_t attr;
+	sigset_t blocked, previous;
+	int started = 0;
+	struct timeval timeout = {0, FCGI_IDLE_INTERVAL * 1000};
+
+	fpm_threads.threads = count;
+	fpm_threads.max_requests = max_requests;
+	fpm_threads.listen_fd = listen_fd;
+	fpm_threads.script = script;
+	pthread_mutex_init(&fpm_threads.lock, NULL);
+	pthread_cond_init(&fpm_threads.ended, NULL);
+	if (pthread_atfork(fpm_threads_fork_prepare, fpm_threads_fork_release, fpm_threads_fork_release) != 0) {
+		zlog(ZLOG_ERROR, "child %d, could not register the fork handlers, stopping the child", (int) getpid());
+		fcgi_terminate();
+		pefree(ids, 1);
+		return;
+	}
+
+	/* A thread blocked in accept() gives up after this long, to see that the child has to stop.
+	 * The option belongs to the open socket, which the master and the other children share; it
+	 * only makes accept() return early, as the idle hook of FastCGI does (see fastcgi.c). */
+	if (setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+		zlog(ZLOG_SYSERROR, "child %d, could not set the accept timeout, stopping the child", (int) getpid());
+		fcgi_terminate();
+		pefree(ids, 1);
+		return;
+	}
+
+	/* process wide, so before any thread: what a request leaves behind is the state
+	 * between two requests. The IO provider is not: each thread's scheduler installs its own. */
+	php_request_context_set_idle(fpm_worker_enter_idle, fpm_worker_leave_idle);
+	/* this thread takes the signals the threads do not (see fpm_threads_signal_table()) */
+	fpm_threads_signal_table();
+	fpm_request_threads_init(count);
+	fpm_threads.active = true;
+
+	pthread_attr_init(&attr);
+	if (pthread_attr_setstacksize(&attr, fpm_threads_stack_size()) != 0) {
+		/* a thread with the platform's default stack could overflow it in the engine */
+		zlog(ZLOG_ERROR, "child %d, could not set the stack size of the threads, stopping the child", (int) getpid());
+		fcgi_terminate();
+		goto done;
+	}
+
+	/* the threads inherit the mask: they never take the signals of the child */
+	fpm_threads_signal_set(&blocked);
+	pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+
+	for (int i = 0; i < count; i++) {
+		pthread_mutex_lock(&fpm_threads.lock);
+		fpm_threads.running++;
+		pthread_mutex_unlock(&fpm_threads.lock);
+
+		if (pthread_create(&ids[i], &attr, fpm_threads_main, NULL) != 0) {
+			zlog(ZLOG_SYSERROR, "child %d, could not start thread %d of %d, stopping the child", (int) getpid(), i + 1, count);
+			pthread_mutex_lock(&fpm_threads.lock);
+			fpm_threads.running--;
+			pthread_mutex_unlock(&fpm_threads.lock);
+			fcgi_terminate();
+			break;
+		}
+		started++;
+	}
+
+	pthread_sigmask(SIG_SETMASK, &previous, NULL);
+
+	pthread_mutex_lock(&fpm_threads.lock);
+	while (fpm_threads.running > 0) {
+		pthread_cond_wait(&fpm_threads.ended, &fpm_threads.lock);
+	}
+	pthread_mutex_unlock(&fpm_threads.lock);
+
+	for (int i = 0; i < started; i++) {
+		pthread_join(ids[i], NULL);
+	}
+
+done:
+	pthread_attr_destroy(&attr);
+	pefree(ids, 1);
+	fpm_threads.active = false;
+}
+#endif
