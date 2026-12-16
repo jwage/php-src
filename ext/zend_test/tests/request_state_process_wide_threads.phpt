@@ -2,6 +2,10 @@
 Request state: what belongs to the whole process (umask, environment) is put back by a request that ends, except under ZTS
 --EXTENSIONS--
 zend_test
+--SKIPIF--
+<?php
+if (PHP_OS_FAMILY === 'Windows') die('skip umask() keeps no group or other bits on Windows');
+?>
 --FILE--
 <?php
 

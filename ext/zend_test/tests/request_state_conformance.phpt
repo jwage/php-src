@@ -212,12 +212,14 @@ $cases['spl'] = [
     [1, 0, 1],
 ];
 
-$cases['mbstring'] = [
-    function () { mb_internal_encoding('ISO-8859-1'); return mb_internal_encoding(); },
-    fn() => mb_internal_encoding(),
-    fn() => mb_internal_encoding(),
-    ['ISO-8859-1', 'UTF-8', 'ISO-8859-1'],
-];
+if (extension_loaded('mbstring')) {
+    $cases['mbstring'] = [
+        function () { mb_internal_encoding('ISO-8859-1'); return mb_internal_encoding(); },
+        fn() => mb_internal_encoding(),
+        fn() => mb_internal_encoding(),
+        ['ISO-8859-1', 'UTF-8', 'ISO-8859-1'],
+    ];
+}
 
 class ProbeWrapper {}
 $cases['streams'] = [
