@@ -14,7 +14,8 @@ if (!extension_loaded('zend_test')) die('skip zend_test not loaded');
  * (it used to be an assertion that is compiled out of a release build). */
 $args = [PHP_BINARY, '-n'];
 $dir = ini_get('extension_dir');
-if (file_exists("$dir/zend_test." . PHP_SHLIB_SUFFIX)) {
+$file = (PHP_OS_FAMILY === 'Windows' ? 'php_zend_test.' : 'zend_test.') . PHP_SHLIB_SUFFIX;
+if (file_exists("$dir/$file")) {
     array_push($args, '-d', "extension_dir=$dir", '-d', 'extension=zend_test');
 }
 array_push($args, '-d', 'zend_test.register_entry_without_scope=1', '-r', 'echo "started\n";');
