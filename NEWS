@@ -251,6 +251,10 @@ PHP                                                                        NEWS
     and SQLite3Result::finalize()). (Ilia Alshanetsky)
 
 - Streams:
+  . The waits of socket, TLS and pipe streams, and the connect and accept of
+    stream sockets, go through the IO hooks provider when one is installed,
+    and are unchanged when none is. A wait the provider cancels ends the call
+    with the provider's exception, without a warning.
   . Applied the so_linger, so_rcvbuf and so_sndbuf context options to unix
     sockets. (David Carlier)
   . Fixed a use-after-free when a user stream wrapper unregisters itself from

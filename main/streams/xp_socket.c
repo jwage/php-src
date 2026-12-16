@@ -15,6 +15,7 @@
 #include "php.h" /* Needed for PHPAPI */
 #include "php_streams.h"
 #include "php_io.h"
+#include "php_io_hooks.h"
 
 #if defined(PHP_WIN32) || defined(__riscos__)
 # undef AF_UNIX
@@ -60,12 +61,34 @@ static const php_stream_ops php_stream_unixdg_socket_ops;
 
 static int php_tcp_sockop_set_option(php_stream *stream, int option, int value, void *ptrparam);
 
+/* A send of more than the socket has room for waits for room on a blocking socket on macOS even
+ * with MSG_DONTWAIT. While an IO provider is installed the process must not wait there, so the
+ * socket is non-blocking for the length of the call. Elsewhere MSG_DONTWAIT is enough. */
+static inline bool xp_sock_send_nowait_begin(php_netstream_data_t *sock)
+{
+#ifdef __APPLE__
+	return sock->is_blocked && php_io_hooks_active() && php_set_sock_blocking(sock->socket, 0) == SUCCESS;
+#else
+	return false;
+#endif
+}
+
+static inline void xp_sock_send_nowait_end(php_netstream_data_t *sock, bool begun)
+{
+#ifdef __APPLE__
+	if (begun) {
+		php_set_sock_blocking(sock->socket, 1);
+	}
+#endif
+}
+
 /* {{{ Generic socket stream operations */
 static ssize_t php_sockop_write(php_stream *stream, const char *buf, size_t count)
 {
 	php_netstream_data_t *sock = (php_netstream_data_t*)stream->abstract;
 	ssize_t didwrite;
 	struct timeval *ptimeout;
+	bool nowait;
 
 	if (!sock || sock->socket == -1) {
 		return 0;
@@ -77,7 +100,11 @@ static ssize_t php_sockop_write(php_stream *stream, const char *buf, size_t coun
 		ptimeout = &sock->timeout;
 
 retry:
-	didwrite = send(sock->socket, buf, XP_SOCK_BUF_SIZE(count), (sock->is_blocked && ptimeout) ? MSG_DONTWAIT : 0);
+	/* With an IO provider the process is not blocked in send(): the wait for room is the provider's */
+	nowait = xp_sock_send_nowait_begin(sock);
+	didwrite = send(sock->socket, buf, XP_SOCK_BUF_SIZE(count),
+			(sock->is_blocked && (ptimeout || php_io_hooks_active())) ? MSG_DONTWAIT : 0);
+	xp_sock_send_nowait_end(sock, nowait);
 
 	if (didwrite <= 0) {
 		char *estr;
@@ -90,7 +117,12 @@ retry:
 				sock->timeout_event = false;
 
 				do {
-					retval = php_pollfd_for(sock->socket, POLLOUT, ptimeout);
+					retval = php_pollfd_for_io(stream, sock->socket, POLLOUT, ptimeout);
+
+					if (php_pollfd_io_cancelled(retval)) {
+						/* the exception is the report: no warning, nothing is retried */
+						return -1;
+					}
 
 					if (retval == 0) {
 						sock->timeout_event = true;
@@ -126,13 +158,14 @@ retry:
 	return didwrite;
 }
 
-static void php_sock_stream_wait_for_data(php_stream *stream, php_netstream_data_t *sock, bool has_buffered_data)
+/* FAILURE when the wait was cancelled: the exception is pending and the caller must not read */
+static zend_result php_sock_stream_wait_for_data(php_stream *stream, php_netstream_data_t *sock, bool has_buffered_data)
 {
 	int retval;
 	struct timeval *ptimeout, zero_timeout;
 
 	if (!sock || sock->socket == -1) {
-		return;
+		return SUCCESS;
 	}
 
 	sock->timeout_event = false;
@@ -149,7 +182,11 @@ static void php_sock_stream_wait_for_data(php_stream *stream, php_netstream_data
 	}
 
 	while(1) {
-		retval = php_pollfd_for(sock->socket, PHP_POLLREADABLE, ptimeout);
+		retval = php_pollfd_for_io(stream, sock->socket, PHP_POLLREADABLE, ptimeout);
+
+		if (php_pollfd_io_cancelled(retval)) {
+			return FAILURE;
+		}
 
 		if (retval == 0)
 			sock->timeout_event = true;
@@ -160,6 +197,7 @@ static void php_sock_stream_wait_for_data(php_stream *stream, php_netstream_data
 		if (php_socket_errno() != EINTR)
 			break;
 	}
+	return SUCCESS;
 }
 
 static ssize_t php_sockop_read(php_stream *stream, char *buf, size_t count)
@@ -186,7 +224,10 @@ static ssize_t php_sockop_read(php_stream *stream, char *buf, size_t count)
 		/* If the wait is needed or it is a platform without MSG_DONTWAIT support (e.g. Windows),
 		 * then poll for data. */
 		if (!dont_wait || MSG_DONTWAIT == 0) {
-			php_sock_stream_wait_for_data(stream, sock, has_buffered_data);
+			if (php_sock_stream_wait_for_data(stream, sock, has_buffered_data) == FAILURE) {
+				/* cancelled: no read, least of all a blocking one */
+				return -1;
+			}
 			if (sock->timeout_event) {
 				/* It is ok to timeout if there is any data buffered so return 0, otherwise -1. */
 				return has_buffered_data ? 0 : -1;
@@ -278,11 +319,79 @@ static int php_sockop_stat(php_stream *stream, php_stream_statbuf *ssb)
 #endif
 }
 
-static inline int sock_sendto(php_netstream_data_t *sock, const char *buf, size_t buflen, int flags,
+#ifdef PHP_WIN32
+# define xp_sock_set_errno(e) WSASetLastError(e)
+#else
+# define xp_sock_set_errno(e) (errno = (e))
+#endif
+
+/* A blocking socket with an IO provider installed: the same result as the blocking call (all of
+ * the data is sent), without blocking the process while the peer makes room. */
+#define SOCK_SEND_BACKOFF_MAX_MS 50
+
+static int sock_sendto_io(php_stream *stream, php_netstream_data_t *sock, const char *buf, size_t buflen, int flags,
+		struct sockaddr *addr, socklen_t addrlen)
+{
+	size_t sent = 0;
+	int backoff_ms = 0;
+
+	do {
+		bool nowait = xp_sock_send_nowait_begin(sock);
+		ssize_t ret = addr
+			? sendto(sock->socket, buf + sent, XP_SOCK_BUF_SIZE(buflen - sent), flags | MSG_DONTWAIT, addr, XP_SOCK_BUF_SIZE(addrlen))
+			: send(sock->socket, buf + sent, XP_SOCK_BUF_SIZE(buflen - sent), flags | MSG_DONTWAIT);
+		int send_errno = php_socket_errno();
+
+		xp_sock_send_nowait_end(sock, nowait);
+		xp_sock_set_errno(send_errno);
+
+		if (ret >= 0) {
+			sent += ret;
+			if (ret == 0) {
+				break;
+			}
+			backoff_ms = 0;
+			continue;
+		}
+		if (PHP_IS_TRANSIENT_ERROR(php_socket_errno())) {
+			int n = php_pollfd_for_io(stream, sock->socket, POLLOUT, NULL);
+
+			if (php_pollfd_io_cancelled(n)) {
+				return sent ? (int) sent : -1;
+			}
+			if (n > 0) {
+				/* Writable, yet the send said it would block: on an unconnected datagram
+				 * socket poll() does not look at the receiver's queue (unix sockets on
+				 * Linux). Pause before trying again instead of spinning. */
+				bool interrupted;
+
+				backoff_ms = backoff_ms ? MIN(backoff_ms * 2, SOCK_SEND_BACKOFF_MAX_MS) : 1;
+				if (php_io_sleep(php_io_deadline_from_ms(backoff_ms), &interrupted) == FAILURE) {
+					xp_sock_set_errno(ECANCELED);
+					return sent ? (int) sent : -1;
+				}
+			}
+			if (n >= 0 || php_socket_errno() == EINTR) {
+				continue;
+			}
+		} else if (php_socket_errno() == EINTR) {
+			continue;
+		}
+		return sent ? (int) sent : -1;
+	} while (sent < buflen);
+
+	return (int) sent;
+}
+
+static inline int sock_sendto(php_stream *stream, php_netstream_data_t *sock, const char *buf, size_t buflen, int flags,
 		struct sockaddr *addr, socklen_t addrlen
 		)
 {
 	int ret;
+
+	if (sock->is_blocked && !(flags & MSG_DONTWAIT) && MSG_DONTWAIT != 0 && php_io_hooks_active()) {
+		return sock_sendto_io(stream, sock, buf, buflen, flags, addr, addrlen);
+	}
 	if (addr) {
 		ret = sendto(sock->socket, buf, XP_SOCK_BUF_SIZE(buflen), flags, addr, XP_SOCK_BUF_SIZE(addrlen));
 
@@ -295,7 +404,7 @@ static inline int sock_sendto(php_netstream_data_t *sock, const char *buf, size_
 #endif
 }
 
-static inline int sock_recvfrom(php_netstream_data_t *sock, char *buf, size_t buflen, int flags,
+static inline int sock_recvfrom_raw(php_netstream_data_t *sock, char *buf, size_t buflen, int flags,
 		zend_string **textaddr,
 		struct sockaddr **addr, socklen_t *addrlen
 		)
@@ -308,6 +417,7 @@ static inline int sock_recvfrom(php_netstream_data_t *sock, char *buf, size_t bu
 		socklen_t sl = sizeof(sa);
 		ret = recvfrom(sock->socket, buf, XP_SOCK_BUF_SIZE(buflen), flags, (struct sockaddr*)&sa, &sl);
 		ret = (ret == SOCK_CONN_ERR) ? -1 : ret;
+		int err = php_socket_errno();
 #ifdef PHP_WIN32
 		/* POSIX discards excess bytes without signalling failure; emulate this on Windows */
 		if (ret == -1 && WSAGetLastError() == WSAEMSGSIZE) {
@@ -326,12 +436,49 @@ static inline int sock_recvfrom(php_netstream_data_t *sock, char *buf, size_t bu
 				*addrlen = 0;
 			}
 		}
+		if (php_io_hooks_active()) {
+			/* the name conversion above must not change what the caller sees of recvfrom() */
+			xp_sock_set_errno(err);
+		}
 	} else {
 		ret = recv(sock->socket, buf, XP_SOCK_BUF_SIZE(buflen), flags);
 		ret = (ret == SOCK_CONN_ERR) ? -1 : ret;
 	}
 
 	return ret;
+}
+
+static inline int sock_recvfrom(php_stream *stream, php_netstream_data_t *sock, char *buf, size_t buflen, int flags,
+		zend_string **textaddr,
+		struct sockaddr **addr, socklen_t *addrlen
+		)
+{
+	if (sock->is_blocked && !(flags & MSG_DONTWAIT) && MSG_DONTWAIT != 0 && php_io_hooks_active()) {
+		for (;;) {
+			/* The wait ends with poll(2) saying the socket is readable, and nothing runs between
+			 * that and the call below: it takes what is there and does not block */
+			int n = php_pollfd_for_io(stream, sock->socket, PHP_POLLREADABLE, NULL);
+			int ret;
+
+			if (n < 0 && php_socket_errno() != EINTR) {
+				return -1;
+			}
+			ret = sock_recvfrom_raw(sock, buf, buflen, flags | MSG_DONTWAIT, textaddr, addr, addrlen);
+			if (ret < 0 && (PHP_IS_TRANSIENT_ERROR(php_socket_errno()) || php_socket_errno() == EINTR)) {
+				if (textaddr && *textaddr) {
+					zend_string_release(*textaddr);
+					*textaddr = NULL;
+				}
+				if (addr && *addr) {
+					efree(*addr);
+					*addr = NULL;
+				}
+				continue;
+			}
+			return ret;
+		}
+	}
+	return sock_recvfrom_raw(sock, buf, buflen, flags, textaddr, addr, addrlen);
 }
 
 static int php_sockop_set_option(php_stream *stream, int option, int value, void *ptrparam)
@@ -371,7 +518,7 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 						!(stream->flags & PHP_STREAM_FLAG_NO_IO) &&
 						((MSG_DONTWAIT != 0) || !sock->is_blocked)
 					) ||
-					php_pollfd_for(sock->socket, PHP_POLLREADABLE|POLLPRI, &tv) > 0
+					php_pollfd_for_io(stream, sock->socket, PHP_POLLREADABLE|POLLPRI, &tv) > 0
 				) {
 					/* the poll() call was skipped if the socket is non-blocking (or MSG_DONTWAIT is available) and if the timeout is zero */
 #ifdef PHP_WIN32
@@ -443,12 +590,12 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 					if ((xparam->inputs.flags & STREAM_OOB) == STREAM_OOB) {
 						flags |= MSG_OOB;
 					}
-					xparam->outputs.returncode = sock_sendto(sock,
+					xparam->outputs.returncode = sock_sendto(stream, sock,
 							xparam->inputs.buf, xparam->inputs.buflen,
 							flags,
 							xparam->inputs.addr,
 							xparam->inputs.addrlen);
-					if (xparam->outputs.returncode == -1) {
+					if (xparam->outputs.returncode == -1 && !(EG(exception) && php_socket_errno() == PHP_IO_SOCK_ECANCELED)) {
 						char *err = php_socket_strerror(php_socket_errno(), NULL, 0);
 						php_stream_warn(stream, NetworkSendFailed, "%s", err);
 						efree(err);
@@ -463,7 +610,7 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 					if ((xparam->inputs.flags & STREAM_PEEK) == STREAM_PEEK) {
 						flags |= MSG_PEEK;
 					}
-					xparam->outputs.returncode = sock_recvfrom(sock,
+					xparam->outputs.returncode = sock_recvfrom(stream, sock,
 							xparam->inputs.buf, xparam->inputs.buflen,
 							flags,
 							xparam->want_textaddr ? &xparam->outputs.textaddr : NULL,
