@@ -1,5 +1,5 @@
 /* This is a generated file, edit test.stub.php instead.
- * Stub hash: 57317ec40fabdf098751f9e63e4213a439e63525
+ * Stub hash: 4a45078f3e23b11f9f4de1a1659594d3f13cd939
  * Has decl header: yes */
 
 #include "zend_attributes.h"

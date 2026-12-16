@@ -481,7 +481,7 @@ function zend_test_override_libxml_global_state(): void {}
      * The registry of request state, in order: name, description, kind ("isolated" is switched
      * between requests, "shared" is not and is documented as such, "reset" is only put back when a
      * request ends) and whether it has a reset hook.
-     * @return list<array{name: string, description: string, kind: string, reset: bool}>
+     * Returns list<array{name: string, description: string, kind: string, reset: bool}>
      */
     function zend_test_request_state_registry(): array {}
 
@@ -489,7 +489,7 @@ function zend_test_override_libxml_global_state(): void {}
      * Plays a SAPI that serves two requests with one script: runs $first as a request, sets it
      * aside, runs $second as another request, brings the first one back and runs $third in it.
      * Returns what the three returned.
-     * @return array{0: mixed, 1: mixed, 2: mixed}
+     * Returns array{0: mixed, 1: mixed, 2: mixed}
      */
     function zend_test_request_context_probe(callable $first, callable $second, callable $third): array {}
 
@@ -498,14 +498,14 @@ function zend_test_override_libxml_global_state(): void {}
      * they ended (the one that ran while the first was set aside, then the first): false when
      * php_worker_request_end() or php_worker_request_cleanup() returned FAILURE, the way a SAPI
      * is told that a fatal error happened while the request ended.
-     * @return list<bool>
+     * Returns list<bool>
      */
     function zend_test_request_context_probe_ends(): array {}
 
     /**
      * Runs the idle hooks of php_request_context_set_idle() by hand, with none set and with
      * counting ones, and through suspend and resume. Returns [enter, leave] counts for each.
-     * @return array{unset: array{0: int, 1: int}, manual: array{0: int, 1: int}, suspend_resume: array{0: int, 1: int}}
+     * Returns array{unset: array{0: int, 1: int}, manual: array{0: int, 1: int}, suspend_resume: array{0: int, 1: int}}
      */
     function zend_test_request_idle_pair(): array {}
 
@@ -519,7 +519,7 @@ function zend_test_override_libxml_global_state(): void {}
     /**
      * Tries to register a request state entry after a request context was created.
      * Returns the number of registered entries before and after.
-     * @return array{0: int, 1: int}
+     * Returns array{0: int, 1: int}
      */
     function zend_test_request_register_late(): array {}
 
@@ -532,7 +532,7 @@ function zend_test_override_libxml_global_state(): void {}
 
     /**
      * The loaded modules with an RSHUTDOWN and no entry in the registry.
-     * @return list<string>
+     * Returns list<string>
      */
     function zend_test_request_state_audit(): array {}
 
