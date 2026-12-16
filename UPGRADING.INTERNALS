@@ -178,6 +178,15 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     contract as php_next_utf8_char() and decodes valid UTF-8 at the call
     site.
 
+- ext/sockets
+  . Blocking waits are operations of an installed IO hooks provider
+    (php_io_hooks_active()): accept, connect, recv, recvfrom, send, sendto,
+    readiness waits and getaddrinfo. SO_RCVTIMEO and SO_SNDTIMEO become
+    absolute deadlines of those operations. A provider that cancels an
+    operation makes the function fail at once with the exception pending, no
+    warning and no call back into PHP. Without a provider the calls are the
+    plain blocking ones as before.
+
 ========================
 4. OpCode changes
 ========================

@@ -239,6 +239,11 @@ PHP                                                                        NEWS
     the listening one. (lacatoire)
   . Fixed socket_recvmsg() not recording the error on the Socket and warning
     for EAGAIN. (lacatoire)
+  . The blocking waits of socket_accept(), socket_connect(), socket_read(),
+    socket_recv(), socket_recvfrom(), socket_recvmsg(), socket_write(),
+    socket_send(), socket_sendto(), socket_sendmsg(), socket_addrinfo_lookup()
+    and socket_addrinfo_connect() are operations of an installed IO hooks
+    provider. Without a provider nothing changes.
 
 - SPL:
   . Fixed bug GH-23385 (SplDoublyLinkedList::serialize() use-after-free when
