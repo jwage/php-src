@@ -26,7 +26,8 @@ $results = zend_test_request_context_probe(
 var_dump($results[0] === $results[1]);
 var_dump($results[1] === $results[2]);
 var_dump($results[0] !== $boot);
-var_dump(PHP_ZTS ? $state() === $results[0] : $state() === $boot);
+/* ZTS: the library's options stay as the request left them, the retrieval method is the thread's own and is put back */
+var_dump(PHP_ZTS ? $state() === [$results[0][0], SNMP_VALUE_LIBRARY] : $state() === $boot);
 ?>
 --EXPECT--
 bool(true)
