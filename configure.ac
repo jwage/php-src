@@ -1709,6 +1709,7 @@ PHP_ADD_SOURCES([main/io], m4_normalize([
     php_io_hooks.c
     php_io_pipe.c
     php_io_queue_poll.c
+    php_io_select.c
   ]),
   [-DZEND_ENABLE_STATIC_TSRMLS_CACHE=1])
 
