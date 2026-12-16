@@ -1,5 +1,5 @@
 /* This is a generated file, edit io_additions.stub.php instead.
- * Stub hash: 8f610129d9768177ac452ecf422b63055b85047f */
+ * Stub hash: 02f96e4d846ecfa6c72e472b15c2434a236b5e38 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zend_test_ioa_provider_install, 0, 0, _IS_BOOL, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
