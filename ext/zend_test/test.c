@@ -23,6 +23,11 @@
 #include "ext/standard/info.h"
 #include "ext/standard/php_var.h"
 #include "php_test.h"
+#include "php_main.h"
+#include "php_output.h"
+#include "php_io_hooks.h"
+#include "php_io_hooks_ext.h"
+#include "php_scheduler.h"
 #include "observer.h"
 #include "fiber.h"
 #include "iterators.h"
@@ -46,6 +51,10 @@
 #include "test_decl.h"
 
 #include <signal.h>
+#ifndef PHP_WIN32
+# include <poll.h>
+# include <unistd.h>
+#endif
 
 #if defined(HAVE_LIBXML) && !defined(PHP_WIN32)
 # include <libxml/globals.h>
@@ -2321,6 +2330,8 @@ static void zend_test_rearm_interrupt_function(zend_execute_data *execute_data)
 
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("zend_test.register_system_entropy", "0", PHP_INI_SYSTEM, NULL)
+	/* register a request state entry that has no scope, to see it refused at startup */
+	PHP_INI_ENTRY("zend_test.register_entry_without_scope", "0", PHP_INI_SYSTEM, NULL)
 	STD_PHP_INI_BOOLEAN("zend_test.replace_zend_execute_ex", "0", PHP_INI_SYSTEM, OnUpdateBool, replace_zend_execute_ex, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_BOOLEAN("zend_test.register_passes", "0", PHP_INI_SYSTEM, OnUpdateBool, register_passes, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_BOOLEAN("zend_test.rearm_vm_interrupt", "0", PHP_INI_SYSTEM, OnUpdateBool, rearm_vm_interrupt, zend_zend_test_globals, zend_test_globals)
@@ -2332,6 +2343,7 @@ PHP_INI_BEGIN()
 	STD_PHP_INI_ENTRY("zend_test.str_test", "", PHP_INI_ALL, OnUpdateStr, str_test, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_ENTRY("zend_test.not_empty_str_test", "val", PHP_INI_ALL, OnUpdateStrNotEmpty, not_empty_str_test, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_BOOLEAN("zend_test.observe_opline_in_zendmm", "0", PHP_INI_ALL, OnUpdateZendTestObserveOplineInZendMM, observe_opline_in_zendmm, zend_zend_test_globals, zend_test_globals)
+	STD_PHP_INI_ENTRY("zend_test.rinit_bailout_file", "", PHP_INI_SYSTEM, OnUpdateString, rinit_bailout_file, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_BOOLEAN("zend_test.warn_on_startup", "0", PHP_INI_SYSTEM, OnUpdateZendTestWarnOnStartup, warn_on_startup, zend_zend_test_globals, zend_test_globals)
 PHP_INI_END()
 
@@ -2448,6 +2460,12 @@ static void register_dynamic_function_entries(int module_type) {
 	zend_register_functions(NULL, dynamic_function_entries, NULL, module_type);
 }
 
+static const php_request_state_ops zend_test_unscoped_state_ops = {
+	.name = "zend_test.unscoped",
+	.description = "an entry that does not say whose state it is",
+	.flags = PHP_REQUEST_STATE_SHARED,
+};
+
 PHP_MINIT_FUNCTION(zend_test)
 {
 	register_dynamic_function_entries(type);
@@ -2529,6 +2547,10 @@ PHP_MINIT_FUNCTION(zend_test)
 	// Loading via dl() not supported with the observer API
 	if (type != MODULE_TEMPORARY) {
 		REGISTER_INI_ENTRIES();
+
+		if (zend_ini_long(ZEND_STRL("zend_test.register_entry_without_scope"), 0)) {
+			php_request_state_register(&zend_test_unscoped_state_ops);
+		}
 		if (zend_ini_bool_literal("zend_test.register_system_entropy") &&
 			zend_add_system_entropy("zend_test", "test", ZEND_STRL("test entropy")) == FAILURE) {
 			php_error_docref(NULL, E_WARNING, "Failed to register system entropy");
@@ -2555,6 +2577,10 @@ PHP_MINIT_FUNCTION(zend_test)
 	zend_test_observer_init(INIT_FUNC_ARGS_PASSTHRU);
 	zend_test_mm_custom_handlers_minit(INIT_FUNC_ARGS_PASSTHRU);
 	zend_test_fiber_init();
+#ifndef PHP_WIN32
+	zend_test_io_hooks_init();
+	zend_test_io_additions_init(module_number);
+#endif
 	zend_test_iterators_init();
 	zend_test_object_handlers_init();
 
@@ -2595,13 +2621,24 @@ PHP_RINIT_FUNCTION(zend_test)
 		atomic_store(&EG(vm_interrupt), true);
 	}
 
+	/* A test hook: while the file named by zend_test.rinit_bailout_file exists, one request startup
+	 * (the one that removes it) ends in a fatal error, which makes php_request_startup() fail.
+	 * It comes last: the shutdown that follows a failed startup runs the RSHUTDOWN of every module,
+	 * and this one must find what it frees. */
+	if (ZT_G(rinit_bailout_file) && *ZT_G(rinit_bailout_file) && VCWD_UNLINK(ZT_G(rinit_bailout_file)) == 0) {
+		zend_error_noreturn(E_CORE_ERROR, "zend_test: request startup failed on request");
+	}
+
 	return SUCCESS;
 }
 
 PHP_RSHUTDOWN_FUNCTION(zend_test)
 {
-	zend_weakrefs_hash_destroy(ZT_G(global_weakmap));
-	FREE_HASHTABLE(ZT_G(global_weakmap));
+	if (ZT_G(global_weakmap)) {
+		zend_weakrefs_hash_destroy(ZT_G(global_weakmap));
+		FREE_HASHTABLE(ZT_G(global_weakmap));
+		ZT_G(global_weakmap) = NULL;
+	}
 
 	if (ZT_G(zend_test_heap))  {
 		free(ZT_G(zend_test_heap));
@@ -2839,6 +2876,675 @@ static PHP_FUNCTION(zend_test_opcache_preloading)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	RETURN_BOOL(opcache_preloading());
+}
+
+static PHP_FUNCTION(zend_test_request_state_registry)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	array_init(return_value);
+	for (unsigned int i = 0; i < php_request_state_count(); i++) {
+		const php_request_state_ops *ops = php_request_state_get(i);
+		zval entry;
+
+		array_init(&entry);
+		add_assoc_string(&entry, "name", ops->name);
+		add_assoc_string(&entry, "description", ops->description ? ops->description : "");
+		add_assoc_string(&entry, "kind", (ops->flags & PHP_REQUEST_STATE_SHARED) ? "shared"
+			: (ops->suspend ? "isolated" : "reset"));
+		add_assoc_bool(&entry, "reset", ops->reset != NULL);
+		add_assoc_string(&entry, "scope", php_request_state_scope_name(ops->scope));
+		add_next_index_zval(return_value, &entry);
+	}
+}
+
+/* What a SAPI does between two requests, for the probe: a fresh output layer and a
+ * response with no headers (fpm_worker_enter_idle() and fpm_worker_leave_idle() do it
+ * for FPM) */
+static void zend_test_probe_free_header(void *header)
+{
+	efree(((sapi_header_struct *) header)->header);
+}
+
+static void zend_test_probe_idle_enter(void)
+{
+	php_output_activate();
+
+	SG(headers_sent) = 0;
+	SG(sapi_headers).mimetype = NULL;
+	SG(sapi_headers).http_status_line = NULL;
+	SG(sapi_headers).send_default_content_type = 1;
+	SG(sapi_headers).http_response_code = 0;
+	zend_llist_init(&SG(sapi_headers).headers, sizeof(sapi_header_struct), zend_test_probe_free_header, 0);
+}
+
+static void zend_test_probe_idle_leave(void)
+{
+	zend_try {
+		php_output_end_all();
+	} zend_end_try();
+	php_output_deactivate();
+
+	zend_llist_destroy(&SG(sapi_headers).headers);
+	if (SG(sapi_headers).mimetype) {
+		efree(SG(sapi_headers).mimetype);
+		SG(sapi_headers).mimetype = NULL;
+	}
+	if (SG(sapi_headers).http_status_line) {
+		efree(SG(sapi_headers).http_status_line);
+		SG(sapi_headers).http_status_line = NULL;
+	}
+}
+
+/* The start and the end of a request, as a SAPI that serves several requests with one
+ * script does them (see fpm_worker.c): the state the script has when the first one starts is
+ * what every request starts from, and what a request ends with is put back to it */
+static void zend_test_probe_begin(void)
+{
+	php_worker_request_begin();
+	/* after the request's configuration and its input, as a SAPI does */
+	php_worker_import_superglobals();
+}
+
+/* what php_worker_request_end() and php_worker_request_cleanup() answered for the
+ * requests the last probe ended, in order: true is SUCCESS */
+#define ZEND_TEST_PROBE_ENDS_MAX 4
+ZEND_TLS bool zend_test_probe_end_results[ZEND_TEST_PROBE_ENDS_MAX];
+ZEND_TLS unsigned int zend_test_probe_end_count;
+
+static void zend_test_probe_end(bool others_running)
+{
+	bool succeeded = php_worker_request_end(others_running) == SUCCESS;
+
+	succeeded = php_worker_request_cleanup() == SUCCESS && succeeded;
+	if (zend_test_probe_end_count < ZEND_TEST_PROBE_ENDS_MAX) {
+		zend_test_probe_end_results[zend_test_probe_end_count++] = succeeded;
+	}
+	/* On FAILURE a SAPI ends its script. The probe goes on, so that a test can see the answer:
+	 * the engine shutdown then finds the state a fatal error leaves. */
+}
+
+static void zend_test_probe_call(zend_fcall_info *fci, zend_fcall_info_cache *fcc, zval *results)
+{
+	zval retval;
+
+	ZVAL_UNDEF(&retval);
+	fci->retval = &retval;
+	if (!EG(exception) && zend_call_function(fci, fcc) == SUCCESS && !Z_ISUNDEF(retval)) {
+		add_next_index_zval(results, &retval);
+	} else {
+		add_next_index_null(results);
+	}
+}
+
+static PHP_FUNCTION(zend_test_request_context_probe)
+{
+	zend_fcall_info fci[3];
+	zend_fcall_info_cache fcc[3];
+	php_request_context *ctx;
+	bool bailed_out = false;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3)
+		Z_PARAM_FUNC(fci[0], fcc[0])
+		Z_PARAM_FUNC(fci[1], fcc[1])
+		Z_PARAM_FUNC(fci[2], fcc[2])
+	ZEND_PARSE_PARAMETERS_END();
+
+	array_init(return_value);
+	zend_test_probe_end_count = 0;
+	ctx = php_request_context_create();
+	php_request_context_set_idle(zend_test_probe_idle_enter, zend_test_probe_idle_leave);
+
+	/* a fatal error in a callback unwinds through here: the first request has to
+	 * come back before the context goes, or what it holds is lost with it */
+	zend_try {
+		php_worker_boot_done();
+		zend_test_probe_begin();
+		zend_test_probe_call(&fci[0], &fcc[0], return_value);
+
+		php_request_context_suspend(ctx);
+		zend_test_probe_begin();
+		zend_test_probe_call(&fci[1], &fcc[1], return_value);
+		zend_test_probe_end(true);
+		php_request_context_resume(ctx);
+
+		zend_test_probe_call(&fci[2], &fcc[2], return_value);
+		zend_test_probe_end(false);
+	} zend_catch {
+		bailed_out = true;
+	} zend_end_try();
+
+	if (bailed_out) {
+		/* as a SAPI ends the requests that were interrupted: the one that ran
+		 * while the first was set aside, then the first */
+		if (php_request_context_is_suspended(ctx)) {
+			php_worker_request_abort();
+			php_request_context_resume(ctx);
+		}
+		php_worker_request_abort();
+	}
+	php_request_context_set_idle(NULL, NULL);
+	php_request_context_destroy(ctx);
+
+	if (bailed_out) {
+		zend_bailout();
+	}
+}
+
+static PHP_FUNCTION(zend_test_request_context_probe_ends)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	array_init(return_value);
+	for (unsigned int i = 0; i < zend_test_probe_end_count; i++) {
+		add_next_index_bool(return_value, zend_test_probe_end_results[i]);
+	}
+}
+
+#ifndef PHP_WIN32
+/* A SAPI for the scheduler of main/php_scheduler.c, as far as a test needs one: the
+ * requests are numbered, the "client" is a token in a pipe, and nothing is read from
+ * or written to anyone. What the scheduler asked of the SAPI is logged. */
+#define ZEND_TEST_SCHED_SLOTS 3
+
+typedef struct {
+	int request;
+} zend_test_sched_slot;
+
+ZEND_TLS struct {
+	zend_test_sched_slot slots[ZEND_TEST_SCHED_SLOTS];
+	/* a token for each request that has not started; a wait that nothing ends */
+	int tokens[2];
+	int idle[2];
+	int total;
+	int started;
+	int unsafe;
+	/* the request that runs now, -1 outside a request */
+	int running;
+	int terminate_seconds;
+	bool finish_bailout;
+	/* ZEND_TEST_SCHED_* */
+	zend_long options;
+	/* a pipe that is full, for the wait of a finishing request */
+	int full[2];
+	zend_long finish_wait_result;
+	int finish_wait_errno;
+	uint64_t finish_wait_ms;
+	zval events;
+} zend_test_sched;
+
+/* options of zend_test_scheduler_probe() */
+#define ZEND_TEST_SCHED_WARN_ON_READ 1
+#define ZEND_TEST_SCHED_FINISH_WAIT 2
+
+static void zend_test_sched_log(const char *what, int request)
+{
+	zend_string *line = zend_strpprintf(0, "%s %d", what, request);
+
+	add_next_index_str(&zend_test_sched.events, line);
+}
+
+static void *zend_test_sched_slot_init(int index)
+{
+	return &zend_test_sched.slots[index];
+}
+
+static bool zend_test_sched_is_draining(void)
+{
+	return zend_test_sched.started == zend_test_sched.total;
+}
+
+static void zend_test_sched_drained(void)
+{
+	zend_test_sched_log("drained", -1);
+}
+
+static unsigned int zend_test_sched_poll_new(struct pollfd *fds, bool draining)
+{
+	if (draining) {
+		return 0;
+	}
+	fds[0].fd = zend_test_sched.tokens[0];
+	fds[0].events = POLLIN;
+	fds[0].revents = 0;
+	return 1;
+}
+
+static void zend_test_sched_poll_failed(void)
+{
+	zend_test_sched_log("poll_failed", -1);
+}
+
+static php_scheduler_slot *zend_test_sched_accept(const struct pollfd *ready)
+{
+	char token;
+
+	for (int i = 0; i < php_scheduler_slot_count(); i++) {
+		php_scheduler_slot *slot = php_scheduler_slot_at(i);
+
+		if (!php_scheduler_slot_active(slot)) {
+			if (read(ready->fd, &token, 1) != 1) {
+				return NULL;
+			}
+			((zend_test_sched_slot *) php_scheduler_slot_data(slot))->request = zend_test_sched.started++;
+			return slot;
+		}
+	}
+	return NULL;
+}
+
+static int zend_test_sched_terminate_timeout(void)
+{
+	return zend_test_sched.terminate_seconds;
+}
+
+static void zend_test_sched_bind(void *data)
+{
+	zend_test_sched.running = ((zend_test_sched_slot *) data)->request;
+	php_worker_request_begin();
+}
+
+static void zend_test_sched_bind_failed(void *data)
+{
+	zend_test_sched_log("bind_failed", ((zend_test_sched_slot *) data)->request);
+}
+
+static bool zend_test_sched_read_request(void *data)
+{
+	if (zend_test_sched.options & ZEND_TEST_SCHED_WARN_ON_READ) {
+		/* what reading a request does with a body over post_max_size: the frame the fiber
+		 * starts in is the active function, and the warning asks for its name */
+		php_error_docref(NULL, E_WARNING, "raised while the request is read");
+	}
+	return true;
+}
+
+static void zend_test_sched_suspend(void *data)
+{
+	zend_test_sched.running = -1;
+}
+
+static void zend_test_sched_resume(void *data)
+{
+	zend_test_sched.running = ((zend_test_sched_slot *) data)->request;
+}
+
+static void zend_test_sched_finish(void *data, bool others_in_flight)
+{
+	int request = ((zend_test_sched_slot *) data)->request;
+
+	if ((zend_test_sched.options & ZEND_TEST_SCHED_FINISH_WAIT) && zend_test_sched.full[1] >= 0) {
+		/* the rest of a response that the client does not take, written while finishing:
+		 * nothing can wait here */
+		uint64_t before = php_scheduler_now_ms();
+
+		php_deadline dl = php_io_deadline_from_ms(5000);
+
+		errno = 0;
+		zend_test_sched.finish_wait_result = php_io_poll(NULL, zend_test_sched.full[1], PHP_POLL_WRITE, &dl);
+		zend_test_sched.finish_wait_errno = errno;
+		zend_test_sched.finish_wait_ms = php_scheduler_now_ms() - before;
+	}
+
+	/* as a SAPI does: a request that failed to end is told by the answers */
+	bool ended = php_worker_request_end(others_in_flight) == SUCCESS;
+
+	ended = php_worker_request_cleanup() == SUCCESS && ended;
+	zend_test_sched.running = -1;
+	zend_test_sched_log(ended ? "finish" : "finish_failed", request);
+	if (zend_test_sched.finish_bailout) {
+		zend_test_sched.finish_bailout = false;
+		zend_bailout();
+	}
+}
+
+static void zend_test_sched_expired(void *data, int seconds)
+{
+	zend_test_sched_log("expired", ((zend_test_sched_slot *) data)->request);
+}
+
+static void zend_test_sched_script_unsafe(void)
+{
+	zend_test_sched.unsafe++;
+}
+
+static const php_scheduler_ops zend_test_sched_ops = {
+	.slot_init = zend_test_sched_slot_init,
+	.is_draining = zend_test_sched_is_draining,
+	.drained = zend_test_sched_drained,
+	.poll_new = zend_test_sched_poll_new,
+	.poll_failed = zend_test_sched_poll_failed,
+	.terminate_timeout = zend_test_sched_terminate_timeout,
+	.accept = zend_test_sched_accept,
+	.bind = zend_test_sched_bind,
+	.bind_failed = zend_test_sched_bind_failed,
+	.read_request = zend_test_sched_read_request,
+	.suspend = zend_test_sched_suspend,
+	.resume = zend_test_sched_resume,
+	.finish = zend_test_sched_finish,
+	.expired = zend_test_sched_expired,
+	.script_unsafe = zend_test_sched_script_unsafe,
+};
+
+static void zend_test_sched_close_pipe(int *fds)
+{
+	for (int i = 0; i < 2; i++) {
+		if (fds[i] >= 0) {
+			close(fds[i]);
+			fds[i] = -1;
+		}
+	}
+}
+
+static bool zend_test_sched_open_pipe(int *fds)
+{
+	if (pipe(fds) != 0) {
+		fds[0] = fds[1] = -1;
+		return false;
+	}
+	for (int i = 0; i < 2; i++) {
+		php_set_sock_blocking(fds[i], false);
+	}
+	return true;
+}
+
+/* waits through the IO wait hook, so that the scheduler can run another request */
+static PHP_FUNCTION(zend_test_scheduler_wait)
+{
+	zend_long ms;
+	zend_long swallow = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_LONG(ms)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(swallow)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (zend_test_sched.idle[0] < 0) {
+		zend_throw_error(NULL, "No scheduler probe is running");
+		RETURN_THROWS();
+	}
+	php_deadline dl = php_io_deadline_from_ms(ms);
+
+	if (swallow) {
+		/* code that does not honour a cancelled wait and goes on: the request being
+		 * torn down is not out of it yet, and its next wait fails at once as well */
+		int result = php_io_poll(NULL, zend_test_sched.idle[0], PHP_POLL_READ, &dl);
+
+		if (php_io_failed_by_exception(result) && swallow == 2) {
+			/* it even drops the exception */
+			zend_clear_exception();
+		}
+		dl = php_io_deadline_from_ms(ms);
+	}
+	php_io_poll(NULL, zend_test_sched.idle[0], PHP_POLL_READ, &dl);
+}
+
+static PHP_FUNCTION(zend_test_scheduler_request)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	RETURN_LONG(zend_test_sched.running);
+}
+
+static PHP_FUNCTION(zend_test_scheduler_probe)
+{
+	zend_fcall_info fci;
+	zend_fcall_info_cache fcc;
+	zend_long requests;
+	zend_long terminate_seconds = 0;
+	bool finish_bailout = false;
+	zend_long options = 0;
+	bool bailed_out = false;
+	uint64_t start;
+
+	ZEND_PARSE_PARAMETERS_START(2, 5)
+		Z_PARAM_FUNC(fci, fcc)
+		Z_PARAM_LONG(requests)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(terminate_seconds)
+		Z_PARAM_BOOL(finish_bailout)
+		Z_PARAM_LONG(options)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (requests < 1 || requests > 100) {
+		zend_argument_value_error(2, "must be between 1 and 100");
+		RETURN_THROWS();
+	}
+
+	memset(&zend_test_sched.slots, 0, sizeof(zend_test_sched.slots));
+	zend_test_sched.total = (int) requests;
+	zend_test_sched.started = 0;
+	zend_test_sched.unsafe = 0;
+	zend_test_sched.running = -1;
+	zend_test_sched.terminate_seconds = (int) terminate_seconds;
+	zend_test_sched.finish_bailout = finish_bailout;
+	zend_test_sched.options = options;
+	zend_test_sched.full[0] = zend_test_sched.full[1] = -1;
+	zend_test_sched.finish_wait_result = 0;
+	zend_test_sched.finish_wait_errno = 0;
+	zend_test_sched.finish_wait_ms = 0;
+	if (!zend_test_sched_open_pipe(zend_test_sched.tokens) || !zend_test_sched_open_pipe(zend_test_sched.idle)) {
+		zend_test_sched_close_pipe(zend_test_sched.tokens);
+		zend_throw_error(NULL, "Cannot create the pipes of the probe");
+		RETURN_THROWS();
+	}
+	for (zend_long i = 0; i < requests; i++) {
+		if (write(zend_test_sched.tokens[1], "x", 1) != 1) {
+			break;
+		}
+	}
+	array_init(&zend_test_sched.events);
+	if ((options & ZEND_TEST_SCHED_FINISH_WAIT) && zend_test_sched_open_pipe(zend_test_sched.full)) {
+		char filler[4096] = {0};
+
+		while (write(zend_test_sched.full[1], filler, sizeof(filler)) > 0) {}
+	}
+
+	php_scheduler_init(&zend_test_sched_ops, ZEND_TEST_SCHED_SLOTS);
+	/* a request that starts has its own output layer, as in a SAPI (see zend_test_probe_idle_enter()) */
+	php_request_context_set_idle(zend_test_probe_idle_enter, zend_test_probe_idle_leave);
+	php_worker_boot_done();
+	start = php_scheduler_now_ms();
+
+	zend_try {
+		while (php_scheduler_handle_request(&fcc)) {}
+	} zend_catch {
+		bailed_out = true;
+	} zend_end_try();
+	php_request_context_set_idle(NULL, NULL);
+
+	array_init(return_value);
+	add_assoc_zval(return_value, "events", &zend_test_sched.events);
+	add_assoc_long(return_value, "unsafe", zend_test_sched.unsafe);
+	add_assoc_long(return_value, "elapsed_ms", (zend_long) (php_scheduler_now_ms() - start));
+	add_assoc_bool(return_value, "bailed_out", bailed_out);
+	if (options & ZEND_TEST_SCHED_FINISH_WAIT) {
+		add_assoc_long(return_value, "finish_wait_result", zend_test_sched.finish_wait_result);
+		add_assoc_bool(return_value, "finish_wait_timed_out", zend_test_sched.finish_wait_errno == ETIMEDOUT);
+		add_assoc_long(return_value, "finish_wait_ms", (zend_long) zend_test_sched.finish_wait_ms);
+	}
+	zend_test_sched_close_pipe(zend_test_sched.full);
+
+	if (bailed_out) {
+		/* back in the main context, where the script goes on after a bailout out of a
+		 * callback: what a write that cannot go on right now does here is the script's
+		 * own business, no request is finishing. A full pipe never becomes writable. */
+		int full[2];
+		char filler[4096] = {0};
+
+		if (zend_test_sched_open_pipe(full)) {
+			uint64_t before;
+
+			while (write(full[1], filler, sizeof(filler)) > 0) {}
+			before = php_scheduler_now_ms();
+			php_deadline dl = php_io_deadline_from_ms(300);
+
+			php_io_poll(NULL, full[1], PHP_POLL_WRITE, &dl);
+			add_assoc_long(return_value, "main_wait_ms", (zend_long) (php_scheduler_now_ms() - before));
+			zend_test_sched_close_pipe(full);
+		}
+	}
+
+	php_scheduler_abort();
+	zend_test_sched_close_pipe(zend_test_sched.tokens);
+	zend_test_sched_close_pipe(zend_test_sched.idle);
+}
+
+#else /* PHP_WIN32 */
+
+/* The scheduler is POSIX only, like the IO wait hook it is built on. */
+static PHP_FUNCTION(zend_test_scheduler_wait)
+{
+	zend_long ms;
+	zend_long swallow = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_LONG(ms)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(swallow)
+	ZEND_PARSE_PARAMETERS_END();
+
+	zend_throw_error(NULL, "The scheduler is not available on Windows");
+}
+
+static PHP_FUNCTION(zend_test_scheduler_request)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	zend_throw_error(NULL, "The scheduler is not available on Windows");
+}
+
+static PHP_FUNCTION(zend_test_scheduler_probe)
+{
+	zend_fcall_info fci;
+	zend_fcall_info_cache fcc;
+	zend_long requests;
+	zend_long terminate_seconds = 0;
+	bool finish_bailout = false;
+
+	ZEND_PARSE_PARAMETERS_START(2, 4)
+		Z_PARAM_FUNC(fci, fcc)
+		Z_PARAM_LONG(requests)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(terminate_seconds)
+		Z_PARAM_BOOL(finish_bailout)
+	ZEND_PARSE_PARAMETERS_END();
+
+	zend_throw_error(NULL, "The scheduler is not available on Windows");
+}
+#endif /* PHP_WIN32 */
+
+static int zend_test_idle_enter_count;
+static int zend_test_idle_leave_count;
+
+static void zend_test_idle_count_enter(void)
+{
+	zend_test_idle_enter_count++;
+}
+
+static void zend_test_idle_count_leave(void)
+{
+	zend_test_idle_leave_count++;
+}
+
+/* php_request_context_enter_idle() and leave_idle() run the hooks of set_idle() by hand, are
+ * no-ops while none is set, and suspend() and resume() go through them */
+static PHP_FUNCTION(zend_test_request_idle_pair)
+{
+	php_request_context *ctx;
+	zval manual, suspended, unset;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	array_init(return_value);
+
+	/* no hooks: nothing happens */
+	zend_test_idle_enter_count = zend_test_idle_leave_count = 0;
+	php_request_context_set_idle(NULL, NULL);
+	php_request_context_enter_idle();
+	php_request_context_leave_idle();
+	array_init(&unset);
+	add_next_index_long(&unset, zend_test_idle_enter_count);
+	add_next_index_long(&unset, zend_test_idle_leave_count);
+	add_assoc_zval(return_value, "unset", &unset);
+
+	/* by hand */
+	php_request_context_set_idle(zend_test_idle_count_enter, zend_test_idle_count_leave);
+	php_request_context_enter_idle();
+	php_request_context_enter_idle();
+	php_request_context_leave_idle();
+	array_init(&manual);
+	add_next_index_long(&manual, zend_test_idle_enter_count);
+	add_next_index_long(&manual, zend_test_idle_leave_count);
+	add_assoc_zval(return_value, "manual", &manual);
+
+	/* suspend and resume */
+	zend_test_idle_enter_count = zend_test_idle_leave_count = 0;
+	ctx = php_request_context_create();
+	php_worker_boot_done();
+	zend_test_probe_begin();
+	php_request_context_suspend(ctx);
+	php_request_context_resume(ctx);
+	zend_test_probe_end(false);
+	array_init(&suspended);
+	add_next_index_long(&suspended, zend_test_idle_enter_count);
+	add_next_index_long(&suspended, zend_test_idle_leave_count);
+	add_assoc_zval(return_value, "suspend_resume", &suspended);
+
+	php_request_context_set_idle(NULL, NULL);
+	php_request_context_destroy(ctx);
+}
+
+static PHP_FUNCTION(zend_test_request_abort_after_baseline)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	php_worker_boot_done();
+	zend_test_probe_begin();
+	php_worker_request_abort();
+}
+
+static const php_request_state_ops zend_test_late_ops = {
+	.name = "zend_test.late",
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "an entry registered too late",
+};
+
+static PHP_FUNCTION(zend_test_request_register_late)
+{
+	php_request_context *ctx;
+	unsigned int before;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	ctx = php_request_context_create();
+	before = php_request_state_count();
+	php_request_state_register(&zend_test_late_ops);
+	array_init(return_value);
+	add_next_index_long(return_value, before);
+	add_next_index_long(return_value, php_request_state_count());
+	php_request_context_destroy(ctx);
+}
+
+static PHP_FUNCTION(zend_test_release_superglobals)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	RETURN_BOOL(php_worker_release_superglobals());
+}
+
+static void zend_test_audit_collect(const char *module, void *arg)
+{
+	add_next_index_string((zval *) arg, module);
+}
+
+static PHP_FUNCTION(zend_test_request_state_audit)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	array_init(return_value);
+	php_request_state_audit(zend_test_audit_collect, return_value);
 }
 
 static PHP_FUNCTION(zend_test_gh19792)

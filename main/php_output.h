@@ -67,6 +67,9 @@ typedef enum _php_output_handler_status_t {
 #define PHP_OUTPUT_LOCKED				0x20
 /* output layer is ready to use */
 #define PHP_OUTPUT_ACTIVATED		0x100000
+/* The request is being torn down (its wait was cancelled): nothing it writes any more, and
+ * nothing its output handlers pass on, reaches the SAPI, and no header is sent for it */
+#define PHP_OUTPUT_ABANDONED		0x200000
 
 /* handler hooks */
 typedef enum _php_output_handler_hook_t {
@@ -203,6 +206,11 @@ PHPAPI zend_result php_output_end(void);
 PHPAPI void php_output_end_all(void);
 PHPAPI zend_result php_output_discard(void);
 PHPAPI void php_output_discard_all(void);
+PHPAPI void php_output_abandon_all(void);
+/* Drops what the request writes from now on, and what its handlers pass on, until it is
+ * called again with false (PHP_OUTPUT_ABANDONED). For a request that is torn down while it
+ * waits, possibly inside an output handler, which then returns and would pass its buffer on. */
+PHPAPI void php_output_set_abandoned(bool abandoned);
 
 PHPAPI zend_result php_output_get_contents(zval *p);
 PHPAPI zend_result php_output_get_length(zval *p);

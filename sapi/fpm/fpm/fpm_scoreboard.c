@@ -405,7 +405,7 @@ void fpm_scoreboard_proc_release(struct fpm_scoreboard_proc_s *proc) /* {{{ */
 		return;
 	}
 
-	proc->lock = 0;
+	fpm_unlock(proc->lock);
 }
 
 void fpm_scoreboard_free(struct fpm_worker_pool_s *wp) /* {{{ */

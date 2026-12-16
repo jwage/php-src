@@ -54,6 +54,9 @@ static uint32_t epoll_events_to_native(uint32_t events)
 	if (events & PHP_POLL_ET) {
 		native |= EPOLLET;
 	}
+	if (events & PHP_POLL_PRI) {
+		native |= EPOLLPRI;
+	}
 	return native;
 }
 
@@ -74,6 +77,9 @@ static uint32_t epoll_events_from_native(uint32_t native)
 	}
 	if (native & EPOLLRDHUP) {
 		events |= PHP_POLL_RDHUP;
+	}
+	if (native & EPOLLPRI) {
+		events |= PHP_POLL_PRI;
 	}
 	return events;
 }
@@ -191,6 +197,20 @@ static int epoll_backend_wait(
 		backend_data->events_capacity = max_events;
 	}
 
+	/* With an IO wait handler the wait is made through it, on the descriptor of
+	 * the epoll instance (readable when events are pending): other requests run
+	 * meanwhile. What is pending is then fetched without waiting. */
+	static const struct timespec no_wait = {0, 0};
+	if ((ctx->yield_waits && php_io_can_yield()) && (!timeout || timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
+		struct pollfd pfd = {.fd = backend_data->epoll_fd, .events = POLLIN};
+
+		if (php_poll_yield_wait(&pfd, 1, php_poll_timespec_to_ms(timeout)) < 0) {
+			php_poll_set_current_errno_error(ctx);
+			return -1;
+		}
+		timeout = &no_wait;
+	}
+
 	int nfds = 0;
 #ifdef HAVE_EPOLL_PWAIT2
 	if (EXPECTED(atomic_load(&epoll_pwait2_available))) {
@@ -263,6 +283,7 @@ const php_poll_backend_ops php_poll_backend_epoll_ops = {
 	.is_available = epoll_backend_is_available,
 	.get_suitable_max_events = epoll_backend_get_suitable_max_events,
 	.supports_et = true,
+	.supports_priority = true,
 };
 
 #endif /* HAVE_EPOLL */

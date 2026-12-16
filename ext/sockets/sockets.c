@@ -22,8 +22,11 @@
 #endif
 
 #include "php.h"
+#include "main/php_main.h"
 
 #include "php_network.h"
+#include "php_io_hooks.h"
+#include "php_io_select.h"
 #include "ext/standard/info.h"
 #ifdef PHP_WIN32
 # include "windows_common.h"
@@ -117,6 +120,33 @@ static PHP_MINIT_FUNCTION(sockets);
 static PHP_MSHUTDOWN_FUNCTION(sockets);
 static PHP_MINFO_FUNCTION(sockets);
 static PHP_RSHUTDOWN_FUNCTION(sockets);
+static void php_sockets_request_reset(php_request_reset_phase phase, bool others_running);
+
+/* socket_last_error() without a socket is the error of the last call, kept in
+ * the module globals: a request that waits between a failed call and the one
+ * that reads it must not find another request's error. The text buffer behind
+ * socket_strerror() is scratch, copied into the result at once. */
+static void php_sockets_state_suspend(void *state)
+{
+	*(int *) state = SOCKETS_G(last_error);
+	SOCKETS_G(last_error) = 0;
+}
+
+static void php_sockets_state_resume(const void *state)
+{
+	SOCKETS_G(last_error) = *(const int *) state;
+}
+
+static const php_request_state_ops php_sockets_state_ops = {
+	.name = "sockets",
+	/* scope: socket_last_error() is the result of the call a flow just made, like errno */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "socket_last_error() without a socket, and the error text buffer",
+	.size = sizeof(int),
+	.suspend = php_sockets_state_suspend,
+	.resume = php_sockets_state_resume,
+	.reset = php_sockets_request_reset,
+};
 
 /* Socket class */
 
@@ -269,8 +299,414 @@ static bool php_open_listen_sock(php_socket *sock, unsigned short port, int back
 }
 /* }}} */
 
+/* With an IO hooks provider installed (php_io_hooks_active()), a call on a blocking socket does
+ * not block the thread: the call is made without waiting (the socket is not switched to
+ * non-blocking, MSG_DONTWAIT does that for the one call), and while it would block the wait is an
+ * operation of the provider (a Poll, Recv, Connect or Timer op of main/php_io_hooks.h), after
+ * which the call is tried again. What a blocking call returns on a timeout or an error is kept:
+ * SO_RCVTIMEO and SO_SNDTIMEO are honoured, and errno is the one the blocking call sets. A
+ * provider that answers early is a wakeup, not a timeout: the wait goes on until the deadline.
+ * Without a provider none of this runs and the calls are the plain blocking ones.
+ *
+ * A wait the provider cancels fails with errno ECANCELED and an exception pending (see
+ * php_sockets.h): each of these helpers returns at once then, and so does its caller, without a
+ * warning and without waiting again. */
+#if defined(MSG_DONTWAIT) && !defined(PHP_WIN32)
+# define PHP_SOCK_HOOKED 1
+/* The longest SO_RCVTIMEO / SO_SNDTIMEO that is told from none, in seconds: ten
+ * years, which keeps the deadline in nanoseconds within the range of an integer. */
+# define PHP_SOCK_MAX_TIMEOUT_SEC (10 * 365 * 24 * 3600)
+/* The pause between two tries of a call that cannot be waited for with a poll, in ms */
+# define PHP_SOCK_RETRY_MIN_MS 1
+# define PHP_SOCK_RETRY_MAX_MS 32
+
+/* Whether a call on the socket goes through the provider */
+bool php_sock_hooked(php_socket *sock)
+{
+	return sock->blocking && php_io_hooks_active();
+}
+
+/* The socket's SO_RCVTIMEO / SO_SNDTIMEO as an absolute deadline, infinite for none */
+php_deadline php_sock_deadline(php_socket *sock, int option)
+{
+	struct timeval tv = {0, 0};
+	socklen_t len = sizeof(tv);
+
+	if (getsockopt(sock->bsd_socket, SOL_SOCKET, option, &tv, &len) != 0
+			|| (!tv.tv_sec && !tv.tv_usec) || tv.tv_sec > PHP_SOCK_MAX_TIMEOUT_SEC) {
+		return php_io_deadline_infinite();
+	}
+	return php_io_deadline_from_ns((zend_hrtime_t) tv.tv_sec * 1000000000ULL + (zend_hrtime_t) tv.tv_usec * 1000ULL);
+}
+
+static bool php_sock_deadline_passed(php_deadline *dl)
+{
+	return !php_deadline_is_infinite(dl) && zend_hrtime() >= dl->hrtime;
+}
+
+/* A failed wait or call that ends the operation: a signal that PHP has to handle ends it as a
+ * blocking call would (EINTR), any other EINTR is retried */
+static bool php_sock_retry_interrupted(void)
+{
+	return errno == EINTR && !EG(exception) && !php_io_interrupt_pending();
+}
+
+/* Waits for fd until dl. Returns the ready events, 0 when the deadline has passed, -1 with errno
+ * set on an error (ECANCELED with an exception pending when cancelled, EINTR when a signal
+ * has to be handled). */
+static int php_sock_wait_fd(php_socket_t fd, uint32_t events, php_deadline *dl)
+{
+	for (;;) {
+		int ready = php_io_poll_ex(NULL, NULL, fd, events, dl, 0);
+
+		if (ready > 0) {
+			return ready;
+		}
+		if (ready < 0) {
+			if (php_sock_retry_interrupted()) {
+				continue;
+			}
+			return -1;
+		}
+		/* a provider that answers a timeout before the deadline woke up early */
+		if (php_sock_deadline_passed(dl)) {
+			return 0;
+		}
+	}
+}
+
+/* Sleeps without holding up the thread, for the calls that cannot be waited for with a poll. The
+ * pause grows from PHP_SOCK_RETRY_MIN_MS to PHP_SOCK_RETRY_MAX_MS, and is cut at the deadline.
+ * Returns false when the deadline has passed, or when the sleep was cancelled (an exception is
+ * pending then). */
+bool php_sock_pause(unsigned int *ms, php_deadline *dl)
+{
+	if (php_sock_deadline_passed(dl)) {
+		return false;
+	}
+	php_deadline until = php_io_deadline_from_ns((zend_hrtime_t) *ms * 1000000ULL);
+
+	if (!php_deadline_is_infinite(dl) && dl->hrtime < until.hrtime) {
+		until = *dl;
+	}
+	if (php_io_sleep(until, NULL) == FAILURE) {
+		return false;
+	}
+	if (*ms < PHP_SOCK_RETRY_MAX_MS) {
+		*ms *= 2;
+	}
+	return true;
+}
+
+/* The socket is a stream socket (SOCK_STREAM) */
+bool php_sock_is_stream(php_socket *sock)
+{
+	int type = 0;
+	socklen_t type_len = sizeof(type);
+
+	return getsockopt(sock->bsd_socket, SOL_SOCKET, SO_TYPE, &type, &type_len) == 0 && type == SOCK_STREAM;
+}
+#endif
+
+/* Waits until the socket is ready for events (PHP_POLL_READ, PHP_POLL_WRITE), where the call is
+ * one to wait for (a blocking socket, a provider installed). Returns the ready events, 0 when
+ * SO_RCVTIMEO (SO_SNDTIMEO for PHP_POLL_WRITE) expired first, -1 with errno set on an error, and 1
+ * for a call that is not waited for: the caller makes its blocking call then. */
+int php_sock_wait(php_socket *sock, uint32_t events)
+{
+#ifdef PHP_SOCK_HOOKED
+	if (php_sock_hooked(sock)) {
+		php_deadline dl = php_sock_deadline(sock, events == PHP_POLL_READ ? SO_RCVTIMEO : SO_SNDTIMEO);
+
+		return php_sock_wait_fd(sock->bsd_socket, events, &dl);
+	}
+#endif
+	return 1;
+}
+
+/* connect() that does not hold up the thread while the handshake is under way */
+static int php_sock_connect(php_socket *sock, const struct sockaddr *addr, socklen_t len)
+{
+#ifdef PHP_SOCK_HOOKED
+	if (php_sock_hooked(sock)) {
+		/* a blocking connect() gives up after SO_SNDTIMEO, so does this one */
+		php_deadline dl = php_sock_deadline(sock, SO_SNDTIMEO);
+		unsigned int pause_ms = PHP_SOCK_RETRY_MIN_MS;
+		bool interrupted = false;
+		int result, saved;
+
+		/* the Connect op starts the connection itself and needs a socket that does not block */
+		if (php_set_sock_blocking(sock->bsd_socket, 0) != SUCCESS) {
+			return connect(sock->bsd_socket, addr, len);
+		}
+		for (;;) {
+			result = php_io_connect_ex(NULL, NULL, sock->bsd_socket, addr, len, &dl);
+			if (result == 0) {
+				break;
+			}
+			if (EG(exception)) {
+				break;
+			}
+			if (errno == EAGAIN && addr->sa_family == AF_UNIX) {
+				/* a full listen queue of an AF_UNIX socket fails with EAGAIN at once where a
+				 * blocking connect() waits for room: nothing to poll for, so try again after
+				 * a pause */
+				if (php_sock_pause(&pause_ms, &dl)) {
+					continue;
+				}
+				errno = EG(exception) ? ECANCELED : EAGAIN;
+			} else if (errno == ETIMEDOUT && !php_sock_deadline_passed(&dl)) {
+				/* a provider that answers a timeout before the deadline woke up early */
+				interrupted = true;
+				continue;
+			} else if (php_sock_retry_interrupted()) {
+				/* a signal does not end the wait for the handshake: the connection goes on,
+				 * the next call finds it under way or established */
+				interrupted = true;
+				continue;
+			} else if (errno == EISCONN && interrupted) {
+				result = 0;
+			}
+			break;
+		}
+		saved = errno;
+		php_set_sock_blocking(sock->bsd_socket, 1);
+		errno = saved;
+		return result;
+	}
+#endif
+	return connect(sock->bsd_socket, addr, len);
+}
+
+/* macOS ignores MSG_DONTWAIT when it sends on a socket whose buffer is full (the call blocks as
+ * it would without the flag): there a send is made on a descriptor that is switched to
+ * non-blocking for the duration of the call, as connect() is. The state is the descriptor's own
+ * (it is shared with a forked child), so the call restores it before it returns. */
+#ifdef __APPLE__
+# define PHP_SOCK_SEND_NEEDS_NONBLOCK 1
+#endif
+
+/* Switches the socket to non-blocking for a send where the platform needs it; returns whether
+ * it did, for php_sock_send_scope_end() */
+bool php_sock_send_scope_begin(php_socket *sock)
+{
+#ifdef PHP_SOCK_SEND_NEEDS_NONBLOCK
+	return php_set_sock_blocking(sock->bsd_socket, 0) == SUCCESS;
+#else
+	return false;
+#endif
+}
+
+void php_sock_send_scope_end(php_socket *sock, bool began)
+{
+#ifdef PHP_SOCK_SEND_NEEDS_NONBLOCK
+	if (began) {
+		int saved = errno;
+
+		php_set_sock_blocking(sock->bsd_socket, 1);
+		errno = saved;
+	}
+#endif
+}
+
+/* send(), sendto() and write() of a blocking socket, but while the buffer of the
+ * socket is full the thread is left to the provider: the data goes out in non-blocking steps
+ * with a wait for the socket to be writable in between. It does what the blocking
+ * call does: a stream socket takes all the data (or the part sent before an error
+ * or before SO_SNDTIMEO expired), a datagram goes out whole. Returns false, and
+ * sends nothing, when the call is not one to wait for (a non-blocking socket,
+ * no provider, MSG_DONTWAIT given): the caller makes its own call then. */
+#ifdef PHP_SOCK_HOOKED
+static void php_sock_send_loop(php_socket *sock, const void *buf, size_t len, int flags,
+	const struct sockaddr *to, socklen_t tolen, ssize_t *result)
+{
+	bool stream = php_sock_is_stream(sock);
+	size_t sent = 0;
+	unsigned int pause_ms = PHP_SOCK_RETRY_MIN_MS;
+	php_deadline dl;
+	bool have_deadline = false, waited = false;
+
+	for (;;) {
+		ssize_t n = to
+			? sendto(sock->bsd_socket, (const char *) buf + sent, len - sent, flags | MSG_DONTWAIT, to, tolen)
+			: send(sock->bsd_socket, (const char *) buf + sent, len - sent, flags | MSG_DONTWAIT);
+
+		if (n >= 0) {
+			sent += (size_t) n;
+			if (!stream || sent >= len || n == 0) {
+				*result = (ssize_t) sent;
+				return;
+			}
+			waited = false;
+			continue;
+		}
+		if (errno == EINTR) {
+			continue;
+		}
+		if (!PHP_IS_TRANSIENT_ERROR(errno)) {
+			*result = sent ? (ssize_t) sent : -1;
+			return;
+		}
+		/* a poll can report a socket as writable that still refuses the data (a
+		 * datagram socket that is not connected, whose receiver's queue is full: it
+		 * looks at the peer of a connected socket only): when the call fails
+		 * again right after a wait that said it was ready, pause instead of
+		 * spinning until the receiver has made room */
+		int ready = 1;
+
+		if (!have_deadline) {
+			dl = php_sock_deadline(sock, SO_SNDTIMEO);
+			have_deadline = true;
+		}
+		if (waited) {
+			if (!php_sock_pause(&pause_ms, &dl)) {
+				ready = EG(exception) ? -1 : 0;
+				if (ready < 0) {
+					errno = ECANCELED;
+				}
+			}
+			waited = false;
+		} else {
+			ready = php_sock_wait_fd(sock->bsd_socket, PHP_POLL_WRITE, &dl);
+			waited = true;
+		}
+		if (ready <= 0) {
+			/* SO_SNDTIMEO expired (EAGAIN), or the wait failed (errno is set) */
+			if (ready == 0) {
+				errno = EAGAIN;
+			}
+			*result = sent && !EG(exception) ? (ssize_t) sent : -1;
+			return;
+		}
+	}
+}
+#endif
+
+bool php_sock_send_yielding(php_socket *sock, const void *buf, size_t len, int flags,
+	const struct sockaddr *to, socklen_t tolen, ssize_t *result)
+{
+#ifdef PHP_SOCK_HOOKED
+	if (php_sock_hooked(sock) && !(flags & MSG_DONTWAIT)) {
+		bool began = php_sock_send_scope_begin(sock);
+
+		php_sock_send_loop(sock, buf, len, flags, to, tolen, result);
+		php_sock_send_scope_end(sock, began);
+		return true;
+	}
+#endif
+	return false;
+}
+
+static ssize_t php_sock_sendto(php_socket *sock, const void *buf, size_t len, int flags, const struct sockaddr *to, socklen_t tolen)
+{
+	ssize_t result;
+
+	if (php_sock_send_yielding(sock, buf, len, flags, to, tolen, &result)) {
+		return result;
+	}
+	return sendto(sock->bsd_socket, buf, len, flags, to, tolen);
+}
+
+/* recvfrom() (recv() without from) of a blocking socket that waits through the provider. The
+ * call is made without waiting first, and the wait comes only when there is nothing to read, so
+ * that a read of data that is there costs no more than recv(). MSG_WAITALL on a stream socket is
+ * followed in steps, as the kernel does it in one blocking call: until len bytes have come, the
+ * stream has ended, an error or SO_RCVTIMEO has stopped it (what came so far is the result). */
+#ifndef PHP_WIN32
+ssize_t php_sock_recvfrom(php_socket *sock, void *buf, size_t len, int flags, struct sockaddr *from, socklen_t *from_len)
+{
+#ifdef PHP_SOCK_HOOKED
+	if (php_sock_hooked(sock) && !(flags & MSG_DONTWAIT)) {
+		bool wait_all = false, have_deadline = false;
+		size_t got = 0;
+		php_deadline dl;
+
+		if ((flags & MSG_WAITALL) && !(flags & MSG_PEEK)) {
+			wait_all = php_sock_is_stream(sock);
+		}
+		/* with the loop below there is nothing for the kernel to wait for */
+		flags = (flags & ~MSG_WAITALL) | MSG_DONTWAIT;
+
+		for (;;) {
+			ssize_t n;
+
+			if (!have_deadline) {
+				n = recvfrom(sock->bsd_socket, (char *) buf + got, len - got, flags, from, from_len);
+			} else if (from) {
+				n = php_io_recvfrom_ex(NULL, NULL, sock->bsd_socket, (char *) buf + got, len - got, flags,
+						from, from_len, &dl);
+			} else {
+				n = php_io_recv_ex(NULL, NULL, sock->bsd_socket, (char *) buf + got, len - got, flags, &dl);
+			}
+
+			if (n > 0) {
+				got += (size_t) n;
+				if (!wait_all || got >= len) {
+					return (ssize_t) got;
+				}
+				/* wait for the rest with a fresh try */
+				continue;
+			}
+			if (n == 0) {
+				return (ssize_t) got;
+			}
+			if (!have_deadline) {
+				if (errno == EINTR) {
+					continue;
+				}
+				if (PHP_IS_TRANSIENT_ERROR(errno)) {
+					dl = php_sock_deadline(sock, SO_RCVTIMEO);
+					have_deadline = true;
+					continue;
+				}
+				return got ? (ssize_t) got : -1;
+			}
+			/* a failed wait, or a failed call after it */
+			if (EG(exception)) {
+				errno = ECANCELED;
+				return -1;
+			}
+			if (errno == ETIMEDOUT) {
+				if (!php_sock_deadline_passed(&dl)) {
+					/* a provider that answers a timeout before the deadline woke up early */
+					continue;
+				}
+				/* SO_RCVTIMEO expired */
+				errno = EAGAIN;
+			} else if (php_sock_retry_interrupted()) {
+				continue;
+			}
+			return got ? (ssize_t) got : -1;
+		}
+	}
+#endif
+	return recvfrom(sock->bsd_socket, buf, len, flags, from, from_len);
+}
+#endif
+
+/* getaddrinfo() that is an operation of the provider while one is installed. Without one it is
+ * the plain call */
+int php_sock_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+{
+	if (php_io_hooks_active()) {
+		php_deadline dl = php_io_deadline_infinite();
+
+		return php_io_getaddrinfo(host, service, hints, res, &dl);
+	}
+	return getaddrinfo(host, service, hints, res);
+}
+
 static bool php_accept_connect(php_socket *in_sock, php_socket *out_sock, struct sockaddr *la, socklen_t *la_len) /* {{{ */
 {
+	int ready = php_sock_wait(in_sock, PHP_POLL_READ);
+
+	if (ready <= 0) {
+		/* SO_RCVTIMEO expired, or the wait failed (cancelled: the exception is the report) */
+		if (!EG(exception)) {
+			PHP_SOCKET_ERROR(in_sock, "unable to accept incoming connection", ready == 0 ? EAGAIN : errno);
+		}
+		return false;
+	}
 #if defined(HAVE_ACCEPT4)
 	int flags = SOCK_CLOEXEC;
 	if (!in_sock->blocking) {
@@ -333,9 +769,63 @@ static bool php_accept_connect(php_socket *in_sock, php_socket *out_sock, struct
 }
 /* }}} */
 
+#ifdef PHP_SOCK_HOOKED
+/* php_read() of a blocking socket while a provider is installed. The line is read in chunks, not
+ * a byte at a time (a wait and a SO_RCVTIMEO lookup per byte would cost more than the read): what
+ * is there is peeked at to find the end of the line, and only up to it is taken. */
+static int php_read_hooked(php_socket *sock, void *buf, size_t maxlen, int flags)
+{
+	char *t = (char *) buf;
+	size_t n = 0;
+
+	set_errno(0);
+	*t = '\0';
+	while (n < maxlen) {
+		ssize_t peeked = php_sock_recvfrom(sock, t + n, maxlen - n, flags | MSG_PEEK, NULL, NULL);
+
+		if (peeked < 0) {
+			if (errno == EAGAIN && !EG(exception)) {
+				/* SO_RCVTIMEO expired: the blocking version asks again */
+				continue;
+			}
+			return -1;
+		}
+		if (peeked == 0) {
+			/* the end of the stream: the blocking version gives up after 200 empty reads */
+			set_errno(ECONNRESET);
+			return -1;
+		}
+		size_t take = (size_t) peeked;
+
+		for (size_t i = 0; i < (size_t) peeked; i++) {
+			if (t[n + i] == '\n' || t[n + i] == '\r') {
+				take = i + 1;
+				break;
+			}
+		}
+		/* the bytes are there: nothing to wait for */
+		ssize_t got = recv(sock->bsd_socket, t + n, take, flags | MSG_DONTWAIT);
+
+		if (got <= 0) {
+			return -1;
+		}
+		n += (size_t) got;
+		if (t[n - 1] == '\n' || t[n - 1] == '\r') {
+			break;
+		}
+	}
+	return (int) n;
+}
+#endif
+
 /* {{{ php_read -- wrapper around read() so that it only reads to a \r or \n. */
 static int php_read(php_socket *sock, void *buf, size_t maxlen, int flags)
 {
+#ifdef PHP_SOCK_HOOKED
+	if (php_sock_hooked(sock) && !(flags & MSG_DONTWAIT)) {
+		return php_read_hooked(sock, buf, maxlen, flags);
+	}
+#endif
 	int m = 0;
 	size_t n = 0;
 	int no_read = 0;
@@ -485,6 +975,7 @@ static PHP_MINIT_FUNCTION(sockets)
 #if defined(COMPILE_DL_SOCKETS) && defined(ZTS)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
+	php_request_state_register(&php_sockets_state_ops);
 
 	socket_ce = register_class_Socket();
 	socket_ce->create_object = socket_create_object;
@@ -534,6 +1025,13 @@ static PHP_MINFO_FUNCTION(sockets)
 	php_info_print_table_end();
 }
 /* }}} */
+
+/* The end of a request: see php_request_state_reset() */
+static void php_sockets_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	/* what RSHUTDOWN does: the error and the text buffer of the request that ended */
+	PHP_RSHUTDOWN(sockets)(0, 0);
+}
 
 /* {{{ PHP_RSHUTDOWN_FUNCTION */
 static PHP_RSHUTDOWN_FUNCTION(sockets)
@@ -697,6 +1195,15 @@ PHP_FUNCTION(socket_select)
 		tv_p = &tv;
 	}
 
+#ifndef PHP_WIN32
+	if (php_io_hooks_active()) {
+		retval = php_select_yielding(max_fd + 1, &rfds, &wfds, &efds, tv_p);
+		if (retval == -1 && EG(exception)) {
+			/* The wait was cancelled: the exception is the report */
+			RETURN_THROWS();
+		}
+	} else
+#endif
 	retval = select(max_fd+1, &rfds, &wfds, &efds, tv_p);
 
 	if (retval == -1) {
@@ -932,12 +1439,23 @@ PHP_FUNCTION(socket_write)
 	}
 
 #ifndef PHP_WIN32
-	retval = write(php_sock->bsd_socket, str, MIN(length, str_len));
+	{
+		ssize_t yielded;
+
+		if (php_sock_send_yielding(php_sock, str, MIN(length, str_len), 0, NULL, 0, &yielded)) {
+			retval = (int) yielded;
+		} else {
+			retval = write(php_sock->bsd_socket, str, MIN(length, str_len));
+		}
+	}
 #else
 	retval = send(php_sock->bsd_socket, str, min(length, str_len), 0);
 #endif
 
 	if (retval < 0) {
+		if (UNEXPECTED(EG(exception))) {
+			RETURN_THROWS();
+		}
 		PHP_SOCKET_ERROR(php_sock, "unable to write to socket", errno);
 		RETURN_FALSE;
 	}
@@ -975,10 +1493,14 @@ PHP_FUNCTION(socket_read)
 	if (type == PHP_NORMAL_READ) {
 		retval = php_read(php_sock, ZSTR_VAL(tmpbuf), length, 0);
 	} else {
-		retval = recv(php_sock->bsd_socket, ZSTR_VAL(tmpbuf), length, 0);
+		retval = (int) php_sock_recvfrom(php_sock, ZSTR_VAL(tmpbuf), length, 0, NULL, NULL);
 	}
 
 	if (retval == -1) {
+		if (UNEXPECTED(EG(exception))) {
+			zend_string_efree(tmpbuf);
+			RETURN_THROWS();
+		}
 		/* if the socket is in non-blocking mode and there's no data to read,
 		don't output any error, as this is a normal situation, and not an error */
 		if (PHP_IS_TRANSIENT_ERROR(errno)) {
@@ -1262,7 +1784,7 @@ PHP_FUNCTION(socket_connect)
 				RETURN_FALSE;
 			}
 
-			retval = connect(php_sock->bsd_socket, (struct sockaddr *)&sin6, sizeof(struct sockaddr_in6));
+			retval = php_sock_connect(php_sock, (struct sockaddr *)&sin6, sizeof(struct sockaddr_in6));
 			break;
 		}
 #endif
@@ -1286,7 +1808,7 @@ PHP_FUNCTION(socket_connect)
 				RETURN_FALSE;
 			}
 
-			retval = connect(php_sock->bsd_socket, (struct sockaddr *)&sin, sizeof(struct sockaddr_in));
+			retval = php_sock_connect(php_sock, (struct sockaddr *)&sin, sizeof(struct sockaddr_in));
 			break;
 		}
 
@@ -1300,7 +1822,7 @@ PHP_FUNCTION(socket_connect)
 
 			s_un.sun_family = AF_UNIX;
 			memcpy(&s_un.sun_path, ZSTR_VAL(addr), ZSTR_LEN(addr));
-			retval = connect(php_sock->bsd_socket, (struct sockaddr *) &s_un,
+			retval = php_sock_connect(php_sock, (struct sockaddr *) &s_un,
 				(socklen_t)(offsetof(struct sockaddr_un, sun_path) + ZSTR_LEN(addr)));
 			break;
 		}
@@ -1311,6 +1833,9 @@ PHP_FUNCTION(socket_connect)
 		}
 
 	if (retval != 0) {
+		if (UNEXPECTED(EG(exception))) {
+			RETURN_THROWS();
+		}
 		PHP_SOCKET_ERROR(php_sock, "unable to connect", errno);
 		RETURN_FALSE;
 	}
@@ -1478,8 +2003,11 @@ PHP_FUNCTION(socket_recv)
 
 	recv_buf = zend_string_alloc(len, 0);
 
-	if ((retval = recv(php_sock->bsd_socket, ZSTR_VAL(recv_buf), len, flags)) < 1) {
+	if ((retval = (int) php_sock_recvfrom(php_sock, ZSTR_VAL(recv_buf), len, flags, NULL, NULL)) < 1) {
 		zend_string_efree(recv_buf);
+		if (retval == -1 && UNEXPECTED(EG(exception))) {
+			RETURN_THROWS();
+		}
 		ZEND_TRY_ASSIGN_REF_NULL(buf);
 	} else {
 		ZSTR_LEN(recv_buf) = retval;
@@ -1520,9 +2048,20 @@ PHP_FUNCTION(socket_send)
 		RETURN_THROWS();
 	}
 
-	retval = send(php_sock->bsd_socket, buf, (buf_len < (size_t)len ? buf_len : (size_t)len), flags);
+	{
+		ssize_t yielded;
+
+		if (php_sock_send_yielding(php_sock, buf, (buf_len < (size_t)len ? buf_len : (size_t)len), (int) flags, NULL, 0, &yielded)) {
+			retval = (size_t) yielded;
+		} else {
+			retval = send(php_sock->bsd_socket, buf, (buf_len < (size_t)len ? buf_len : (size_t)len), flags);
+		}
+	}
 
 	if (retval == (size_t)-1) {
+		if (UNEXPECTED(EG(exception))) {
+			RETURN_THROWS();
+		}
 		PHP_SOCKET_ERROR(php_sock, "Unable to write to socket", errno);
 		RETURN_FALSE;
 	}
@@ -1612,9 +2151,13 @@ PHP_FUNCTION(socket_recvfrom)
 			memset(&s_un, 0, slen);
 			s_un.sun_family = AF_UNIX;
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&s_un, (socklen_t *)&slen);
+			retval = (int) php_sock_recvfrom(php_sock, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&s_un, (socklen_t *)&slen);
 
 			if (retval < 0) {
+				if (UNEXPECTED(EG(exception))) {
+					zend_string_efree(recv_buf);
+					RETURN_THROWS();
+				}
 				PHP_SOCKET_ERROR(php_sock, "Unable to recvfrom", errno);
 				zend_string_efree(recv_buf);
 				RETURN_FALSE;
@@ -1640,9 +2183,13 @@ PHP_FUNCTION(socket_recvfrom)
 				RETURN_THROWS();
 			}
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin, (socklen_t *)&slen);
+			retval = (int) php_sock_recvfrom(php_sock, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin, (socklen_t *)&slen);
 
 			if (retval < 0) {
+				if (UNEXPECTED(EG(exception))) {
+					zend_string_efree(recv_buf);
+					RETURN_THROWS();
+				}
 				PHP_SOCKET_ERROR(php_sock, "Unable to recvfrom", errno);
 				zend_string_efree(recv_buf);
 				RETURN_FALSE;
@@ -1671,9 +2218,13 @@ PHP_FUNCTION(socket_recvfrom)
 				RETURN_THROWS();
 			}
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin6, (socklen_t *)&slen);
+			retval = (int) php_sock_recvfrom(php_sock, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sin6, (socklen_t *)&slen);
 
 			if (retval < 0) {
+				if (UNEXPECTED(EG(exception))) {
+					zend_string_efree(recv_buf);
+					RETURN_THROWS();
+				}
 				PHP_SOCKET_ERROR(php_sock, "unable to recvfrom", errno);
 				zend_string_efree(recv_buf);
 				RETURN_FALSE;
@@ -1695,9 +2246,13 @@ PHP_FUNCTION(socket_recvfrom)
 			slen = sizeof(sll);
 			memset(&sll, 0, slen);
 
-			retval = recvfrom(php_sock->bsd_socket, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sll, (socklen_t *)&slen);
+			retval = (int) php_sock_recvfrom(php_sock, ZSTR_VAL(recv_buf), length, flags, (struct sockaddr *)&sll, (socklen_t *)&slen);
 
 			if (retval < 0) {
+				if (UNEXPECTED(EG(exception))) {
+					zend_string_efree(recv_buf);
+					RETURN_THROWS();
+				}
 				PHP_SOCKET_ERROR(php_sock, "unable to recvfrom", errno);
 				zend_string_efree(recv_buf);
 				RETURN_FALSE;
@@ -1790,7 +2345,7 @@ PHP_FUNCTION(socket_sendto)
 			s_un.sun_family = AF_UNIX;
 			memcpy(s_un.sun_path, ZSTR_VAL(addr), ZSTR_LEN(addr) + 1);
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len,	flags, (struct sockaddr *) &s_un, SUN_LEN(&s_un));
+			retval = php_sock_sendto(php_sock, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len,	flags, (struct sockaddr *) &s_un, SUN_LEN(&s_un));
 			break;
 
 		case AF_INET:
@@ -1812,7 +2367,7 @@ PHP_FUNCTION(socket_sendto)
 				RETURN_FALSE;
 			}
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin, sizeof(sin));
+			retval = php_sock_sendto(php_sock, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin, sizeof(sin));
 			break;
 #ifdef HAVE_IPV6
 		case AF_INET6:
@@ -1834,7 +2389,7 @@ PHP_FUNCTION(socket_sendto)
 				RETURN_FALSE;
 			}
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin6, sizeof(sin6));
+			retval = php_sock_sendto(php_sock, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *) &sin6, sizeof(sin6));
 			break;
 #endif
 #ifdef AF_PACKET
@@ -1848,7 +2403,7 @@ PHP_FUNCTION(socket_sendto)
 			sll.sll_family = AF_PACKET;
 			sll.sll_ifindex = (int)port;
 
-			retval = sendto(php_sock->bsd_socket, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *)&sll, sizeof(sll));
+			retval = php_sock_sendto(php_sock, buf, ((size_t)len > buf_len) ? buf_len : (size_t)len, flags, (struct sockaddr *)&sll, sizeof(sll));
 			break;
 #endif
 		default:
@@ -1857,6 +2412,9 @@ PHP_FUNCTION(socket_sendto)
 	}
 
 	if (retval == -1) {
+		if (UNEXPECTED(EG(exception))) {
+			RETURN_THROWS();
+		}
 		PHP_SOCKET_ERROR(php_sock, "Unable to write to socket", errno);
 		RETURN_FALSE;
 	}
@@ -2945,7 +3503,10 @@ PHP_FUNCTION(socket_addrinfo_lookup)
 		} ZEND_HASH_FOREACH_END();
 	}
 
-	if ((ret = getaddrinfo(ZSTR_VAL(hostname), service ? ZSTR_VAL(service) : NULL, &hints, &result)) != 0) {
+	if ((ret = php_sock_getaddrinfo(ZSTR_VAL(hostname), service ? ZSTR_VAL(service) : NULL, &hints, &result)) != 0) {
+		if (UNEXPECTED(EG(exception))) {
+			RETURN_THROWS();
+		}
 		if (error_code) {
 			ZEND_TRY_ASSIGN_REF_LONG(error_code, ret);
 		}
@@ -2979,7 +3540,7 @@ PHP_FUNCTION(socket_addrinfo_lookup)
 		}
 	}
 
-	freeaddrinfo(result);
+	php_io_freeaddrinfo(result);
 }
 /* }}} */
 
@@ -3058,8 +3619,10 @@ PHP_FUNCTION(socket_addrinfo_connect)
 	php_sock->error = 0;
 	php_sock->blocking = 1;
 
-	if (connect(php_sock->bsd_socket, ai->addrinfo.ai_addr, ai->addrinfo.ai_addrlen) != 0) {
-		PHP_SOCKET_ERROR(php_sock, "Unable to connect address", errno);
+	if (php_sock_connect(php_sock, ai->addrinfo.ai_addr, ai->addrinfo.ai_addrlen) != 0) {
+		if (!EG(exception)) {
+			PHP_SOCKET_ERROR(php_sock, "Unable to connect address", errno);
+		}
 		close(php_sock->bsd_socket);
 		zval_ptr_dtor(return_value);
 		RETURN_FALSE;

@@ -170,6 +170,52 @@ PHP 8.7 UPGRADE NOTES
   . The so_linger, so_rcvbuf and so_sndbuf stream socket context options are
     now also applied to unix and unix datagram sockets.
 
+- FPM:
+  . A pool with the new "worker.script" directive runs in worker mode: each
+    child runs the script once, and the script serves one request after another
+    by calling php_worker_handle_request(), so an application boots once per
+    child instead of once per request. Superglobals, headers, output buffers,
+    sessions, shutdown functions, request bodies and ini_set() changes are
+    reset between requests; objects, static variables, globals and open
+    connections are kept. Pools without the directive are unchanged.
+  . With "worker.concurrency" above 1 (async worker mode) a child serves up to
+    that many requests at once, each on a fiber. A request gives way to the
+    others only while it waits for IO that goes through the IO provider
+    (sockets, streams, sleep(), curl, PostgreSQL and the other calls listed in
+    the www.conf.in comments); CPU work and calls that block in a library
+    hold the child. Applications that keep request data in static properties,
+    singletons or globals need one instance per request in flight.
+    "worker.max_helper_threads" (default 4, at most 64) sets the helper
+    threads for calls that cannot be polled, and "worker.blocking_warning_ms"
+    (default 0, off) logs a request that runs that long without waiting
+    while others wait for it. The three directives are refused without
+    "worker.script" and for negative values, and values above the maximum are
+    lowered with a warning. request_terminate_timeout ends a request that
+    waits for too long alone; the master kills a child whose requests never
+    give way for that long, with all the requests it holds.
+    request_slowlog_timeout is not used with "worker.concurrency" above 1.
+  . The new "worker.threads" pool directive (default 1, at most 1024) makes each
+    child run that many PHP threads, each with its own booted copy of the
+    worker script and, with "worker.concurrency", its own fibers. It needs a
+    thread safe (ZTS) build and "worker.script"; a value above 1 is a startup
+    error on an NTS build, a value below 1 is refused and one above 1024 is
+    lowered with a warning. All threads accept on the pool's socket. The signals
+    of the master (SIGQUIT for a graceful stop) are taken by the child's first
+    thread, never by the threads that run PHP.
+    pm.max_requests counts the requests of all threads. The pool's php_value,
+    php_admin_value, php_flag, php_admin_flag and disable_functions apply to
+    every thread; "extension" cannot be set in a pool. With "worker.concurrency"
+    at 1, request_terminate_timeout applies to the child as a whole and ends
+    the requests of every thread; with a higher value each thread ends an
+    overdue request that waits, as without threads, and the master ends the
+    child, with the requests of every thread, as soon as the request loop of
+    any one thread has not run for that long (a request that never gives way). request_slowlog_timeout is
+    not supported (a warning is logged). The scoreboard and the status page keep
+    one record per child. setlocale() and putenv() are not safe with threads:
+    the locale and the environment are shared by all threads. A thread whose
+    script ends or dies from a fatal error starts the script again, paced to at
+    most one boot a second after quick deaths; a crash ends the whole child.
+
 ========================================
 3. Changes in SAPI modules
 ========================================
@@ -237,6 +283,13 @@ PHP 8.7 UPGRADE NOTES
   . Added grapheme_str_pad() to pad a string to a length counted in grapheme
     clusters, the grapheme counterpart of str_pad() and mb_str_pad().
     RFC: https://wiki.php.net/rfc/grapheme_str_pad
+
+- FPM:
+  . php_worker_handle_request(callable $handler): bool
+    Waits for a request and calls $handler to serve it. It returns false when
+    the child has to stop (shutdown, pm.max_requests), so the script's loop
+    ends. Only available to the script of a pool configured with
+    "worker.script".
 
 ========================================
 7. New Classes and Interfaces

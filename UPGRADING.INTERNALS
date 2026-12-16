@@ -110,9 +110,116 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . ZEND_IN_RANGE_OF(x, T) was added to check whether the value of an integer
     x is representable in the integer type T.
   . ZEND_TYPE_MIN(T) and ZEND_TYPE_MAX(T) were added.
+  . php_pollfd_for_io() was added: php_pollfd_for() for the waits of the stream
+    layer. With an IO hooks provider installed the wait is a Poll operation of
+    the provider, otherwise it is php_pollfd_for(). A wait the provider ends
+    early is made again until the deadline, and a wait it cancels returns -1
+    with errno ECANCELED and the exception pending (php_pollfd_io_cancelled()):
+    the caller must not retry it, report it with a warning or go on to a
+    blocking call. Socket, TLS and plain pipe streams, php_network_connect_socket()
+    (Connect operation) and php_network_accept_incoming_ex() wait through it.
+    Nothing changes while no provider is installed.
   . php_post_entries is now exposed as a symbol. Anything replacing POST
     handlers should use this when switching back to PHP's defaults, rather
     than having a copy of it.
+  . Additions to the IO hooks API (main/php_io_hooks_ext.h and main/php_offload.h,
+    not part of php/php-src#23997). A provider registers through
+    php_io_hooks_ext_register() with a php_io_hooks_ext_ops whose first member
+    is the ops table of php_io_hooks, adding a can_yield callback and an owner
+    label; no structure of the hooks API changes. php_io_can_yield() answers
+    whether the code that is about to wait can be parked by the installed
+    provider now (false without a provider, for a provider registered
+    plainly, and while a fiber switch is blocked), where php_io_hooks_active()
+    only says that a provider is installed. php_io_hooks_owner() names the
+    provider. php_offload_run() and php_offload_run_copy() run a blocking C
+    call on a pool of helper threads while the caller is suspended (a Poll
+    operation on a notification pipe) where php_io_can_yield() is true, and
+    in the caller elsewhere; they return false when the wait was cancelled
+    with the unwind exception of exit() pending (see
+    php_io_failed_by_exception()), and the abandon callback of
+    php_offload_run_copy() releases what the job produced. php_flock_yielding()
+    and php_waitpid_yielding() poll without blocking and pause with a Timer
+    operation. The pool needs POSIX threads, so configure links libpthread
+    when it is found, also in NTS builds.
+  . File I/O under a provider that can yield (php_io_can_yield(), additions
+    to the IO hooks API, not part of php/php-src#23997): flock() and the
+    session file lock wait through php_flock_yielding(), and a failed or
+    cancelled wait is a failed lock, never a blocking flock(). A plain file
+    stream reads a regular file that is not cached on a helper thread (Linux,
+    preadv2() with RWF_NOWAIT), writes to a device that is not seekable and
+    not a FIFO on a helper thread, and waits for pclose() there; each job
+    owns a dup() of the descriptor, closed exactly once. The files session
+    handler garbage collects an absolute save_path on a helper thread. A
+    cancelled wait fails the stream call with errno ECANCELED and the
+    exception pending, without a notice. Without a provider, or with one
+    that cannot yield, none of this changes.
+  . Policies that apply only where php_io_can_yield() is true (a request that
+    can be suspended) and change nothing otherwise:
+    - Persistent connections are not shared between suspended requests, as one
+      would read the answer meant for the other or run inside its transaction.
+      pfsockopen(), stream_socket_client() with STREAM_CLIENT_PERSISTENT,
+      PDO::ATTR_PERSISTENT and pg_pconnect() open a normal connection (which is
+      closed with the request) instead; PDO::getAttribute(PDO::ATTR_PERSISTENT)
+      then returns false. An extension with persistent connections of its own
+      should do the same. mysqli ("p:" host prefix) and the other persistent
+      connections of the bundled extensions are not covered yet: a mysqli
+      persistent connection in use by a suspended request can be handed to
+      another one.
+    - A stream that an operation waits on is frozen (PHP_STREAM_FLAG_IN_USE)
+      by php_io_run() and its wrappers for the whole wait; any other access
+      throws "Concurrent access to a stream". Call sites add nothing to this.
+    - Io\Poll\Context::wait() is not made to yield: it is a blocking wait of
+      its own, and which provider operation it should use is undecided.
+  . php_waitpid_orphan(pid) and php_waitpid_reap_orphans() (ext/standard/exec.h)
+    hand a child that no request waits for any more to a process wide list that
+    is collected with waitpid(WNOHANG). With an IO provider installed, exec(),
+    shell_exec(), system(), passthru(), mail() and proc_close() wait for their
+    child with php_io_waitpid(); php_spawn_shell_pipe() starts a shell command
+    with a pipe and a known process id.
+  . php_select_yielding() (main/php_io_select.h, POSIX only) was added. It
+    is select() as an Any operation of Poll members and a Timer, for a
+    caller that finds an IO provider installed (php_io_hooks_active()). It
+    returns like select(); -1 with ECANCELED and EG(exception) set is a wait
+    that the provider cancelled, which the caller reports by returning, not
+    with a warning. stream_select(), socket_select() and mysqli_poll() use
+    it, and the sleep functions use php_io_sleep(); without a provider
+    they keep calling the system as before.
+
+- PgSQL and PDO_PgSQL (on the IO hooks of the additions, see above):
+  . Where php_io_can_yield() is true, the calls into libpq that wait for the
+    server are made with libpq's non-blocking interface and the waiting is done
+    with php_io_poll() on PQsocket() (no stream, no handle) and php_io_sleep():
+    sending commands (PQsend*() and a flush loop) and reading their results,
+    COPY, pg_set_client_encoding(), pg_socket_poll() and the large object
+    functions (these call the server's lo_* functions with a binary query
+    instead of libpq's lo_*(), which use the blocking PQfn(); lo_import() and
+    lo_export() read and write their file through a plain stream). Connecting,
+    resetting and cancelling run PQconnectStart() (a name lookup),
+    PQconnectPoll(), PQresetStart()/PQresetPoll() and PQcancel() on a helper
+    thread through php_offload_run() (PQconnectStart() through
+    php_offload_run_copy(), with an abandon hook that finishes a connection
+    nobody took), and wait for the socket with php_io_poll(). Without such a
+    provider the libpq calls are the ones of before, byte for byte
+    (php_io_hooks_active() is not enough: a plainly registered provider reads
+    as "cannot yield").
+  . A wait cut short by the provider fails with the unwind exception pending.
+    The helpers in ext/pgsql/php_pgsql_async.h then return their failure value
+    at once, raise no message of their own (pgsql_cancelled(); the
+    messages of ext/pgsql that follow a failed call are guarded the same way),
+    do not wait again and never fall back to a blocking libpq call. A command
+    that was cut off leaves its connection "cut": it is never drained, only
+    reset or closed, because the server may wait for the rest of the command.
+  . pg_pconnect() opens a normal connection where php_io_can_yield() is true:
+    two requests that run side by side must not share a connection.
+  . Open question (not solved): with host=a,b libpq's blocking PQconnectdb()
+    gives each host its own connect_timeout and moves on to the next host when
+    one does not answer. The non-blocking driver (pgsql_connect_drive()) has
+    only one deadline, connect_timeout times the number of hosts, because
+    libpq's per-host timer lives in its blocking wrapper, which is not public.
+    A black-holed first host therefore uses up its time, and the whole budget
+    can be spent before the next host is tried. A fix needs either an upstream
+    libpq API for the per-host timeout, or a driver that restarts the attempt
+    for the remaining hosts itself.
   . ZEND_BEGIN_MODULE_REQUEST_GLOBALS(), ZEND_END_MODULE_REQUEST_GLOBALS(),
     ZEND_MODULE_GLOBALS_EX() were added. Extensions with globals are encouraged
     to enclose request-scoped fields between
@@ -125,6 +232,109 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . ZEND_LONG_INT_OVFL(), ZEND_LONG_INT_UDFL(), ZEND_LONG_EXCEEDS_INT(),
     ZEND_LONG_UINT_OVFL(), ZEND_SIZE_T_INT_OVFL(), ZEND_SIZE_T_UINT_OVFL() and
     the *_CAN_OVFL_* flags were deprecated. Use ZEND_IN_RANGE_OF() instead.
+
+- Request state (new, main/php_request_context.h, included by main/php_main.h):
+  . Everything a request keeps in the process (superglobals, headers, output
+    buffers, ini changes, error handlers, shutdown functions and what
+    extensions keep in their module globals) is described by one entry in a
+    registry. A SAPI that runs several requests in one process, or serves many
+    requests with one script, uses the registry to set a request aside and to
+    reset state between requests, without knowing what the state is. A SAPI
+    that does neither does not need to call anything.
+  . An extension registers an entry with php_request_state_register(ops) from
+    MINIT. php_request_state_ops has: name (the module's name, or a name
+    starting with it and a dot), description, size, suspend, resume, reset,
+    flags and scope. suspend(state) moves the running request's values into
+    state and leaves the module as a request that has done nothing yet would
+    find it; resume(state) drops what the module holds and takes over the
+    saved state. Both must be cheap and must not allocate persistent memory.
+    reset(phase, others_running) is the work RSHUTDOWN does for a request:
+    PHP_REQUEST_RESET_BASELINE records the state a script set up while
+    booting, PHP_REQUEST_RESET_END drops what a request changed; with
+    others_running true, other requests of the process are still in flight and
+    what they share must be left alone. State that is shared by the requests
+    of a process on purpose (opcache, persistent connections, $_ENV, the
+    locale) is registered with PHP_REQUEST_STATE_SHARED and has no size,
+    suspend or resume. scope is required: PHP_REQUEST_STATE_SCOPE_REQUEST for
+    state the whole request shares, PHP_REQUEST_STATE_SCOPE_CONTEXT for state
+    that one flow of execution owns. It is only reported, it changes no
+    behaviour, and an entry without it is an E_CORE_ERROR at startup.
+  . Registration order is the order of resume() and of the baseline reset;
+    suspend() and the end reset run in the opposite order. The engine
+    registers its own entries first (core.*, streams), extensions follow in
+    MINIT order. Register from MINIT only: a context is sized when it is
+    created, so a module registered later (dl()) is not isolated. Registering
+    the same ops twice is ignored. Boot state that an entry records in the
+    baseline reset must be thread local under ZTS, and must be released by
+    the module's RSHUTDOWN too: a script that ends in the middle of a request
+    (php_worker_request_abort()) never reaches the end reset, and its heap, the
+    copies with it, is gone when the SAPI starts the script again.
+  . Limit: only what an entry names is switched. The memory manager, the
+    garbage collector and the object store are shared by every request of
+    the process. A cycle that a suspended request left behind is collected
+    by whichever request runs the collector next, so the destructors and
+    free_obj handlers of that request's objects run with the globals of the
+    other one. An object whose free handler touches switched state of its
+    request (ext/pgsql removes the link from the connections table) can
+    change the wrong request's table. Do not rely on a suspended request's
+    objects being released in its own state; end requests with their cycles
+    collected (gc_collect_cycles() before suspending) where it matters.
+  . A SAPI creates one context per request that can be in flight, after
+    startup, with php_request_context_create(), and calls
+    php_request_context_suspend() / _resume() around the other work; under ZTS
+    a context is only suspended and resumed by the thread that created it.
+    php_request_context_set_idle(enter, leave) tells the engine what "no
+    request is running" means for the SAPI; enter runs at the end of every
+    suspend and leave at the start of every resume, and
+    php_request_context_enter_idle() / _leave_idle() run them by hand. The
+    core.sapi and core.output entries only move SG() and OG() out: a SAPI that
+    runs another request while one is set aside has to set the idle hooks, which
+    put both in the state of a request that has not started.
+    php_request_state_mark_baseline() and php_request_state_reset() are the
+    two halves of the reset that a worker script needs.
+  . main/php_worker.h has what a SAPI that serves many requests with one
+    script calls around a request: php_worker_boot_done() once after the
+    script has booted, then for each request php_worker_request_begin(),
+    php_worker_import_superglobals(), php_worker_request_complete() and
+    php_worker_request_end(others_running), php_worker_request_cleanup()
+    after the response is sent, or php_worker_request_abort() when the script
+    ends in the middle of a request. php_worker_take_exception(),
+    php_worker_report_late_exception(), php_worker_ran_out_of_memory() and
+    php_worker_counter (for a max_requests limit) cover the rest. It knows
+    nothing about FastCGI, fibers or a process manager.
+  . php_request_state_reset(), php_worker_request_complete(),
+    php_worker_request_end() and php_worker_request_cleanup() return a
+    zend_result. A fatal error or a timeout in something they run (a reset
+    hook, a destructor, an output handler, a shutdown function, a directive
+    that is put back) does not unwind to the caller and is not dropped: the
+    rest of the work still runs, and FAILURE is returned (CG(unclean_shutdown)
+    is set). The script is then only partly reset, so the SAPI has to end it
+    and start it again instead of serving another request with it.
+    zend_ini_snapshot_restore() returns a zend_result for the same reason.
+  . php_worker_import_superglobals() builds $_REQUEST, which is otherwise only
+    built when a script is compiled that uses it, for every request of a thread
+    that ever had it: it is built for a handler that was compiled while the
+    script booted, also when the request starts while another one is set aside
+    (suspend takes $_REQUEST out of the symbol table). The thread remembers
+    which JIT superglobals were built; a script that never uses $_REQUEST does
+    not pay for it on any request.
+  . Under ZTS a reset hook must not change what belongs to the whole process
+    while other threads run requests: the umask, the locale, the environment
+    (putenv()), the text domain, the syslog identity and the options of the
+    SNMP library. php_request_state_process_is_shared(others_running) says
+    whether to leave such state alone (always under ZTS, otherwise
+    others_running), also in the baseline phase, where it avoids reading the
+    umask back (umask() cannot be read without setting it, for every thread,
+    for a moment). A worker thread in a ZTS build therefore keeps what a
+    request set there: umask(), putenv(), setlocale(), textdomain() and
+    openlog() persist for the rest of the process; the state of the thread
+    itself (ini values, tick functions, the working directory) is still put
+    back. pcntl signal handlers are not reset by anything here.
+  . Debug builds print the loaded modules that have an RSHUTDOWN and no entry
+    at startup when PHP_REQUEST_STATE_AUDIT is set in the environment
+    (php_request_state_audit()). ext/zend_test has zend_test_request_state_*()
+    helpers; ext/zend_test/tests/request_state_conformance.phpt has a case for
+    every entry and fails for one without a case.
 
 ========================
 2. Build system changes
@@ -178,6 +388,24 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     contract as php_next_utf8_char() and decodes valid UTF-8 at the call
     site.
 
+- ext/sockets
+  . Blocking waits are operations of an installed IO hooks provider
+    (php_io_hooks_active()): accept, connect, recv, recvfrom, send, sendto,
+    readiness waits and getaddrinfo. SO_RCVTIMEO and SO_SNDTIMEO become
+    absolute deadlines of those operations. A provider that cancels an
+    operation makes the function fail at once with the exception pending, no
+    warning and no call back into PHP. Without a provider the calls are the
+    plain blocking ones as before.
+- main/network.c, ext/standard/dns.c
+  . While an IO hooks provider is installed, php_network_getaddresses(),
+    php_network_gethostbyname() and gethostbyaddr() look up through the
+    provider's GetAddrInfo and GetNameInfo operations. A failed
+    php_network_gethostbyname() sets h_errno from the getaddrinfo() code. A
+    lookup the provider cancels fails with the exception pending and no
+    warning. res_search() based functions (dns_get_record(), checkdnsrr(),
+    getmxrr()) stay blocking. Without a provider every lookup is the library's
+    call as before.
+
 ========================
 4. OpCode changes
 ========================
@@ -200,10 +428,95 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   returned a pointer to the system environment buffer on Unix and an allocated
   string on Windows.
 
+- Added a fiber scheduler for SAPIs that serve several requests in one process
+  (main/php_scheduler.h, not available on Windows). It is the run queue on top of
+  the request context API (php_request_context.h) and an IO provider (php_io_hooks.h,
+  registered through php_io_hooks_ext_register(), owner "php_scheduler"): the requests
+  of one PHP thread each run on a fiber, and when the running request waits through
+  the provider its context is set aside and another request that can run is
+  continued. Nothing preempts: a request that does not wait holds the others up. The
+  scheduler does not know FastCGI, a process manager or a scoreboard; the SAPI supplies
+  a php_scheduler_ops with callbacks (slot_init, poll_new, accept, bind, read_request,
+  finish, ...; each is documented in the header) and calls
+    php_scheduler_init(&ops, concurrency)   once per thread
+    php_scheduler_handle_request(&fcc)      in a loop: true when a request completed,
+                                            false when draining with nothing in flight
+    php_scheduler_abort()                   when the script ends
+  . The provider is installed on the calling thread by php_scheduler_handle_request()
+    and removed again by php_scheduler_abort() (or when the loop ends); the provider is
+    per thread, so each PHP thread of a ZTS SAPI has its own. An Error is thrown when
+    another provider is installed on the thread, so requests are never overlapped by
+    two providers. php_io_can_yield() is true on the threads that have a scheduler.
+  . The provider parks the running request on a Poll, a Timer, an Any of these, a
+    WaitPid or a SigWait (the descriptor of the operation is the process or signal
+    source) and continues it when the descriptors are ready or the deadline has passed.
+    It answers every other operation (Read, Write, Recv, Send, Accept, Connect,
+    GetAddrInfo, GetNameInfo, Fsync) Unsupported, and the core does it itself, blocking;
+    so does a wait where a fiber switch is not allowed (zend_fiber_switch_blocked()),
+    and the wait_not_yielding callback is told once per request. The conversions of the
+    IO call sites, which wait through a Poll operation before the call that would
+    block, are what makes those parked.
+  . A request that is torn down (request_terminate_timeout, an abort, the script
+    ends) while it waits is cancelled the way the provider contract wants it: its wait
+    fails with ECANCELED and the unwind exception of exit() pending (never a
+    zend_bailout()), and so does every later wait of that request, also after code
+    swallowed the exception. Destructors and shutdown functions run, catch blocks and
+    finally blocks do not take the exception. What the request writes from then on, and
+    what its output handlers pass on, is dropped (php_output_set_abandoned()), and the
+    response is a 500 when no header was sent.
+  . All scheduler state is thread local (ZEND_TLS): with several PHP threads each
+    creates its own scheduler and loops over its own slots.
+  . When fiber switching is blocked (zend_fiber_switch_blocked(): tick functions,
+    signal handlers, fiber shutdown) a wait does not switch; the core waits and the
+    wait_not_yielding callback is told once per request. max_execution_time is
+    counted per slice of running, not while a request waits, and the scheduler can log
+    a request that runs longer than blocking_limit_ms() without waiting while others
+    are in flight.
+
 - Per-thread TSRM resources are now released best-effort at normal thread exit,
   because native TLS resource destructors can only run on their owning thread and
   tsrm_shutdown() cannot release them afterwards. Prefer explicitly calling ts_free_thread().
 
+- FPM with worker.threads (ZTS only): the child starts the configured number of
+  PHP threads after fork; each runs the worker script in a request of its own
+  and, with worker.concurrency, creates its own scheduler (php_scheduler_init()
+  is called once per thread, its state is thread local, and so is its IO
+  provider, which the thread installs itself). The process wide part is the
+  offload helper pool. State that the
+  threads share in sapi/fpm (the shutdown flag, the request counter, the
+  scoreboard) is atomic or locked; the per thread state of fpm_worker.c is
+  ZEND_TLS.
+  A PHP thread that an extension starts and that runs PHP code on its own
+  (ext-parallel is the usual one) is not a request thread: it has no scheduler,
+  so it has no IO provider (each request thread installs its own) and
+  php_io_can_yield() is false there: its waits are the core's own. In a worker pool such a thread does not use
+  the FastCGI connection or environment of the request whose server context it copied
+  (fcgi_request_is_foreign_thread(), main/fastcgi.h, ZTS only): its output goes
+  to the child's stderr and it gets no FastCGI environment and no FastCGI log.
+  An extension must not copy SG(server_context) into such a thread to share the
+  connection, and must not call php_request_context_suspend() or _resume()
+  from it.
+
 - tsrm_shutdown() and the bundled library-unload hooks automatically disarm
   thread-exit cleanup. Embedders must stop and join all PHP worker threads
   before calling tsrm_shutdown() or unloading PHP.
+
+- FPM worker mode (sapi/fpm, main/fastcgi.h, Zend/zend.h):
+  . FPM is the first user of the request context, the worker lifecycle and the
+    scheduler. fpm_worker.c keeps what is FPM's own: the accept loop, the
+    FastCGI connection of each slot, the scoreboard, the access log, and the
+    unwinding of requests when the script ends. The pool directives
+    worker.script, worker.concurrency, worker.max_helper_threads and
+    worker.blocking_warning_ms are fields of struct fpm_worker_pool_config_s.
+  . main/fastcgi.h (used by FPM and CGI) gains: fcgi_set_concurrent(),
+    fcgi_request_set_idle_hook(), fcgi_request_defer_read() with
+    fcgi_read_accepted(), fcgi_request_wait(), fcgi_request_get_fd(),
+    fcgi_request_get_listen_fd() and fcgi_get_client_ip(). With
+    fcgi_set_concurrent() waits for a client are bounded, a new connection is
+    returned from fcgi_accept_request() as -2 before it is read, and closing a
+    connection does not wait for the client.
+  . Added zend_accel_restart_is_pending() and zend_accel_request_is_uncached()
+    (Zend/zend.h). Opcache sets the callbacks behind them when it loads; a SAPI
+    whose script runs for a long time uses them to end the script so that a
+    pending opcache restart can proceed, which it cannot while a process uses
+    the shared memory.

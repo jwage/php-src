@@ -143,6 +143,11 @@ static const struct ini_value_parser_s ini_fpm_pool_options[] = {
 	{ "access.log",                &fpm_conf_set_string,      WPO(access_log) },
 	{ "access.format",             &fpm_conf_set_string,      WPO(access_format) },
 	{ "slowlog",                   &fpm_conf_set_string,      WPO(slowlog) },
+	{ "worker.script",             &fpm_conf_set_string,      WPO(worker_script) },
+	{ "worker.concurrency",        &fpm_conf_set_integer,     WPO(worker_concurrency) },
+	{ "worker.threads",            &fpm_conf_set_integer,     WPO(worker_threads) },
+	{ "worker.max_helper_threads",    &fpm_conf_set_integer,     WPO(worker_max_helper_threads) },
+	{ "worker.blocking_warning_ms",   &fpm_conf_set_integer,     WPO(worker_blocking_warning_ms) },
 	{ "request_slowlog_timeout",   &fpm_conf_set_time,        WPO(request_slowlog_timeout) },
 	{ "request_slowlog_trace_depth", &fpm_conf_set_integer,     WPO(request_slowlog_trace_depth) },
 	{ "request_terminate_timeout", &fpm_conf_set_time,        WPO(request_terminate_timeout) },
@@ -635,6 +640,7 @@ static void *fpm_worker_pool_config_alloc(void)
 	wp->config->process_dumpable = 0;
 	wp->config->clear_env = 1;
 	wp->config->decorate_workers_output = 1;
+	wp->config->worker_threads = 1;
 #ifdef SO_SETFIB
 	wp->config->listen_setfib = -1;
 #endif
@@ -674,6 +680,7 @@ int fpm_worker_pool_config_free(struct fpm_worker_pool_config_s *wpc) /* {{{ */
 	free(wpc->ping_response);
 	free(wpc->access_log);
 	free(wpc->access_format);
+	free(wpc->worker_script);
 	free(wpc->slowlog);
 	free(wpc->chroot);
 	free(wpc->chdir);
@@ -1191,6 +1198,112 @@ static int fpm_conf_process_all_pools(void)
 				wp->limit_extensions[nb_ext] = NULL;
 				free(security_limit_extensions);
 			}
+		}
+
+		/* worker.script */
+		if (wp->config->worker_script && *wp->config->worker_script) {
+			char *path;
+
+			if (!wp->config->chroot) {
+				fpm_evaluate_full_path(&wp->config->worker_script, wp, NULL, 0);
+			}
+
+			if (*wp->config->worker_script != '/') {
+				zlog(ZLOG_ERROR, "[pool %s] the worker.script path '%s' must start with a '/'", wp->config->name, wp->config->worker_script);
+				return -1;
+			}
+
+			spprintf(&path, 0, "%s%s", wp->config->chroot ? wp->config->chroot : "", wp->config->worker_script);
+			if (access(path, R_OK) != 0) {
+				zlog(ZLOG_SYSERROR, "[pool %s] unable to read worker.script '%s'", wp->config->name, path);
+				efree(path);
+				return -1;
+			}
+			efree(path);
+		}
+
+		/* worker.concurrency, worker.max_helper_threads, worker.blocking_warning_ms */
+		if (wp->config->worker_concurrency < 0 || wp->config->worker_max_helper_threads < 0
+				|| wp->config->worker_blocking_warning_ms < 0) {
+			zlog(ZLOG_ERROR, "[pool %s] worker.concurrency, worker.max_helper_threads and worker.blocking_warning_ms cannot be negative", wp->config->name);
+			return -1;
+		}
+
+		if (!(wp->config->worker_script && *wp->config->worker_script)
+				&& (wp->config->worker_concurrency || wp->config->worker_max_helper_threads
+					|| wp->config->worker_blocking_warning_ms)) {
+			zlog(ZLOG_ERROR, "[pool %s] worker.concurrency, worker.max_helper_threads and worker.blocking_warning_ms need worker.script", wp->config->name);
+			return -1;
+		}
+
+		if (wp->config->worker_concurrency > FPM_CONF_MAX_WORKER_CONCURRENCY) {
+			zlog(ZLOG_WARNING, "[pool %s] worker.concurrency is limited to %d, using that instead of %d",
+				wp->config->name, FPM_CONF_MAX_WORKER_CONCURRENCY, wp->config->worker_concurrency);
+			wp->config->worker_concurrency = FPM_CONF_MAX_WORKER_CONCURRENCY;
+		}
+
+		if (wp->config->worker_max_helper_threads > FPM_CONF_MAX_WORKER_HELPER_THREADS) {
+			zlog(ZLOG_WARNING, "[pool %s] worker.max_helper_threads is limited to %d, using that instead of %d",
+				wp->config->name, FPM_CONF_MAX_WORKER_HELPER_THREADS, wp->config->worker_max_helper_threads);
+			wp->config->worker_max_helper_threads = FPM_CONF_MAX_WORKER_HELPER_THREADS;
+		}
+
+		if (wp->config->request_slowlog_timeout && fpm_php_worker_pool_is_concurrent(wp)) {
+			/* a backtrace of the process is that of whichever request runs, or of the loop */
+			zlog(ZLOG_WARNING, "[pool %s] request_slowlog_timeout is not used with worker.concurrency above 1", wp->config->name);
+			wp->config->request_slowlog_timeout = 0;
+		}
+
+		/* worker.threads */
+		if (wp->config->worker_threads < 1) {
+			zlog(ZLOG_ERROR, "[pool %s] worker.threads must be at least 1, not %d", wp->config->name, wp->config->worker_threads);
+			return -1;
+		}
+
+		if (wp->config->worker_threads > FPM_CONF_MAX_WORKER_THREADS) {
+			zlog(ZLOG_WARNING, "[pool %s] worker.threads is limited to %d, using that instead of %d",
+				wp->config->name, FPM_CONF_MAX_WORKER_THREADS, wp->config->worker_threads);
+			wp->config->worker_threads = FPM_CONF_MAX_WORKER_THREADS;
+		}
+
+		if (wp->config->worker_threads > 1) {
+#ifndef ZTS
+			zlog(ZLOG_ERROR, "[pool %s] worker.threads = %d needs a PHP built with thread safety (ZTS); this build is not thread safe, "
+				"use pm.max_children for more processes or worker.concurrency for more requests per process",
+				wp->config->name, wp->config->worker_threads);
+			return -1;
+#elif !defined(ZEND_MAX_EXECUTION_TIMERS)
+			zlog(ZLOG_ERROR, "[pool %s] worker.threads = %d needs PHP built with Zend max execution timers "
+				"(the default on ZTS builds for Linux and FreeBSD), otherwise max_execution_time is shared by the threads",
+				wp->config->name, wp->config->worker_threads);
+			return -1;
+#else
+			if (!wp->config->worker_script || !*wp->config->worker_script) {
+				zlog(ZLOG_ERROR, "[pool %s] worker.threads = %d needs worker.script: every thread runs the worker script",
+					wp->config->name, wp->config->worker_threads);
+				return -1;
+			}
+			/* a module is loaded once for the process, into the function and class tables of the thread
+			 * that loads it; the other threads would not have it */
+			for (struct key_value_s *kv = wp->config->php_values; kv; kv = kv->next) {
+				if (!strcasecmp(kv->key, "extension")) {
+					zlog(ZLOG_ERROR, "[pool %s] php_value[extension] is not supported with worker.threads > 1: load the extension in php.ini",
+						wp->config->name);
+					return -1;
+				}
+			}
+			for (struct key_value_s *kv = wp->config->php_admin_values; kv; kv = kv->next) {
+				if (!strcasecmp(kv->key, "extension")) {
+					zlog(ZLOG_ERROR, "[pool %s] php_admin_value[extension] is not supported with worker.threads > 1: load the extension in php.ini",
+						wp->config->name);
+					return -1;
+				}
+			}
+			if (wp->config->request_slowlog_timeout) {
+				zlog(ZLOG_WARNING, "[pool %s] request_slowlog_timeout does not apply with worker.threads > 1 (a backtrace of the process shows no request)",
+					wp->config->name);
+			}
+#endif
 		}
 
 		/* env[], php_value[], php_admin_values[] */
@@ -1786,6 +1899,11 @@ static void fpm_conf_dump(void)
 			zlog(ZLOG_NOTICE, "\taccess.suppress_path[] = %s", kv->value);
 		}
 		zlog(ZLOG_NOTICE, "\tslowlog = %s",                    STR2STR(wp->config->slowlog));
+		zlog(ZLOG_NOTICE, "\tworker.script = %s",              STR2STR(wp->config->worker_script));
+		zlog(ZLOG_NOTICE, "\tworker.concurrency = %d",         wp->config->worker_concurrency);
+		zlog(ZLOG_NOTICE, "\tworker.threads = %d",             wp->config->worker_threads);
+		zlog(ZLOG_NOTICE, "\tworker.max_helper_threads = %d",     wp->config->worker_max_helper_threads);
+		zlog(ZLOG_NOTICE, "\tworker.blocking_warning_ms = %d",    wp->config->worker_blocking_warning_ms);
 		zlog(ZLOG_NOTICE, "\trequest_slowlog_timeout = %ds",   wp->config->request_slowlog_timeout);
 		zlog(ZLOG_NOTICE, "\trequest_slowlog_trace_depth = %d", wp->config->request_slowlog_trace_depth);
 		zlog(ZLOG_NOTICE, "\trequest_terminate_timeout = %ds", wp->config->request_terminate_timeout);

@@ -17,6 +17,7 @@
 #ifdef HAVE_EVENT_PORTS
 
 #include <port.h>
+#include <poll.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,9 @@ static int eventport_events_to_native(uint32_t events)
 	if (events & PHP_POLL_RDHUP) {
 		native |= POLLHUP; /* Map RDHUP to HUP */
 	}
+	if (events & PHP_POLL_PRI) {
+		native |= POLLPRI;
+	}
 	return native;
 }
 
@@ -73,6 +77,9 @@ static uint32_t eventport_events_from_native(int native)
 	}
 	if (native & POLLNVAL) {
 		events |= PHP_POLL_ERROR;
+	}
+	if (native & POLLPRI) {
+		events |= PHP_POLL_PRI;
 	}
 	return events;
 }
@@ -223,10 +230,10 @@ static bool eventport_associate_callback(int fd, php_poll_fd_entry *entry, void 
 {
 	eventport_associate_ctx *assoc_ctx = (eventport_associate_ctx *) user_data;
 
-	/* Only associate if marked as needing association */
-	if (entry->last_revents == EVENTPORT_NEEDS_ASSOC) {
-		int native_events = eventport_events_to_native(entry->events);
-
+	/* Only associate if marked as needing association; with no events the
+	 * port would still report hangups and errors, so it waits for a modify */
+	int native_events = eventport_events_to_native(entry->events);
+	if (entry->last_revents == EVENTPORT_NEEDS_ASSOC && native_events != 0) {
 		if (port_associate(assoc_ctx->backend_data->port_fd, PORT_SOURCE_FD, fd, native_events,
 					entry->data)
 				== -1) {
@@ -268,7 +275,12 @@ static int eventport_backend_wait(
 	if (fd_count == 0) {
 		/* No fds to monitor, but we still need to respect timeout */
 		if (timeout != NULL && (timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
-			nanosleep(timeout, NULL);
+			if ((ctx->yield_waits && php_io_can_yield())) {
+				/* other requests run while this one sleeps */
+				php_poll_yield_wait(NULL, 0, php_poll_timespec_to_ms(timeout));
+			} else {
+				nanosleep(timeout, NULL);
+			}
 		}
 		return 0;
 	}
@@ -300,6 +312,21 @@ static int eventport_backend_wait(
 	 * may modify the timeout. */
 	struct timespec ts_copy;
 	struct timespec *tsp = NULL;
+
+	/* With an IO wait handler the wait is made through it, on the descriptor of the
+	 * port (readable while events are pending, see port_create(3C)): other requests
+	 * run meanwhile, and what is pending is then fetched without waiting. Not built
+	 * or run on illumos or Solaris here. */
+	static const struct timespec no_wait = {0, 0};
+	if ((ctx->yield_waits && php_io_can_yield()) && (!timeout || timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
+		struct pollfd pfd = {.fd = backend_data->port_fd, .events = POLLIN};
+
+		if (php_poll_yield_wait(&pfd, 1, php_poll_timespec_to_ms(timeout)) < 0) {
+			php_poll_set_current_errno_error(ctx);
+			return -1;
+		}
+		timeout = &no_wait;
+	}
 	if (timeout != NULL) {
 		ts_copy = *timeout;
 		tsp = &ts_copy;
@@ -397,7 +424,8 @@ const php_poll_backend_ops php_poll_backend_eventport_ops = {
 	.wait = eventport_backend_wait,
 	.is_available = eventport_backend_is_available,
 	.get_suitable_max_events = eventport_backend_get_suitable_max_events,
-	.supports_et = false /* Event ports are level-triggered only */
+	.supports_et = false, /* Event ports are level-triggered only */
+	.supports_priority = true
 };
 
 #endif /* HAVE_EVENT_PORTS */

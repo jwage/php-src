@@ -21,6 +21,11 @@
 #include "ext/standard/php_filestat.h"
 #include <stddef.h>
 #include <fcntl.h>
+#ifndef PHP_WIN32
+# include <poll.h>
+# include <stdatomic.h>
+# include <sys/uio.h>
+#endif
 #ifdef HAVE_SYS_WAIT_H
 #include <sys/wait.h>
 #endif
@@ -33,6 +38,8 @@
 #include "SAPI.h"
 
 #include "php_io.h"
+#include "php_io_hooks.h"
+#include "php_offload.h"
 #include "php_streams_int.h"
 #ifdef PHP_WIN32
 # include "win32/winutil.h"
@@ -140,7 +147,10 @@ typedef struct {
 	unsigned is_pipe_blocking:1; /* allow blocking read() on pipes, currently Windows only */
 	unsigned no_forced_fstat:1;  /* Use fstat cache even if forced */
 	unsigned is_seekable:1;		/* don't try and seek, if not set */
-	unsigned _reserved:26;
+	unsigned nowait_unsupported:1; /* preadv2(RWF_NOWAIT) failed for this descriptor, read() it */
+	unsigned fifo_checked:1;	/* is_fifo is known */
+	unsigned is_fifo:1;			/* a pipe or FIFO: written in pieces that fit, see php_stdio_write_io(); never on a helper thread */
+	unsigned _reserved:23;
 
 	int lock_flag;			/* stores the lock state */
 	zend_string *temp_name;	/* if non-null, this is the path to a temporary file that
@@ -384,6 +394,252 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 	return stream;
 }
 
+#ifndef PHP_WIN32
+/* A read or write that may wait for a long time runs on a helper thread when the
+ * request can be suspended (php_io_can_yield()). The data travels in the job's own
+ * copy, so a request that is torn down while the helper thread works leaves the
+ * thread nothing of the request's to touch. */
+typedef struct {
+	int fd;
+	size_t count;
+	ssize_t ret;
+	int err;
+	bool write;
+	char buf[1];
+} php_stdio_io;
+
+#define PHP_STDIO_IO_MAX (64 * 1024)
+
+static void php_stdio_io_run(void *arg)
+{
+	php_stdio_io *io = arg;
+
+	io->ret = io->write ? write(io->fd, io->buf, io->count) : read(io->fd, io->buf, io->count);
+	io->err = errno;
+}
+
+/* The request was torn down before it took the result: release the descriptor
+ * wherever that happens (see php_offload_run_copy() for the thread). It is the
+ * only owner of the job's dup() then, and nothing else closes it. */
+static void php_stdio_io_abandon(void *arg)
+{
+	php_stdio_io *io = arg;
+
+	close(io->fd);
+}
+
+/* Reads into rbuf, or writes wbuf, on a helper thread. The job works on a dup() of
+ * the descriptor, not on its number: a request torn down while a helper thread has
+ * taken the job but not yet called read() or write() frees the stream's descriptor,
+ * and another request could get the same number before the thread uses it. The job
+ * owns the dup, which is closed exactly once: by this function once the result is
+ * taken, or by php_stdio_io_abandon() when the wait is cancelled (the job's copy
+ * is then the owner; the original in "io" is freed here and not closed again).
+ *
+ * Returns false, doing nothing, when no dup() could be made (no descriptors left):
+ * the caller then does the call itself, as it did before. Otherwise true, with
+ * *result the return value and errno as of read()/write(); -1 with errno ECANCELED
+ * and an exception pending when the wait was cancelled (nothing was copied). */
+static bool php_stdio_io_offload(int fd, const void *wbuf, void *rbuf, size_t count, bool write, ssize_t *result)
+{
+	int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+
+	if (dup_fd < 0) {
+		return false;
+	}
+	if (count > PHP_STDIO_IO_MAX) {
+		count = PHP_STDIO_IO_MAX;
+	}
+	size_t size = offsetof(php_stdio_io, buf) + count;
+	php_stdio_io *io = emalloc(size);
+
+	io->fd = dup_fd;
+	io->count = count;
+	io->ret = -1;
+	io->err = 0;
+	io->write = write;
+	if (write) {
+		memcpy(io->buf, wbuf, count);
+	}
+	if (!php_offload_run_copy(php_stdio_io_run, io, size, php_stdio_io_abandon)) {
+		efree(io);
+		errno = ECANCELED;
+		*result = -1;
+		return true;
+	}
+
+	ssize_t ret = io->ret;
+	int err = io->err;
+	if (!write && ret > 0) {
+		memcpy(rbuf, io->buf, ret);
+	}
+	close(io->fd);
+	efree(io);
+	errno = err;
+	*result = ret;
+	return true;
+}
+
+/* A pipe, a FIFO or a terminal while an IO provider is installed: the process does not block in
+ * read() or write(), the wait for the descriptor is the provider's (a poll operation). Nothing here
+ * changes how a descriptor without a provider is read and written. */
+static bool php_stdio_is_fifo(php_stdio_stream_data *data)
+{
+	if (!data->fifo_checked) {
+		zend_stat_t sb;
+
+		data->is_fifo = zend_fstat(data->fd, &sb) == 0 && S_ISFIFO(sb.st_mode);
+		data->fifo_checked = 1;
+	}
+	return data->is_fifo;
+}
+
+/* Cancelled by the provider: errno is ECANCELED and the unwind exception is pending. The caller
+ * does not report it and does not go on to a blocking call. */
+static bool php_stdio_io_cancelled(void)
+{
+	return errno == ECANCELED && EG(exception);
+}
+
+/* The read of a non-seekable descriptor: wait until read() has something to return (data, the end
+ * of the file or an error), then read at once. The wait ends only when poll(2) agrees, so a
+ * provider that returns early does not make read() block, and a wait that fails never falls
+ * through to a read(): the failure is returned with its errno (EINTR is retried by the caller). */
+static ssize_t php_stdio_read_io(php_stream *stream, php_stdio_stream_data *data, char *buf, size_t count)
+{
+	int flags = fcntl(data->fd, F_GETFL);
+
+	if (flags >= 0 && !(flags & O_NONBLOCK)) {
+		int n = php_pollfd_for_io(stream, data->fd, POLLIN, NULL);
+
+		if (n < 0) {
+			return -1;
+		}
+	}
+	return read(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
+}
+
+/* A pipe is written in pieces of PIPE_BUF, which cannot block once the pipe has said it is writable
+ * (it is writable when at least PIPE_BUF bytes fit), so the wait for a reader that does not read is
+ * the provider's and not the thread's. A piece is written without asking the provider for as long as
+ * the pipe takes them; when it is full after some bytes the call returns what it wrote and the
+ * caller writes the rest when it is called again. Another writer to the same pipe can still fill it
+ * between the check and the write: the descriptor is shared on purpose (stderr), nothing can tell.
+ * A descriptor that is not a pipe (a terminal, a device) is written as it always was. */
+static ssize_t php_stdio_write_io(php_stream *stream, php_stdio_stream_data *data, const char *buf, size_t count)
+{
+	size_t done = 0;
+	int flags;
+
+	if (!php_stdio_is_fifo(data)) {
+		/* a terminal, a device or a socket's descriptor: the write cannot be polled for its size,
+		 * so where the request can be suspended it runs on a helper thread (a pipe or FIFO does
+		 * not: it would hold the thread for as long as the reader does not read) */
+		if (php_io_can_yield()) {
+			ssize_t result;
+
+			if (php_stdio_io_offload(data->fd, buf, NULL, count, true, &result)) {
+				return result;
+			}
+		}
+		return write(data->fd, buf, count);
+	}
+	flags = fcntl(data->fd, F_GETFL);
+	if (flags < 0 || (flags & O_NONBLOCK)) {
+		/* the caller polls: the write returns what fits, or EAGAIN */
+		return write(data->fd, buf, count);
+	}
+
+	while (done < count) {
+		int n = done == 0
+			? php_pollfd_for_io(stream, data->fd, POLLOUT, NULL)
+			: php_pollfd_for_ms(data->fd, POLLOUT, 0);
+
+		if (n == 0) {
+			break; /* the pipe is full: the caller writes the rest when it is called again */
+		}
+		if (n < 0) {
+			if (errno == EINTR && done == 0) {
+				continue;
+			}
+			return done ? (ssize_t) done : -1;
+		}
+
+		size_t piece = count - done < PIPE_BUF ? count - done : PIPE_BUF;
+		ssize_t w = write(data->fd, buf + done, piece);
+
+		if (w < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			if (done > 0) {
+				break; /* reported by the next call */
+			}
+			return -1;
+		}
+		done += (size_t) w;
+	}
+	return (ssize_t) done;
+}
+
+# if defined(__linux__) && defined(RWF_NOWAIT)
+/* The kernel has no preadv2(): that is true for every descriptor, so the flag is
+ * process wide. That the filesystem or the open file does not take RWF_NOWAIT (NFS,
+ * FUSE, O_DIRECT, ...) is not, so that is remembered by the stream only.
+ * Read and set by any thread: atomically, relaxed (it only goes from false to true). */
+static atomic_bool php_stdio_nowait_unsupported = false;
+# endif
+
+typedef struct {
+	FILE *file;
+	int ret;
+	int err;
+} php_stdio_pclose_args;
+
+static void php_stdio_pclose_run(void *arg)
+{
+	php_stdio_pclose_args *args = arg;
+
+	args->ret = pclose(args->file);
+	args->err = errno;
+}
+#endif
+
+/* read() for a descriptor. A regular file whose data is cached is read at once;
+ * where it is not, the read goes to a helper thread when requests can be
+ * interleaved (php_io_can_yield()) so that it does not hold them up. Without that
+ * it is the plain read() it always was. A pipe, terminal or socket is not handled
+ * here. */
+#ifndef PHP_WIN32
+static ssize_t php_stdio_read_fd(php_stdio_stream_data *data, char *buf, size_t count)
+{
+#if defined(__linux__) && defined(RWF_NOWAIT)
+	if (data->is_seekable && php_io_can_yield()
+	 && !atomic_load_explicit(&php_stdio_nowait_unsupported, memory_order_relaxed) && !data->nowait_unsupported) {
+		struct iovec iov = {.iov_base = buf, .iov_len = count};
+		ssize_t ret = preadv2(data->fd, &iov, 1, -1, RWF_NOWAIT);
+
+		if (ret >= 0) {
+			return ret;
+		}
+		if (errno == EAGAIN) {
+			ssize_t result;
+
+			if (php_stdio_io_offload(data->fd, NULL, buf, count, false, &result)) {
+				return result;
+			}
+		} else if (errno == ENOSYS) {
+			atomic_store_explicit(&php_stdio_nowait_unsupported, true, memory_order_relaxed);
+		} else if (errno == EOPNOTSUPP || errno == EINVAL) {
+			data->nowait_unsupported = true;
+		}
+		/* anything else: let read() report it */
+	}
+#endif
+	return read(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
+}
+#endif
+
 static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t count)
 {
 	php_stdio_stream_data *data = (php_stdio_stream_data*)stream->abstract;
@@ -395,9 +651,20 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 #ifdef PHP_WIN32
 		bytes_written = _write(data->fd, buf, PLAIN_WRAP_BUF_SIZE(count));
 #else
-		bytes_written = write(data->fd, buf, count);
+		if (!data->is_seekable && php_io_hooks_active()) {
+			bytes_written = php_stdio_write_io(stream, data, buf, count);
+			if (bytes_written < 0 && php_stdio_io_cancelled()) {
+				return -1;
+			}
+		} else {
+			bytes_written = write(data->fd, buf, count);
+		}
 #endif
 		if (bytes_written < 0) {
+			if (php_io_failed_by_exception(bytes_written)) {
+				/* cancelled: the exception is the report */
+				return bytes_written;
+			}
 			if (PHP_IS_TRANSIENT_ERROR(errno)) {
 				return 0;
 			}
@@ -468,13 +735,35 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 			}
 		}
 #endif
-		ret = read(data->fd, buf,  PLAIN_WRAP_BUF_SIZE(count));
-
-		if (ret == (size_t)-1 && errno == EINTR) {
-			/* Read was interrupted, retry once,
-			   If read still fails, give up with feof==0
-			   so script can retry if desired */
+#ifndef PHP_WIN32
+		if (!data->is_seekable && php_io_hooks_active()) {
+			ret = php_stdio_read_io(stream, data, buf, count);
+			if (ret < 0 && errno == EINTR) {
+				/* as below, through the same path: the wait is the provider's again */
+				ret = php_stdio_read_io(stream, data, buf, count);
+			}
+			if (ret < 0 && php_stdio_io_cancelled()) {
+				return -1;
+			}
+		} else
+#endif
+		{
+#ifdef PHP_WIN32
 			ret = read(data->fd, buf,  PLAIN_WRAP_BUF_SIZE(count));
+#else
+			ret = php_stdio_read_fd(data, buf, count);
+#endif
+			if (php_io_failed_by_exception(ret)) {
+				/* cancelled: the exception is the report, not a read error */
+				return ret;
+			}
+
+			if (ret == (size_t)-1 && errno == EINTR) {
+				/* Read was interrupted, retry once,
+				   If read still fails, give up with feof==0
+				   so script can retry if desired */
+				ret = read(data->fd, buf,  PLAIN_WRAP_BUF_SIZE(count));
+			}
 		}
 
 		if (ret < 0) {
@@ -547,6 +836,22 @@ static int php_stdiop_close(php_stream *stream, int close_handle)
 		if (data->file) {
 			if (data->is_process_pipe) {
 				errno = 0;
+#ifndef PHP_WIN32
+				if (php_io_can_yield()) {
+					/* waits for the process: not while other requests need to run */
+					php_stdio_pclose_args args = {.file = data->file};
+
+					if (!php_offload_run_copy(php_stdio_pclose_run, &args, sizeof(args), NULL)) {
+						/* cancelled: the helper thread closes the stream when the
+						 * process ends, nothing here may touch the FILE again */
+						data->file = NULL;
+						pefree(data, stream->is_persistent);
+						return -1;
+					}
+					ret = args.ret;
+					errno = args.err;
+				} else
+#endif
 				ret = pclose(data->file);
 
 #ifdef HAVE_SYS_WAIT_H
@@ -816,7 +1121,7 @@ static int php_stdiop_set_option(php_stream *stream, int option, int value, void
 				return 0;
 			}
 
-			if (!flock(fd, value)) {
+			if (!php_flock_yielding(fd, value)) {
 				data->lock_flag = value;
 				return 0;
 			} else {

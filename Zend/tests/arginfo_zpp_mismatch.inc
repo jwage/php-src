@@ -11,6 +11,8 @@ function skipFunction($function): bool {
      || $function === 'die'
      || $function === 'zend_trigger_bailout'
      || $function === 'zend_test_serialization_bailout'
+        /* waits for a lock that is never granted, as the harness of the IO additions needs it to */
+     || $function === 'zend_test_offload_flock_blocked'
         /* intentionally violate invariants */
      || $function === 'zend_create_unterminated_string'
      || $function === 'zend_test_array_return'
@@ -19,6 +21,8 @@ function skipFunction($function): bool {
         /* mess with output */
      || (is_string($function) && str_starts_with($function, 'ob_'))
      || $function === 'output_add_rewrite_var'
+        /* runs the end of a worker request, which closes the output buffers of this script */
+     || $function === 'zend_test_request_idle_pair'
      || $function === 'error_log'
      || $function === 'syslog'
         /* may spend a lot of time waiting for connection timeouts */

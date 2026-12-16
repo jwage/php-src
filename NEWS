@@ -2,11 +2,19 @@ PHP                                                                        NEWS
 |||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
 ?? ??? ????, PHP 8.7.0alpha1
 - Core:
+  . Added a registry of request state and request contexts
+    (php_request_state_register(), php_request_context_*(), php_worker_*()),
+    so that a SAPI can set a request aside while another one runs and reset
+    state between the requests of one script. Bundled extensions that keep
+    per-request state register an entry.
   . A flat unkeyed list assignment from an array literal with one value per
     target, such as [$a, $b] = [$b, $a], no longer builds the array when the
     result is unused (GH-23048). (Artem Ukrainskiy)
   . Fixed bug GH-9993 (Bad performance with hard-coded GC_THRESHOLD_* values).
     (Kamil Tekiela)
+  . Added a fiber scheduler (php_scheduler_init(), php_scheduler_handle_request())
+    that a SAPI can use to serve several requests in one process, switching
+    between them while they wait through an IO provider (php_io_hooks.h).
   . Improved performance of integer to string conversion, used by string casts,
     echo, implode(), json_encode(), serialize() and other places, by emitting
     two digits per step. (Alexander Danilov)
@@ -43,6 +51,22 @@ PHP                                                                        NEWS
 - FPM:
   . Use recommended TYPE, HELP order for OpenMetrics metadata.
     (Marcel Hernandez)
+  . Added worker mode: with the "worker.script" pool directive each child boots
+    an application once and serves requests with it through
+    php_worker_handle_request().
+  . Added async worker mode: with "worker.concurrency" above 1 a child serves
+    several requests at once, one fiber per request, and a request that waits
+    for sleep(), sockets, streams, curl, PostgreSQL and similar IO lets the
+    others run.
+  . Added the "worker.max_helper_threads" and "worker.blocking_warning_ms" pool
+    directives.
+  . Added the "worker.threads" pool directive (ZTS builds only): each child
+    runs several PHP threads, each with its own booted copy of the worker
+    script.
+  . request_terminate_timeout now also ends a child of an async worker pool
+    whose requests never give way.
+  . In worker mode a PHP thread started by an extension, such as ext-parallel,
+    no longer writes to the FastCGI connection of the request that started it.
 
 - FTP:
   . Improved performance of downloads in FTP_ASCII mode by writing each
@@ -181,6 +205,9 @@ PHP                                                                        NEWS
     FETCH_CLASS constructor arguments). (Tomasz Kowalczyk)
 
 - PDO_PGSQL:
+  . Calls into libpq wait through the IO hooks or on a helper thread when a
+    provider that can suspend the request is installed. Nothing changes
+    without one.
   . Improved performance of the SQL parser that handles placeholders.
     (brainexe)
   . Improved performance of fetching integer columns. (brainexe)
@@ -191,6 +218,11 @@ PHP                                                                        NEWS
   . Fixed bug GH-24990 (Statement unusable after a failed execute()). (lazerg)
 
 - PGSQL:
+  . Calls into libpq wait through the IO hooks or on a helper thread when a
+    provider that can suspend the request is installed. Nothing changes
+    without one.
+  . Fixed an endless loop when a connection in the middle of a COPY was drained
+    at the end of a request (a persistent connection in that state is reset).
   . Fixed pg_lo_write() rejecting data containing null bytes. (Ilia Alshanetsky)
   . Improved performance of pg_fetch_assoc(), pg_fetch_array(),
     pg_fetch_object() and pg_fetch_all() by creating the field names once per
@@ -239,6 +271,11 @@ PHP                                                                        NEWS
     the listening one. (lacatoire)
   . Fixed socket_recvmsg() not recording the error on the Socket and warning
     for EAGAIN. (lacatoire)
+  . The blocking waits of socket_accept(), socket_connect(), socket_read(),
+    socket_recv(), socket_recvfrom(), socket_recvmsg(), socket_write(),
+    socket_send(), socket_sendto(), socket_sendmsg(), socket_addrinfo_lookup()
+    and socket_addrinfo_connect() are operations of an installed IO hooks
+    provider. Without a provider nothing changes.
 
 - SPL:
   . Fixed bug GH-23385 (SplDoublyLinkedList::serialize() use-after-free when
@@ -251,6 +288,10 @@ PHP                                                                        NEWS
     and SQLite3Result::finalize()). (Ilia Alshanetsky)
 
 - Streams:
+  . The waits of socket, TLS and pipe streams, and the connect and accept of
+    stream sockets, go through the IO hooks provider when one is installed,
+    and are unchanged when none is. A wait the provider cancels ends the call
+    with the provider's exception, without a warning.
   . Applied the so_linger, so_rcvbuf and so_sndbuf context options to unix
     sockets. (David Carlier)
   . Fixed a use-after-free when a user stream wrapper unregisters itself from
@@ -258,6 +299,9 @@ PHP                                                                        NEWS
     rmdir(), touch(), chmod() or stat(). (Ilia Alshanetsky)
 
 - Standard:
+  . gethostbyname(), gethostbynamel(), gethostbyaddr() and the host name
+    lookups of stream sockets are GetAddrInfo and GetNameInfo operations of an
+    installed IO hooks provider. Without a provider nothing changes.
   . Made extension names in ini_get_all() case-insensitive. (Weilin Du)
   . Fixed bug GH-25387 (Uploaded files leak in request_parse_body()).
     (Kévin Dunglas)

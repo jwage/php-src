@@ -55,6 +55,7 @@ ZEND_BEGIN_MODULE_GLOBALS(zend_test)
 	bool rearm_vm_interrupt;
 	bool print_stderr_mshutdown;
 	bool warn_on_startup;
+	char *rinit_bailout_file;
 	zend_long limit_copy_file_range;
 	int observe_opline_in_zendmm;
 	zend_mm_heap* zend_orig_heap;
@@ -111,5 +112,12 @@ PHP_ZEND_TEST_API void bug79532(off_t *array, size_t elems);
 
 extern PHP_ZEND_TEST_API int *(*bug79177_cb)(void);
 PHP_ZEND_TEST_API void bug79177(void);
+
+#ifndef PHP_WIN32
+/* io_hooks.c: the C provider for the IO hooks and its helpers */
+void zend_test_io_hooks_init(void);
+/* io_additions.c: the harness of the additions to the IO hooks (php_io_can_yield(), the offload pool) */
+void zend_test_io_additions_init(int module_number);
+#endif
 
 #endif

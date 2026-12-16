@@ -477,6 +477,93 @@ function zend_test_override_libxml_global_state(): void {}
     /** @compile-time-eval */
     function zend_test_gh19792(): void {}
 
+    /**
+     * The registry of request state, in order: name, description, kind ("isolated" is switched
+     * between requests, "shared" is not and is documented as such, "reset" is only put back when a
+     * request ends) and whether it has a reset hook.
+     * Returns list<array{name: string, description: string, kind: string, reset: bool}>
+     */
+    function zend_test_request_state_registry(): array {}
+
+    /**
+     * Plays a SAPI that serves two requests with one script: runs $first as a request, sets it
+     * aside, runs $second as another request, brings the first one back and runs $third in it.
+     * Returns what the three returned.
+     * Returns array{0: mixed, 1: mixed, 2: mixed}
+     */
+    function zend_test_request_context_probe(callable $first, callable $second, callable $third): array {}
+
+    /**
+     * What the requests of the last zend_test_request_context_probe() ended with, in the order
+     * they ended (the one that ran while the first was set aside, then the first): false when
+     * php_worker_request_end() or php_worker_request_cleanup() returned FAILURE, the way a SAPI
+     * is told that a fatal error happened while the request ended.
+     * Returns list<bool>
+     */
+    function zend_test_request_context_probe_ends(): array {}
+
+    /**
+     * Plays a SAPI for the scheduler (main/php_scheduler.c): serves $requests requests, three
+     * at a time, each running $handler. $handler tells which one it is with
+     * zend_test_scheduler_request() and waits with zend_test_scheduler_wait(), where the others
+     * run. $terminate_seconds is request_terminate_timeout (0: none); $finish_bailout makes the
+     * first finish() callback bail out. Returns what the scheduler asked of the SAPI ("events":
+     * "finish N", "expired N", ...), how often it was told the script is unsafe to reuse, the
+     * time it took, whether the loop was left by a bailout and, then, how long a wait on a full
+     * pipe took in the main context ("main_wait_ms", 300 ms when it really waited).
+     * $options, bits: 1 raises a warning while each request is read (as a body over
+     * post_max_size does); 2 makes finish() wait for a full pipe to be writable, and the result
+     * has what the wait returned ("finish_wait_result"), whether errno was ETIMEDOUT
+     * ("finish_wait_timed_out") and how long it took ("finish_wait_ms", the wait asks for 5000).
+     * Returns array{events: list<string>, unsafe: int, elapsed_ms: int, bailed_out: bool, main_wait_ms?: int, finish_wait_result?: int, finish_wait_timed_out?: bool, finish_wait_ms?: int}
+     */
+    function zend_test_scheduler_probe(callable $handler, int $requests, int $terminate_seconds = 0, bool $finish_bailout = false, int $options = 0): array {}
+
+    /**
+     * Waits $ms through the IO provider (a Poll operation), for something that never happens:
+     * another request runs meanwhile. $swallow: the wait fails when the request is torn down, and
+     * goes on with a second wait, as code that ignores the failure does; 2: it also drops the
+     * exception the failed wait left.
+     */
+    function zend_test_scheduler_wait(int $ms, int $swallow = 0): void {}
+
+    /** The number (from 0, in the order they started) of the request that runs now, -1 outside one. */
+    function zend_test_scheduler_request(): int {}
+
+    /**
+     * Runs the idle hooks of php_request_context_set_idle() by hand, with none set and with
+     * counting ones, and through suspend and resume. Returns [enter, leave] counts for each.
+     * Returns array{unset: array{0: int, 1: int}, manual: array{0: int, 1: int}, suspend_resume: array{0: int, 1: int}}
+     */
+    function zend_test_request_idle_pair(): array {}
+
+    /**
+     * What a SAPI does for a worker script that is stopped in the middle of a request: records the
+     * baseline, starts a request and aborts it (php_worker_request_abort()). The request is never
+     * ended, the engine shutdown at the end of the script has to release what the baseline recorded.
+     */
+    function zend_test_request_abort_after_baseline(): void {}
+
+    /**
+     * Tries to register a request state entry after a request context was created.
+     * Returns the number of registered entries before and after.
+     * Returns array{0: int, 1: int}
+     */
+    function zend_test_request_register_late(): array {}
+
+    /**
+     * php_worker_release_superglobals(): empties $_GET, $_POST, $_COOKIE, $_FILES, $_REQUEST and
+     * $_SERVER, removes $_SESSION, repeats while destructors put data back (at most 8 passes).
+     * Returns whether anything was released.
+     */
+    function zend_test_release_superglobals(): bool {}
+
+    /**
+     * The loaded modules with an RSHUTDOWN and no entry in the registry.
+     * Returns list<string>
+     */
+    function zend_test_request_state_audit(): array {}
+
     /* @param resource $stream */
     function zend_test_handle_post_data(mixed $stream, string $content_type, int $content_length): void {}
 

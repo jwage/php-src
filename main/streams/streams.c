@@ -19,6 +19,7 @@
 # define _GNU_SOURCE
 #endif
 #include "php.h"
+#include "php_main.h"
 #include "php_globals.h"
 #include "php_memory_streams.h"
 #include "php_network.h"
@@ -247,6 +248,27 @@ static int _php_stream_free_persistent(zval *zv, void *pStream)
 
 static int php_stream_flush_ex(php_stream *stream, bool closing);
 
+/* While the descriptor is still open: the watchers and the handle stop reporting, the
+ * registrations end with the provider's remove() per pair, then the stream drops its handle */
+static void php_stream_release_io(php_stream *stream)
+{
+	zend_object *handle_obj = stream->weak_poll_handle;
+
+	if (stream->poll_watchers) {
+		php_io_poll_stream_notify_close(stream);
+	}
+	if (handle_obj) {
+		php_stream_poll_weak_handle_notify(handle_obj);
+	}
+	if (stream->io_registrations) {
+		php_io_unregister_all(&stream->io_registrations);
+	}
+	if (handle_obj) {
+		stream->weak_poll_handle = NULL;
+		OBJ_RELEASE(handle_obj);
+	}
+}
+
 PHPAPI int php_stream_free(php_stream *stream, int close_options) /* {{{ */
 {
 	int ret = 1;
@@ -281,6 +303,13 @@ PHPAPI int php_stream_free(php_stream *stream, int close_options) /* {{{ */
 	}
 
 #endif
+
+	/* Only the resource destructor cannot be refused; it runs with the resource cleared */
+	if (UNEXPECTED(php_io_stream_busy(stream)) && !((close_options & PHP_STREAM_FREE_RSRC_DTOR)
+			&& stream->res && stream->res->type < 0)) {
+		zend_throw_error(NULL, "Concurrent access to a stream");
+		return EOF;
+	}
 
 	if (stream->in_free) {
 		/* hopefully called recursively from the enclosing stream; the pointer was NULLed below */
@@ -331,6 +360,12 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 		(close_options & PHP_STREAM_FREE_RSRC_DTOR) == 0);
 #endif
 
+	/* An operation a queue kept past its frame must settle before the flush
+	 * reuses the stream and the close frees the buffer */
+	if ((close_options & PHP_STREAM_FREE_CALL_DTOR) && (stream->flags & PHP_STREAM_FLAG_IN_USE)) {
+		php_io_stream_drain(stream);
+	}
+
 	int flush_result;
 	if (stream->flags & PHP_STREAM_FLAG_WAS_WRITTEN || stream->writefilters.head) {
 		/* make sure everything is saved */
@@ -367,10 +402,7 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 			return ret;
 		}
 
-		/* Watchers must unregister while the fd is still open */
-		if (stream->poll_watchers) {
-			php_io_poll_stream_notify_close(stream);
-		}
+		php_stream_release_io(stream);
 
 		ret = stream->ops->close(stream, !preserve_handle);
 		if (!ret) {
@@ -387,9 +419,7 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 	}
 
 	if (close_options & PHP_STREAM_FREE_RELEASE_STREAM) {
-		if (stream->poll_watchers) {
-			php_io_poll_stream_notify_close(stream);
-		}
+		php_stream_release_io(stream);
 
 		while (stream->readfilters.head) {
 			if (stream->readfilters.head->res != NULL) {
@@ -641,6 +671,16 @@ out_is_eof:
 		php_stream_notify_completed(PHP_STREAM_CONTEXT(stream));
 	}
 	return retval;
+}
+
+PHPAPI void php_stream_read_buffer_commit(php_stream *stream, size_t len)
+{
+	if (len == 0) {
+		stream->eof = 1;
+		return;
+	}
+	ZEND_ASSERT(stream->readbuf && stream->writepos + len <= stream->readbuflen);
+	stream->writepos += len;
 }
 
 PHPAPI ssize_t php_stream_read(php_stream *stream, char *buf, size_t size)
@@ -1536,7 +1576,10 @@ PHPAPI ssize_t _php_stream_passthru(php_stream * stream STREAMS_DC)
 	char buf[8192];
 	ssize_t b;
 
-	if (php_stream_mmap_possible(stream)) {
+	/* Not with an IO provider installed: a cold page of the mapping is read from disk by the
+	 * thread, and a file truncated during one of the waits for a slow client would raise SIGBUS
+	 * in a process other requests share. The loop below goes through the stream ops. */
+	if (!php_io_hooks_active() && php_stream_mmap_possible(stream)) {
 		char *p;
 		size_t mapped;
 
@@ -1745,10 +1788,16 @@ PHPAPI zend_result _php_stream_copy_to_stream_ex(php_stream *src, php_stream *de
 			src->writepos == src->readpos && dest->writepos == dest->readpos &&
 			!php_stream_is_filtered(src) && !php_stream_is_filtered(dest) &&
 			!php_stream_has_notifier(src) && !php_stream_has_notifier(dest)) {
-		php_io_fd src_copy_fd, dest_copy_fd;
+		php_io_fd src_copy_fd = {0}, dest_copy_fd = {0};
 
 		if (php_stream_cast(src, PHP_STREAM_AS_FD_FOR_COPY, (void *) &src_copy_fd, 0) == SUCCESS &&
 				php_stream_cast(dest, PHP_STREAM_AS_FD_FOR_COPY, (void *) &dest_copy_fd, 0) == SUCCESS) {
+
+			/* Waits on a socket or pipe belong to the provider */
+			if (php_io_hooks_active()
+					&& (src_copy_fd.fd_type != PHP_IO_FD_FILE || dest_copy_fd.fd_type != PHP_IO_FD_FILE)) {
+				goto fallback;
+			}
 
 			/* copy_file_range does not work with O_APPEND */
 			if (src_copy_fd.fd_type == PHP_IO_FD_FILE && dest_copy_fd.fd_type == PHP_IO_FD_FILE) {
@@ -1794,6 +1843,13 @@ PHPAPI size_t _php_stream_copy_to_stream(php_stream *src, php_stream *dest, size
 static void stream_resource_regular_dtor(zend_resource *rsrc)
 {
 	php_stream *stream = (php_stream*)rsrc->ptr;
+	/* zend_list_close() while an op is suspended on the stream: the frame
+	 * holds a reference, and the resource stays open */
+	if (UNEXPECTED(php_io_stream_busy(stream)) && stream->res && GC_REFCOUNT(stream->res) > 0) {
+		stream->res->type = rsrc->type;
+		stream->res->ptr = stream;
+		return;
+	}
 	/* set the return value for pclose */
 	FG(pclose_ret) = php_stream_free(stream, PHP_STREAM_FREE_CLOSE | PHP_STREAM_FREE_RSRC_DTOR);
 }
@@ -1803,6 +1859,106 @@ static void stream_resource_persistent_dtor(zend_resource *rsrc)
 	php_stream *stream = (php_stream*)rsrc->ptr;
 	FG(pclose_ret) = php_stream_free(stream, PHP_STREAM_FREE_CLOSE | PHP_STREAM_FREE_RSRC_DTOR);
 }
+
+/* what the worker script registered before its first request, see
+ * php_request_state_reset() */
+ZEND_TLS HashTable *boot_stream_wrappers = NULL;
+ZEND_TLS HashTable *boot_stream_filters = NULL;
+
+void php_shutdown_stream_boot_hashes(void)
+{
+	if (boot_stream_wrappers) {
+		zend_array_destroy(boot_stream_wrappers);
+		boot_stream_wrappers = NULL;
+	}
+	if (boot_stream_filters) {
+		zend_array_destroy(boot_stream_filters);
+		boot_stream_filters = NULL;
+	}
+}
+
+/* Wrappers and filters registered by a request, and the errors it stored, are
+ * dropped; the ones the script registered while booting stay. */
+static void php_streams_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		php_shutdown_stream_boot_hashes();
+		if (PG(stream_wrappers)) {
+			boot_stream_wrappers = zend_array_dup(PG(stream_wrappers));
+		}
+		if (PG(stream_filters)) {
+			boot_stream_filters = zend_array_dup(PG(stream_filters));
+		}
+		return;
+	}
+
+	/* a wrapper that stream_wrapper_register() made and the request did not
+	 * unregister owns a resource, which nothing else releases before the
+	 * script ends */
+	if (PG(stream_wrappers)) {
+		php_stream_wrapper *wrapper;
+		zend_string *protocol;
+
+		ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(PG(stream_wrappers), protocol, wrapper) {
+			if (!boot_stream_wrappers || zend_hash_find_ptr(boot_stream_wrappers, protocol) != wrapper) {
+				php_user_stream_wrapper_release(wrapper);
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
+
+	php_shutdown_stream_hashes();
+
+	/* the saved copies become the request-scoped tables again */
+	PG(stream_wrappers) = boot_stream_wrappers;
+	PG(stream_filters) = boot_stream_filters;
+	boot_stream_wrappers = NULL;
+	boot_stream_filters = NULL;
+}
+
+/* See php_request_state_ops: the wrappers and filters a request registered are
+ * its own while it waits. A new request starts from the ones the script had
+ * registered before its first request. */
+typedef struct {
+	HashTable *wrappers;
+	HashTable *filters;
+} php_streams_request_state;
+
+static void php_streams_state_suspend(void *state)
+{
+	php_streams_request_state *saved = state;
+
+	saved->wrappers = PG(stream_wrappers);
+	saved->filters = PG(stream_filters);
+	PG(stream_wrappers) = boot_stream_wrappers ? zend_array_dup(boot_stream_wrappers) : NULL;
+	PG(stream_filters) = boot_stream_filters ? zend_array_dup(boot_stream_filters) : NULL;
+}
+
+static void php_streams_state_resume(const void *state)
+{
+	const php_streams_request_state *saved = state;
+
+	if (PG(stream_wrappers)) {
+		zend_hash_destroy(PG(stream_wrappers));
+		efree(PG(stream_wrappers));
+	}
+	if (PG(stream_filters)) {
+		zend_hash_destroy(PG(stream_filters));
+		efree(PG(stream_filters));
+	}
+	PG(stream_wrappers) = saved->wrappers;
+	PG(stream_filters) = saved->filters;
+}
+
+static const php_request_state_ops php_streams_state_ops = {
+	.name = "streams",
+	/* scope: wrappers and filters are registered for the request and used by every flow */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "stream wrappers and filters registered with stream_wrapper_register() and stream_filter_register()",
+	.size = sizeof(php_streams_request_state),
+	.suspend = php_streams_state_suspend,
+	.resume = php_streams_state_resume,
+	.reset = php_streams_request_reset,
+};
 
 void php_shutdown_stream_hashes(void)
 {
@@ -1835,6 +1991,8 @@ void php_init_stream_wrappers(int module_number)
 
 	/* Filters are cleaned up by the streams they're attached to */
 	le_stream_filter = zend_register_list_destructors_ex(NULL, NULL, "stream filter", module_number);
+
+	php_request_state_register(&php_streams_state_ops);
 
 	zend_hash_init(&url_stream_wrappers_hash, 8, NULL, NULL, 1);
 	zend_hash_init(php_get_stream_filters_hash_global(), 8, NULL, NULL, 1);
@@ -2500,3 +2658,5 @@ overflow:
 	efree(vector);
 	return -1;
 }
+/* }}} */
+

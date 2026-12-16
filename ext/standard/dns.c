@@ -17,6 +17,9 @@
 /* {{{ includes */
 #include "php.h"
 #include "php_network.h"
+#include "php_io_hooks.h"
+#include "php_io_hooks_ext.h"
+#include "php_offload.h"
 
 #ifdef HAVE_SYS_SOCKET_H
 #include <sys/socket.h>
@@ -154,6 +157,10 @@ PHP_FUNCTION(gethostbyaddr)
 	hostname = php_gethostbyaddr(addr);
 
 	if (hostname == NULL) {
+		if (UNEXPECTED(EG(exception))) {
+			/* cancelled by the IO provider: the exception is the report */
+			RETURN_THROWS();
+		}
 #ifdef HAVE_IPV6
 		php_error_docref(NULL, E_WARNING, "Address is not a valid IPv4 or IPv6 address");
 #else
@@ -165,6 +172,21 @@ PHP_FUNCTION(gethostbyaddr)
 	}
 }
 /* }}} */
+
+#ifdef HAVE_IPV6
+/* getnameinfo() that is a GetNameInfo operation of the IO hooks provider while one is
+ * installed, and the library's call without one. A lookup the provider cancels fails with an
+ * exception pending. */
+static int php_dns_getnameinfo(const struct sockaddr *sa, socklen_t salen, char *host, size_t hostlen)
+{
+	if (php_io_hooks_active()) {
+		php_deadline dl = php_io_deadline_infinite();
+
+		return php_io_getnameinfo(sa, salen, NI_NAMEREQD, host, hostlen, NULL, 0, &dl);
+	}
+	return getnameinfo(sa, salen, host, hostlen, NULL, 0, NI_NAMEREQD);
+}
+#endif
 
 /* {{{ php_gethostbyaddr */
 static zend_string *php_gethostbyaddr(char *ip)
@@ -179,14 +201,20 @@ static zend_string *php_gethostbyaddr(char *ip)
 	if (inet_pton(AF_INET6, ip, &sa6.sin6_addr)) {
 		sa6.sin6_family = AF_INET6;
 
-		if (getnameinfo((struct sockaddr *)&sa6, sizeof(sa6), out, sizeof(out), NULL, 0, NI_NAMEREQD) != 0) {
+		if (php_dns_getnameinfo((struct sockaddr *)&sa6, sizeof(sa6), out, sizeof(out)) != 0) {
+			if (UNEXPECTED(EG(exception))) {
+				return NULL;
+			}
 			return zend_string_init(ip, strlen(ip), 0);
 		}
 		return zend_string_init(out, strlen(out), 0);
 	} else if (inet_pton(AF_INET, ip, &sa4.sin_addr)) {
 		sa4.sin_family = AF_INET;
 
-		if (getnameinfo((struct sockaddr *)&sa4, sizeof(sa4), out, sizeof(out), NULL, 0, NI_NAMEREQD) != 0) {
+		if (php_dns_getnameinfo((struct sockaddr *)&sa4, sizeof(sa4), out, sizeof(out)) != 0) {
+			if (UNEXPECTED(EG(exception))) {
+				return NULL;
+			}
 			return zend_string_init(ip, strlen(ip), 0);
 		}
 		return zend_string_init(out, strlen(out), 0);
@@ -361,6 +389,117 @@ static void _php_dns_free_res(struct __res_state *res) { /* {{{ */
 #define php_dns_free_res(__res__)
 #endif
 
+/* A lookup can take the resolver's whole timeout (5s x retries x name servers): where requests
+ * are interleaved (php_io_can_yield()) it runs on a helper thread while the request is set
+ * aside. The thread does all of it on a private copy, with a resolver state of its own that it
+ * opens and closes itself, so that nothing waits for it, and nothing of the caller's is shared
+ * with it, when the request is torn down meanwhile (the copy is freed with the job). What a
+ * lookup says about its failure is the thread's h_errno / state, copied back with the answer. */
+#if defined(HAVE_DNS_SEARCH_FUNC) && !defined(PHP_WIN32)
+typedef struct {
+	char name[MAXHOSTNAMELEN];
+	int type;
+	int anslen;
+	int ret;
+	int herr;
+	uint8_t answer[sizeof(querybuf)];
+} php_dns_search_args;
+
+static void php_dns_search_run(void *arg)
+{
+	php_dns_search_args *args = arg;
+
+# if defined(HAVE_DNS_SEARCH)
+	struct sockaddr_storage from;
+	uint32_t fromsize = sizeof(from);
+	dns_handle_t handle = dns_open(NULL);
+
+	if (handle == NULL) {
+		args->ret = -1;
+		args->herr = NO_RECOVERY;
+		return;
+	}
+	args->ret = (int) dns_search(handle, args->name, C_IN, args->type, (char *) args->answer,
+		args->anslen, (struct sockaddr *) &from, &fromsize);
+	args->herr = h_errno;
+	dns_free(handle);
+# elif defined(HAVE_RES_NSEARCH)
+	struct __res_state state;
+
+	memset(&state, 0, sizeof(state));
+	if (res_ninit(&state)) {
+		args->ret = -1;
+		args->herr = NO_RECOVERY;
+		return;
+	}
+	args->ret = res_nsearch(&state, args->name, C_IN, args->type, args->answer, args->anslen);
+	args->herr = state.res_h_errno;
+#  ifdef HAVE_RES_NDESTROY
+	res_ndestroy(&state);
+#  else
+	res_nclose(&state);
+#  endif
+# else
+	args->ret = res_search(args->name, C_IN, args->type, args->answer, args->anslen);
+	args->herr = h_errno;
+# endif
+}
+
+/* Returns what the search returns. When the request is torn down meanwhile it returns -1 with
+ * the exception of the unwind pending, and the caller does not look at the failure. */
+static int php_dns_search_offloaded(void *handle, const char *name, int type, uint8_t *answer, int anslen)
+{
+	php_dns_search_args *args;
+	int ret;
+
+	if (strlen(name) >= sizeof(args->name) || anslen > (int) sizeof(args->answer)) {
+		return -1;
+	}
+
+	args = emalloc(sizeof(*args));
+	strcpy(args->name, name);
+	args->type = type;
+	args->anslen = anslen;
+	args->ret = -1;
+	args->herr = 0;
+	if (!php_offload_run_copy(php_dns_search_run, args, sizeof(*args), NULL)) {
+		efree(args);
+		return -1;
+	}
+	ret = args->ret;
+	if (ret > 0) {
+		memcpy(answer, args->answer, MIN(ret, anslen));
+	}
+# if defined(HAVE_DNS_SEARCH) || (defined(HAVE_RES_SEARCH) && !defined(HAVE_RES_NSEARCH))
+	h_errno = args->herr;
+# elif defined(HAVE_RES_NSEARCH)
+	((struct __res_state *) handle)->res_h_errno = args->herr;
+# endif
+	efree(args);
+	return ret;
+}
+
+/* The resolver state the offloaded search needs to report its failure into. There is none (and
+ * no `handle` in the caller) for a plain res_search(). */
+# if defined(HAVE_RES_NSEARCH) && !defined(HAVE_DNS_SEARCH)
+#  define PHP_DNS_OFFLOAD_HANDLE(handle) ((void *) (handle))
+# else
+#  define PHP_DNS_OFFLOAD_HANDLE(handle) ((void *) NULL)
+# endif
+
+/* var = the search; the offloaded one where requests are interleaved */
+# define PHP_DNS_SEARCH(var, handle, name, type, answer, anslen) do { \
+		if (php_io_can_yield()) { \
+			var = php_dns_search_offloaded(PHP_DNS_OFFLOAD_HANDLE(handle), name, type, answer, anslen); \
+		} else { \
+			var = php_dns_search(handle, name, C_IN, type, answer, anslen); \
+		} \
+	} while (0)
+#else
+# define PHP_DNS_SEARCH(var, handle, name, type, answer, anslen) \
+	var = php_dns_search(handle, name, C_IN, type, answer, anslen)
+#endif
+
 /* {{{ Check DNS records corresponding to a given Internet host name or IP address */
 PHP_FUNCTION(dns_check_record)
 {
@@ -424,8 +563,11 @@ PHP_FUNCTION(dns_check_record)
 	res_init();
 #endif
 
-	i = php_dns_search(handle, hostname, C_IN, type, answer.qb2, sizeof answer);
+	PHP_DNS_SEARCH(i, handle, hostname, type, answer.qb2, sizeof answer);
 	php_dns_free_handle(handle);
+	if (EG(exception)) {
+		RETURN_THROWS();
+	}
 
 	if (i < 0) {
 		RETURN_FALSE;
@@ -965,8 +1107,13 @@ PHP_FUNCTION(dns_get_record)
 			res_init();
 #endif
 
-			n = php_dns_search(handle, hostname, C_IN, type_to_fetch, answer.qb2, sizeof answer);
+			PHP_DNS_SEARCH(n, handle, hostname, type_to_fetch, answer.qb2, sizeof answer);
 
+			if (n < 0 && EG(exception)) {
+				php_dns_free_handle(handle);
+				zend_array_destroy(Z_ARR_P(return_value));
+				RETURN_THROWS();
+			}
 			if (n < 0) {
 				dns_errno = php_dns_errno(handle);
 				php_dns_free_handle(handle);
@@ -1106,9 +1253,12 @@ PHP_FUNCTION(dns_get_mx)
 	res_init();
 #endif
 
-	i = php_dns_search(handle, hostname, C_IN, DNS_T_MX, answer.qb2, sizeof(answer));
+	PHP_DNS_SEARCH(i, handle, hostname, DNS_T_MX, answer.qb2, sizeof(answer));
 	if (i < 0) {
 		php_dns_free_handle(handle);
+		if (EG(exception)) {
+			RETURN_THROWS();
+		}
 		RETURN_FALSE;
 	}
 	hp = (HEADER *)&answer;

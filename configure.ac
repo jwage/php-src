@@ -296,6 +296,10 @@ AS_VAR_IF([PHP_BINARIES],,
 dnl Exit early.
 AS_VAR_IF([PHP_INSTALLED_SAPIS],, [AC_MSG_ERROR([Nothing to build.])])
 
+dnl The offload thread pool in main/offload.c needs POSIX threads, also without ZTS
+dnl (where PTHREADS_CHECK above only finds the library for the ZTS flags below).
+PHP_CHECK_LIBRARY([pthread], [pthread_create], [PHP_ADD_LIBRARY([pthread])])
+
 dnl Add POSIX threads compilation and linker flags when thread safety is enabled
 dnl with either the '--enable-zts' configure option or automatically enabled by
 dnl PHP SAPIs. For example, Apache SAPI.
@@ -576,6 +580,7 @@ AC_CHECK_FUNCS([
   setitimer
   shutdown
   sigprocmask
+  sigtimedwait
   splice
   statfs
   statvfs
@@ -610,6 +615,8 @@ AC_FUNC_STRERROR_R
 
 dnl Check for functions inside their belonging headers.
 AC_CHECK_HEADER([sys/prctl.h], [AC_CHECK_FUNCS([prctl])])
+AC_CHECK_HEADERS([sys/signalfd.h sys/pidfd.h])
+AC_CHECK_FUNCS([pidfd_open signalfd pipe2])
 AC_CHECK_HEADER([sys/procctl.h], [AC_CHECK_FUNCS([procctl])])
 
 AX_FUNC_WHICH_GETHOSTBYNAME_R
@@ -1659,12 +1666,16 @@ PHP_ADD_SOURCES([main], m4_normalize([
     getopt.c
     main.c
     network.c
+    offload.c
     output.c
     php_ini_builder.c
     php_ini.c
     php_glob.c
     php_odbc_utils.c
     php_open_temporary_file.c
+    php_request_context.c
+    php_scheduler.c
+    php_worker.c
     php_scandir.c
     php_syslog.c
     php_ticks.c
@@ -1703,6 +1714,11 @@ PHP_ADD_SOURCES([main/io], m4_normalize([
     php_io_copy_freebsd.c
     php_io_copy_solaris.c
     php_io_copy_macos.c
+    php_io_hooks.c
+    php_io_hooks_ext.c
+    php_io_pipe.c
+    php_io_queue_poll.c
+    php_io_select.c
   ]),
   [-DZEND_ENABLE_STATIC_TSRMLS_CACHE=1])
 
@@ -1714,6 +1730,7 @@ PHP_ADD_SOURCES([main/poll], m4_normalize([
     poll_core.c
     poll_fd_table.c
     poll_handle.c
+    poll_source.c
   ]),
   [-DZEND_ENABLE_STATIC_TSRMLS_CACHE=1])
 

@@ -20,6 +20,9 @@
 #include "php_ini.h"
 #include "streamsfuncs.h"
 #include "php_network.h"
+#include "php_io_hooks.h"
+#include "php_io_hooks_ext.h"
+#include "php_io_select.h"
 #include "php_string.h"
 #include "streams/php_streams_int.h"
 #ifdef HAVE_UNISTD_H
@@ -102,6 +105,32 @@ PHP_FUNCTION(stream_socket_pair)
 /* }}} */
 #endif
 
+#ifdef PHP_WIN32
+# define PHP_STREAM_ECANCELED WSAECANCELLED
+#else
+# define PHP_STREAM_ECANCELED ECANCELED
+#endif
+
+/* A wait the IO provider cancelled fails the call with its exception pending: that exception is the
+ * report, no warning goes with it. Only that: another exception may be pending for another reason. */
+static bool php_stream_wait_cancelled_code(int err)
+{
+	return err == PHP_STREAM_ECANCELED && EG(exception);
+}
+
+static bool php_stream_wait_cancelled(zend_string *errstr)
+{
+	if (!errstr || !EG(exception)) {
+		return false;
+	}
+
+	zend_string *text = php_socket_error_str(PHP_STREAM_ECANCELED);
+	bool cancelled = zend_string_equals(text, errstr);
+
+	zend_string_release(text);
+	return cancelled;
+}
+
 /* {{{ Open a client connection to a remote address */
 PHP_FUNCTION(stream_socket_client)
 {
@@ -139,6 +168,13 @@ PHP_FUNCTION(stream_socket_client)
 	php_stream_error_operation_begin();
 	context = php_stream_context_from_zval(zcontext, flags & PHP_FILE_NO_DEFAULT_CONTEXT);
 
+	/* A request that can suspend must not share a persistent connection with
+	 * another one: each would read the answer meant for the other, or write
+	 * into its conversation. See php_io_can_yield(). */
+	if ((flags & PHP_STREAM_CLIENT_PERSISTENT) && php_io_can_yield()) {
+		flags &= ~PHP_STREAM_CLIENT_PERSISTENT;
+	}
+
 	if (flags & PHP_STREAM_CLIENT_PERSISTENT) {
 		zend_string *escaped = php_stream_escape_persistent_key(ZSTR_VAL(host), ZSTR_LEN(host));
 		spprintf(&hashkey, 0, "stream_socket_client__%s", ZSTR_VAL(escaped));
@@ -175,7 +211,8 @@ PHP_FUNCTION(stream_socket_client)
 
 	php_stream_error_operation_end(context);
 
-	if (stream == NULL) {
+	/* An exception that came with the failure (a wait the IO provider cancelled) is the report */
+	if (stream == NULL && !php_stream_wait_cancelled_code(err)) {
 		/* host might contain binary characters */
 		zend_string *quoted_host = php_addslashes(host);
 
@@ -328,7 +365,10 @@ PHP_FUNCTION(stream_socket_accept)
 		if (peername) {
 			zend_string_release(peername);
 		}
-		php_stream_warn(stream, AcceptFailed, "Accept failed: %s", errstr ? ZSTR_VAL(errstr) : "Unknown error");
+		/* A wait the IO provider cancelled left its exception pending: that is the report */
+		if (!php_stream_wait_cancelled(errstr)) {
+			php_stream_warn(stream, AcceptFailed, "Accept failed: %s", errstr ? ZSTR_VAL(errstr) : "Unknown error");
+		}
 		RETVAL_FALSE;
 	}
 
@@ -870,11 +910,21 @@ PHP_FUNCTION(stream_select)
 	php_growable_fd_set_reserve(&rfds, max_fd + 1);
 	php_growable_fd_set_reserve(&wfds, max_fd + 1);
 	php_growable_fd_set_reserve(&efds, max_fd + 1);
+
+	if (php_io_hooks_active()) {
+		retval = php_select_yielding(max_fd + 1, rfds.set, wfds.set, efds.set, tv_p);
+	} else
 #endif
 	retval = php_select(max_fd + 1, rfds.set, wfds.set, efds.set, tv_p);
 	php_stream_error_operation_end(context);
 
 	if (retval == -1) {
+#ifndef PHP_WIN32
+		if (EG(exception)) {
+			/* The wait was cancelled: the exception is the report */
+			goto cleanup;
+		}
+#endif
 		php_error_docref(NULL, E_WARNING, "Unable to select [%d]: %s (max_fd=" PHP_SOCKET_FMT ")",
 				errno, strerror(errno), max_fd);
 		RETVAL_FALSE;
